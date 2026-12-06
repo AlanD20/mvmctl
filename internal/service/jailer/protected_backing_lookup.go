@@ -23,6 +23,12 @@ func (cache *managedCacheLease) openProtectedVMVolume(
 // initial-file operations may then run without racing the first copy into protected storage.
 func lookupProtectedBacking(
 	ctx context.Context, cache *managedCacheLease, kind, id string,
+) (*protectedBackingLease, bool, error) {
+	return lookupProtectedBackingWithKernelPeer(ctx, cache, kind, id, nil)
+}
+
+func lookupProtectedBackingWithKernelPeer(
+	ctx context.Context, cache *managedCacheLease, kind, id string, peer *kernelProjectionAdmission,
 ) (_ *protectedBackingLease, _ bool, returnErr error) {
 	if err := validateActiveManagedCacheLease(cache); err != nil {
 		return nil, false, err
@@ -34,7 +40,9 @@ func lookupProtectedBacking(
 	if !isCanonicalManagedResourceID(id, length) {
 		return nil, false, managedVMResourceValidationError("protected backing lookup identity is invalid")
 	}
-	anchor, retained, err := openProtectedLogical(ctx, cache.ownerUID, cache.identity, kind, id, true)
+	anchor, retained, err := openProtectedLogicalWithKernelPeer(
+		ctx, cache.ownerUID, cache.identity, kind, id, true, peer,
+	)
 	if err != nil {
 		return nil, false, err
 	}

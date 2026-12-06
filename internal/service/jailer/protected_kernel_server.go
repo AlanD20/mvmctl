@@ -13,10 +13,14 @@ import (
 )
 
 // ProtectedKernelServer owns root kernel retirement and explicit reimport authority.
-type ProtectedKernelServer struct{}
+type ProtectedKernelServer struct {
+	peer kernelProjectionPeer
+}
 
-// NewProtectedKernelServer constructs the closed receiver without effects.
-func NewProtectedKernelServer() *ProtectedKernelServer { return &ProtectedKernelServer{} }
+// NewProtectedKernelServer binds operator ordering to the admitted control socket.
+func NewProtectedKernelServer(fd int, pid int32) *ProtectedKernelServer {
+	return &ProtectedKernelServer{peer: kernelProjectionPeer{fd: fd, pid: pid}}
+}
 
 // Import admits initial content or identical bytes under a completed root retirement record.
 func (server *ProtectedKernelServer) Import(
@@ -31,6 +35,10 @@ func (server *ProtectedKernelServer) Import(
 		return ProtectedKernelImportResult{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, cache.Release(context.WithoutCancel(ctx))) }()
+	peer := server.peer.bind(cache)
+	if err := peer.requireCurrent(ctx, request.KernelID); err != nil {
+		return ProtectedKernelImportResult{}, err
+	}
 	lease, err := protectBackingWithKernelImport(
 		ctx,
 		cache,
@@ -40,6 +48,7 @@ func (server *ProtectedKernelServer) Import(
 		true,
 		-1,
 		true,
+		peer,
 	)
 	if err != nil {
 		return ProtectedKernelImportResult{}, err
@@ -64,7 +73,13 @@ func (server *ProtectedKernelServer) Remove(
 		return ProtectedKernelRemoveResult{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, cache.Release(context.WithoutCancel(ctx))) }()
-	lease, _, err := lookupProtectedBacking(ctx, cache, protectedBackingKernel, request.KernelID)
+	peer := server.peer.bind(cache)
+	if err := peer.requireCurrent(ctx, request.KernelID); err != nil {
+		return ProtectedKernelRemoveResult{}, err
+	}
+	lease, _, err := lookupProtectedBackingWithKernelPeer(
+		ctx, cache, protectedBackingKernel, request.KernelID, peer,
+	)
 	if err != nil {
 		return ProtectedKernelRemoveResult{}, err
 	}

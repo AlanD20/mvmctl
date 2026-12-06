@@ -22,6 +22,13 @@ type protectedLogicalRecord struct {
 // absence. Selecting a different cache can never create a disconnected second backing object.
 func openProtectedLogical(
 	ctx context.Context, ownerUID uint32, identity managedCacheIdentity, kind, id string, create bool,
+) (int, []int, error) {
+	return openProtectedLogicalWithKernelPeer(ctx, ownerUID, identity, kind, id, create, nil)
+}
+
+func openProtectedLogicalWithKernelPeer(
+	ctx context.Context, ownerUID uint32, identity managedCacheIdentity, kind, id string, create bool,
+	peer *kernelProjectionAdmission,
 ) (_ int, _ []int, returnErr error) {
 	anchor, retained, err := openProtectedAnchor(ctx, ownerUID, identity, create)
 	if err != nil {
@@ -33,7 +40,7 @@ func openProtectedLogical(
 		}
 	}()
 	// openProtectedAnchor retains the fixed UID directory immediately before its cache child.
-	_, logical, err := lockProtectedLogicalInAnchor(
+	_, logical, _, err := tryLockProtectedLogicalInAnchor(
 		ctx,
 		ownerUID,
 		identity,
@@ -41,6 +48,7 @@ func openProtectedLogical(
 		id,
 		create,
 		retained[len(retained)-2],
+		peer,
 	)
 	if err != nil {
 		return -1, nil, err
@@ -49,15 +57,9 @@ func openProtectedLogical(
 	return anchor, retained, nil
 }
 
-func lockProtectedLogicalInAnchor(
-	ctx context.Context, ownerUID uint32, identity managedCacheIdentity, kind, id string, create bool, parent int,
-) (_ int, _ []int, returnErr error) {
-	fd, retained, _, err := tryLockProtectedLogicalInAnchor(ctx, ownerUID, identity, kind, id, create, parent)
-	return fd, retained, err
-}
-
 func tryLockProtectedLogicalInAnchor(
 	ctx context.Context, ownerUID uint32, identity managedCacheIdentity, kind, id string, create bool, parent int,
+	peer *kernelProjectionAdmission,
 ) (_ int, _ []int, contended bool, returnErr error) {
 	var retained []int
 	defer func() {
@@ -80,6 +82,9 @@ func tryLockProtectedLogicalInAnchor(
 		return -1, nil, restoreProtectedLockContention(err), err
 	}
 	retained = append(retained, lock)
+	if err := peer.requireCurrent(ctx, id); err != nil {
+		return -1, nil, false, err
+	}
 	wanted := protectedLogicalRecord{
 		Version: 1, Owner: ownerUID, Kind: kind, ID: id, Cache: protectedCacheIdentity(identity),
 	}
@@ -98,7 +103,9 @@ func tryLockProtectedLogicalInAnchor(
 	} else if err := validateProtectedLogical(record, ownerUID, kind, id); err != nil {
 		return -1, nil, false, err
 	} else if kind != protectedBackingKernel && record.Cache != wanted.Cache {
-		return -1, nil, false, managedVMResourceValidationError("logical backing identity is already bound to another cache")
+		return -1, nil, false, managedVMResourceValidationError(
+			"logical backing identity is already bound to another cache",
+		)
 	}
 	return parent, retained, false, nil
 }

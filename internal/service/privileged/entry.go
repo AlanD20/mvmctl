@@ -239,6 +239,7 @@ func run(
 	if err := authorizeCaller(caller, deps.authorization); err != nil {
 		return deliverPreDispatchError(ctx, endpoint, request.action, err, deps.control)
 	}
+	caller.peerPID = peer.Pid
 	disposition, err := dispatch(ctx, request, endpoint, caller, deps)
 	if err != nil && disposition == dispatchUnhandled {
 		return deliverOperationError(ctx, endpoint, request.action, err, deps.control)
