@@ -659,8 +659,20 @@ mvm policy exec create --from-label role=worker --to-vm controller-1 --user work
 ```
 
 Set initial labels with repeated `mvm vm create --label KEY=VALUE` flags or the VM's `labels` workflow field.
-Use `mvm vm labels inspect VM` for the current revision and `mvm vm labels set VM --revision N KEY=VALUE` to replace the label map.
 `lbs` is an alias for `labels` under both `mvm vm` and `mvm policy traffic`.
+
+| Command | Behavior |
+|---------|----------|
+| `mvm vm lbs inspect VM` | Read the current label map and revision. |
+| `mvm vm lbs add VM KEY=VALUE...` | Add missing keys. Existing matching values are accepted. A different existing value rejects the whole request. |
+| `mvm vm lbs update VM KEY=VALUE...` | Change existing keys. A missing key rejects the whole request. |
+| `mvm vm lbs rm VM KEY...` | Remove the named keys. Missing keys already meet the requested state. Aliases: `remove`, `delete`, `del`. |
+| `mvm vm lbs set VM --revision N [KEY=VALUE...]` | Replace the whole map at an explicit revision. Omit the pairs to clear it. |
+
+Targeted edits retain all other keys. They read the resolved VM and its current
+revision before writing. If the VM selection or revision changes before the
+write, inspect the current state before retrying.
+
 Removing membership blocks existing VM traffic unless another policy still allows it. A remote command already
 admitted can finish. Each new command checks the current policy.
 
