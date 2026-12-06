@@ -17,7 +17,7 @@ import (
 )
 
 func newVMLabelsCmd(labelsAPI api.VMLabelsAPI) *cobra.Command {
-	root := &cobra.Command{Use: "labels", Short: "Inspect or replace VM labels"}
+	root := &cobra.Command{Use: "labels", Aliases: []string{"lbs"}, Short: "Inspect or replace VM labels"}
 	root.AddCommand(&cobra.Command{
 		Use:               "inspect <vm>",
 		Short:             "Show a VM's labels and current revision",
