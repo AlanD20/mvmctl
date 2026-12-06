@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 
 	"mvmctl/internal/infra"
@@ -630,13 +631,52 @@ func (s *Service) Remove(ctx context.Context, kernel *model.KernelItem, force bo
 		slog.Error("failed to retire protected kernel", "kernel_id", kernel.ID, "error", err)
 		return nil, err
 	}
-	if _, statErr := os.Stat(kernel.Path); statErr == nil {
-		if err := os.Remove(kernel.Path); err != nil {
-			slog.Warn("Failed to remove kernel file", "error", err)
-		}
+	if err := s.removeManagedKernelFile(ctx, kernel); err != nil {
+		return nil, errs.WrapMsg(
+			"kernel.remove_failed",
+			fmt.Sprintf("retired protected kernel but could not clean up caller file: %v", err),
+			err,
+		)
 	}
-
 	return kernel, s.repo.Delete(ctx, kernel.ID)
+}
+
+func (s *Service) removeManagedKernelFile(ctx context.Context, item *model.KernelItem) error {
+	// Pull and import publish only this ID-addressed leaf. A path from a row
+	// is never a deletion target in its own right.
+	if item.Path != filepath.Join(s.kernelsDir, item.ID) {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, err := unix.Openat2(unix.AT_FDCWD, s.kernelsDir, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open managed kernels directory: %w", err)
+	}
+	defer unix.Close(dir)
+
+	var info unix.Stat_t
+	err = unix.Fstatat(dir, item.ID, &info, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect managed kernel file: %w", err)
+	}
+	if info.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("managed kernel file %q is not a regular file", item.Path)
+	}
+	if err := unix.Unlinkat(dir, item.ID, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("unlink managed kernel file: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) RemoveMany(
