@@ -32,7 +32,7 @@ from common import (
 
 def validate_semver(version: str) -> bool:
     """Validate version follows strict semver format (X.Y.Z)."""
-    return bool(re.match(r"^\d+\.\d+\.\d+$", version))
+    return re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is not None
 
 
 def get_latest_tag(root: Path) -> str:
@@ -54,7 +54,7 @@ def get_latest_tag(root: Path) -> str:
             check=True,
         )
         tag = result.stdout.strip()
-        version = tag.lstrip("v")
+        version = tag.removeprefix("v")
         if not validate_semver(version):
             print_fail(
                 f"Latest tag '{tag}' does not contain a valid semver version."
@@ -68,150 +68,85 @@ def get_latest_tag(root: Path) -> str:
         sys.exit(1)
 
 
-def regenerate_srcinfo(root: Path) -> None:
-    """Regenerate .SRCINFO from PKGBUILD using makepkg."""
-    pkgbuild_dir = root / "packaging"
-    srcinfo_path = pkgbuild_dir / ".SRCINFO"
-
-    try:
-        result = subprocess.run(
-            ["which", "makepkg"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            print_warn(".SRCINFO: makepkg not found, skipping regeneration")
-            print_info(
-                "Install pacman-contrib or run manually: makepkg --printsrcinfo > .SRCINFO"
-            )
-            return
-
-        result = subprocess.run(
-            ["makepkg", "--printsrcinfo"],
-            cwd=pkgbuild_dir,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        srcinfo_path.write_text(result.stdout)
-        print_success("packaging/.SRCINFO: regenerated")
-    except subprocess.CalledProcessError as e:
-        print_warn(".SRCINFO: failed to regenerate")
-        print_info(f"{e.stderr}")
-    except FileNotFoundError:
-        print_warn(".SRCINFO: makepkg not found, skipping regeneration")
-        print_info(
-            "Install pacman-contrib or run manually: makepkg --printsrcinfo > .SRCINFO"
-        )
-
-
 def update_aur(version: str, root: Path, dry_run: bool) -> None:
-    """Download release artifacts and update AUR PKGBUILD checksums."""
+    """Prepare matching PKGBUILD and .SRCINFO for both release architectures."""
     pkgbuild_dir = root / "packaging"
     pkgbuild_path = pkgbuild_dir / "PKGBUILD"
-    if not pkgbuild_path.exists():
+    if not pkgbuild_path.is_file():
         print_fail(f"packaging/PKGBUILD not found at {pkgbuild_path}")
         sys.exit(1)
 
-    binary_url = (
-        f"https://github.com/AlanD20/mvmctl/releases/download/v{version}/mvm"
-    )
-    manpage_url = f"https://raw.githubusercontent.com/AlanD20/mvmctl/v{version}/docs/mvm.1"
+    release_url = f"https://github.com/AlanD20/mvmctl/releases/download/v{version}"
+    sources = {
+        "_sha256_x86_64": f"{release_url}/mvm",
+        "_sha256_aarch64": f"{release_url}/mvm-arm64",
+        "_sha256_manpage": f"https://raw.githubusercontent.com/AlanD20/mvmctl/v{version}/docs/mvm.1",
+    }
 
     print_banner(f"Updating AUR PKGBUILD for v{version}")
-
     if dry_run:
-        print_info("Would download:")
-        print_info(f"{binary_url}")
-        print_info(f"{manpage_url}")
-        print_info("Would update sha256sums in packaging/PKGBUILD")
+        for url in sources.values():
+            print_info(f"Would download {url}")
+        print_info("Would update pkgver and all source checksums in packaging/PKGBUILD")
         print_info("Would regenerate packaging/.SRCINFO")
-        print_info("Would copy PKGBUILD and .SRCINFO to ../mvmctl-bin/")
-        print_banner("Dry run complete. No files were modified.")
+        print_info("Would copy both files to ../mvmctl-bin/ if present")
         return
 
-    checksums: list[str] = []
+    if shutil.which("makepkg") is None:
+        print_fail("makepkg is required to regenerate .SRCINFO")
+        sys.exit(1)
 
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-
-            print_info("Downloading mvm binary...")
-            binary_path = tmp_path / f"mvm-{version}"
-            try:
-                urllib.request.urlretrieve(binary_url, binary_path)
-                binary_hash = hashlib.sha256(
-                    binary_path.read_bytes()
-                ).hexdigest()
-                checksums.append(binary_hash)
-                print_success(f" mvm: {binary_hash[:16]}...")
-            except Exception as e:
-                print_fail(f"Failed to download binary: {e}")
-                print_info(
-                    f"Make sure GitHub release v{version} is published with the 'mvm' binary."
-                )
-                sys.exit(1)
-
-            print_info("Downloading mvm.1 man page...")
-            manpage_path = tmp_path / f"mvm.1-{version}"
-            try:
-                urllib.request.urlretrieve(manpage_url, manpage_path)
-                manpage_hash = hashlib.sha256(
-                    manpage_path.read_bytes()
-                ).hexdigest()
-                checksums.append(manpage_hash)
-                print_success(f" mvm.1: {manpage_hash[:16]}...")
-            except Exception as e:
-                print_fail(f"Failed to download man page: {e}")
-                print_info(
-                    f"Make sure the docs/mvm.1 file exists in the v{version} tag."
-                )
-                sys.exit(1)
-
+            stage = Path(tmpdir)
             content = pkgbuild_path.read_text()
-            new_checksums_line = (
-                f"sha256sums=('{checksums[0]}' '{checksums[1]}')"
-            )
-            new_content = re.sub(
-                r"sha256sums=\([^)]+\)", new_checksums_line, content
-            )
-            pkgbuild_path.write_text(new_content)
-            print_success("packaging/PKGBUILD: updated sha256sums")
+            fields = {"pkgver": version, "pkgrel": "1"}
 
-            regenerate_srcinfo(root)
+            for field, url in sources.items():
+                filename = url.rsplit("/", 1)[-1]
+                artifact = stage / filename
+                print_info(f"Downloading {url}")
+                urllib.request.urlretrieve(url, artifact)
+                with artifact.open("rb") as source:
+                    digest = hashlib.file_digest(source, "sha256").hexdigest()
+                fields[field] = f"'{digest}'"
 
-            # Copy PKGBUILD and .SRCINFO to ../mvmctl-bin AUR repo
+            for field, value in fields.items():
+                content, count = re.subn(rf"^{field}=.*$", f"{field}={value}", content, flags=re.M)
+                if count != 1:
+                    raise ValueError(f"expected exactly one {field} assignment in PKGBUILD")
+
+            staged_pkgbuild = stage / "PKGBUILD"
+            staged_pkgbuild.write_text(content)
+            result = subprocess.run(
+                ["makepkg", "--printsrcinfo"],
+                cwd=stage,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if not result.stdout.strip():
+                raise ValueError("makepkg did not generate .SRCINFO")
+            staged_srcinfo = stage / ".SRCINFO"
+            staged_srcinfo.write_text(result.stdout)
+
+            shutil.copyfile(staged_pkgbuild, pkgbuild_path)
+            shutil.copyfile(staged_srcinfo, pkgbuild_dir / ".SRCINFO")
+            print_success("packaging/PKGBUILD and packaging/.SRCINFO updated")
+
             aur_repo_dir = root.parent / "mvmctl-bin"
             if aur_repo_dir.is_dir():
-                aur_pkgbuild = aur_repo_dir / "PKGBUILD"
-                aur_srcinfo = aur_repo_dir / ".SRCINFO"
-                shutil.copy2(pkgbuild_path, aur_pkgbuild)
-                shutil.copy2(pkgbuild_dir / ".SRCINFO", aur_srcinfo)
-                print_success(f"mvmctl-bin/: copied PKGBUILD and .SRCINFO")
+                shutil.copyfile(staged_pkgbuild, aur_repo_dir / "PKGBUILD")
+                shutil.copyfile(staged_srcinfo, aur_repo_dir / ".SRCINFO")
+                print_success("mvmctl-bin/: copied PKGBUILD and .SRCINFO")
             else:
-                print_warn(
-                    f"mvmctl-bin/ not found at {aur_repo_dir}, skipping copy"
-                )
-
-    except Exception as e:
-        print_fail(f"Failed to update checksums: {e}")
-        print_info(
-            f"Make sure GitHub release v{version} is published with artifacts."
-        )
+                print_warn(f"mvmctl-bin/ not found at {aur_repo_dir}, skipping copy")
+    except subprocess.CalledProcessError as e:
+        print_fail(f"Failed to generate .SRCINFO: {e.stderr.strip()}")
         sys.exit(1)
-
-    print_banner("PKGBUILD updated with checksums and .SRCINFO regenerated!")
-    print_info("Next steps for AUR:")
-    print_info("  1. Review changes: git diff packaging/")
-    print_info(f"  2. Commit and push packaging/ to AUR:")
-    print_info("     cd packaging")
-    print_info("     git commit -am 'aur: update to v{version}'")
-    print_info("     git push aur master")
-    print_info(f"  3. Commit and push ../mvmctl-bin/ to AUR:")
-    print_info("     cd ../mvmctl-bin")
-    print_info("     git commit -am 'aur: update to v{version}'")
-    print_info("     git push aur master")
+    except (OSError, ValueError) as e:
+        print_fail(f"Failed to update AUR recipe for v{version}: {e}")
+        sys.exit(1)
 
 
 def main() -> None:
@@ -226,7 +161,11 @@ def main() -> None:
     parser.add_argument(
         "--aur",
         action="store_true",
-        help="Update AUR PKGBUILD sha256sums and regenerate .SRCINFO",
+        help="Update the AUR recipe and regenerate .SRCINFO",
+    )
+    parser.add_argument(
+        "--version",
+        help="Published release version (defaults to the latest Git tag)",
     )
     parser.add_argument(
         "--dry-run",
@@ -238,7 +177,9 @@ def main() -> None:
     root = PROJECT_ROOT
 
     if args.aur:
-        version = get_latest_tag(root)
+        version = args.version or get_latest_tag(root)
+        if not validate_semver(version):
+            parser.error("--version must be in X.Y.Z format")
         update_aur(version, root, args.dry_run)
     else:
         parser.print_help()

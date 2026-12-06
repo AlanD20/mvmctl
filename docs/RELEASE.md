@@ -89,7 +89,6 @@ python3 scripts/bump-version.py X.Y.Z --commit
 
 The script updates version strings in:
 - `internal/lib/version/info.go` — Go source version defaults
-- `packaging/PKGBUILD` — Arch Linux pkgver
 - `packaging/mvmctl.spec` — RPM spec Version + `%changelog` entry
 - `packaging/debian/changelog` — Debian changelog entry (created by bump-version.py if packaging/debian/ exists)
 - `docs/mvm.1` — Man page `.TH` header version
@@ -153,6 +152,8 @@ The `release.yml` workflow runs on tag push (`v*.*.*`). It's a single pipeline:
 
 1. **Test** — `go mod tidy`, `go vet ./...`, and the unprivileged Go selection in `scripts/run-go-ci-tests.sh` with coverage. The complete Jailer root-test result is a local pre-tag release gate, not a CI job.
 2. **Build all packages** — runs `scripts/build-packages.sh --build-binaries --version X.Y.Z`
+3. **Publish** — checks that the tagged changelog has exactly one nonempty `## [X.Y.Z]` section, then verifies
+   the expected artifacts and their checksums before uploading them with the generated release notes.
 
 The `build-packages.sh` script produces everything in `dist/packages/`:
 
@@ -163,42 +164,50 @@ dist/packages/
 ├── mvmctl-X.Y.Z-1.x86_64.rpm       # Fedora/RHEL x86_64
 ├── mvmctl-X.Y.Z-1.aarch64.rpm      # Fedora/RHEL aarch64
 ├── mvmctl-bin-X.Y.Z-1-x86_64.pkg.tar.zst  # Arch Linux x86_64
-├── PKGBUILD                         # Arch Linux build recipe
 ├── mvm                              # Standalone amd64 binary
 ├── mvm-arm64                        # Standalone arm64 binary
 └── checksums.sha256                 # SHA256 for all artifacts
 ```
 
-All of these are uploaded to the GitHub Release automatically.
+The workflow uploads these artifacts to the GitHub Release. Its CI smoke test checks the standalone binary's
+version. Package-managed host initialization remains unqualified. The release body directs operators to the
+standalone installer.
 
 ---
 
 ## Step 7: Verify the Release
 
+Check the tag and the published release.
+
 ```bash
-# Check the tag exists
-git tag -l 'v*'
-
-# Verify the binary
-./scripts/build.sh release --version X.Y.Z
-./dist/mvm --version
-
-# Check the GitHub release
+git tag -l 'vX.Y.Z'
 gh release view vX.Y.Z
+```
+
+On a clean disposable runner, verify the supported installation route with the installer pinned to the published
+version.
+
+```bash
+curl -fsSL https://mvmctl.aland20.com/install.sh | bash -s -- --version X.Y.Z
+sudo /usr/local/bin/mvm host init
+/usr/local/bin/mvm --version
 ```
 
 ---
 
 ## Step 8: Update AUR Package
 
-After the GitHub release is published, update the AUR PKGBUILD checksums:
+After the GitHub release is published, update the AUR recipe with the published version and SHA-256 checksums
+for both standalone binaries and the tagged man page. Run the updater on a machine with `makepkg` to generate
+the matching `.SRCINFO`. This step maintains downstream package metadata. Use the standalone installer in
+[Step 7](#step-7-verify-the-release) for the supported release installation.
 
 ```bash
 # Preview changes
-python3 scripts/post-release.py --aur --dry-run
+python3 scripts/post-release.py --aur --version X.Y.Z --dry-run
 
-# Update checksums, regenerate .SRCINFO, copy to ../mvmctl-bin/
-python3 scripts/post-release.py --aur
+# Update the recipe and copy both files to ../mvmctl-bin/ if present
+python3 scripts/post-release.py --aur --version X.Y.Z
 ```
 
 Then commit and push the AUR repo:
@@ -254,7 +263,7 @@ Requires build tools installed on the host.
 Requirements:
 - **Debian packages**: `sudo apt-get install debhelper build-essential`
 - **RPM packages**: `sudo apt-get install rpm` (Ubuntu) or `sudo dnf install rpm-build` (Fedora)
-- **Arch packages**: build on Arch Linux with `base-devel`, or use the PKGBUILD
+- **Arch packages** require native Arch Linux with `makepkg` and `base-devel`, or an x86_64 host with Docker.
 
 ---
 
@@ -276,7 +285,7 @@ Go cross-compilation is supported out of the box (`CGO_ENABLED=0`):
 The guest agent (vsock) is automatically cross-compiled and embedded for the target architecture.
 
 **Limitations:**
-- `makepkg` (Arch Linux) only builds for the host architecture — arm64 packages require an arm64 host
+- `makepkg` builds the package for its native architecture. Building the aarch64 Arch package requires native makepkg on an aarch64 host.
 - `dpkg-buildpackage` uses `dh_strip` which can't strip cross-arch binaries — the `build-packages.sh` script handles this with `DEB_BUILD_OPTIONS=nostrip` for arm64
 
 ---
