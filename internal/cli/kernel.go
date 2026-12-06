@@ -304,7 +304,10 @@ func newKernelDefaultCmd(kernelAPI api.KernelAPI) *cobra.Command {
 			if checkErr != nil {
 				return checkErr
 			}
-			if err := kernelAPI.KernelSetDefault(cmd.Context(), kernelID); err != nil {
+			if err := kernelAPI.KernelSetDefault(
+				cmd.Context(),
+				inputs.KernelInput{Identifiers: []string{kernelID}},
+			); err != nil {
 				return err
 			}
 			common.Cli.Success(fmt.Sprintf("Default kernel set to: %s", kernelID))

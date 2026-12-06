@@ -39,7 +39,7 @@ type KernelAPI interface {
 	KernelGet(ctx context.Context, identifier string) (*model.KernelItem, error)
 	KernelGetExact(ctx context.Context, id inputs.ExactResourceID) (*model.KernelItem, error)
 	KernelInspect(ctx context.Context, identifier string) (*results.KernelInspect, error)
-	KernelSetDefault(ctx context.Context, identifier string) error
+	KernelSetDefault(ctx context.Context, input inputs.KernelInput) error
 }
 
 // KernelPrune prunes unused kernels. With includeAll, referenced kernels are
@@ -483,16 +483,13 @@ func (op *Operation) KernelInspect(ctx context.Context, identifier string) (*res
 }
 
 // KernelSetDefault sets a kernel as default.
-func (op *Operation) KernelSetDefault(ctx context.Context, identifier string) error {
-	kernelInput := inputs.KernelInput{
-		Identifiers: []string{identifier},
-	}
-	kernels, err := kernelInput.Resolve(ctx, op.Repos.Kernel)
+func (op *Operation) KernelSetDefault(ctx context.Context, input inputs.KernelInput) error {
+	kernels, err := input.Resolve(ctx, op.Repos.Kernel)
 	if err != nil {
-		return errs.NotFound(errs.CodeKernelNotFound, fmt.Sprintf("Kernel not found: %s", identifier))
+		return err
 	}
 	if len(kernels) != 1 {
-		return errs.NotFound(errs.CodeKernelNotFound, fmt.Sprintf("Kernel not found: %s", identifier))
+		return errs.New(errs.CodeValidationFailed, "default selection requires exactly one kernel")
 	}
 	kItem := kernels[0]
 	ctrl := kernel.NewController(kItem, op.Repos.Kernel)
