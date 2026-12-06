@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -1554,4 +1555,41 @@ func TestPreparedFirecrackerConfigReleaseIsSharedAndIdempotent(t *testing.T) {
 	mu.Unlock()
 	assert.ErrorIs(t, prepared.Release(context.Background()), closeErr)
 	assert.ErrorIs(t, copied.Release(context.Background()), closeErr)
+}
+
+// The protected restore alias belongs in the sealed Firecracker configuration.
+// The operator configuration must still match the canonical logical drive ID.
+func TestPrepareManagedFirecrackerConfigSealsRetainedSnapshotDriveAlias(t *testing.T) {
+	intent := testVMFirecrackerLaunchIntent(cloudInitAbsent)
+	logicalID := vmVolumeResourceID(strings.Repeat("a", 64))
+	guestID := strings.Repeat("b", 64)
+	intent.volumes = []vmVolumeResourceSpec{{
+		id: logicalID, expectedBytes: 8 << 20, access: vmVolumeReadWrite, cacheType: model.CacheTypeWriteback,
+	}}
+	release := testReleaseIdentity()
+	release.version = infra.QualifiedVMLaunchFirecrackerVersion
+	intent.deviceProfile = &vmFirecrackerDeviceProfile{release: release}
+	aliases := map[vmVolumeResourceID]string{logicalID: guestID}
+	data := mustMarshalManagedFirecrackerConfig(t, buildManagedFirecrackerConfig(intent))
+	deps, source := managedFirecrackerConfigTestSource(t, data)
+	prepareManagedFirecrackerRootDepsForUnprivilegedTest(&deps)
+	prepared, err := prepareManagedFirecrackerConfigWithVolumeAliases(t.Context(), deps, source, intent, aliases)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, prepared.Release(context.Background())) })
+	var stat unix.Stat_t
+	fd := prepared.state.fd
+	require.NoError(t, unix.Fstat(fd, &stat))
+	sealed := make([]byte, stat.Size)
+	n, err := unix.Pread(fd, sealed, 0)
+	require.NoError(t, err)
+	require.Len(t, sealed, n)
+	config, err := decodeManagedFirecrackerConfig(sealed)
+	require.NoError(t, err)
+	require.Len(t, config.Drives, 2)
+	assert.Equal(t, guestID, config.Drives[1].DriveID)
+	assert.Equal(t, "/volumes/"+guestID+".raw", config.Drives[1].PathOnHost)
+
+	deps, source = managedFirecrackerConfigTestSource(t, sealed)
+	_, err = prepareManagedFirecrackerConfigWithVolumeAliases(t.Context(), deps, source, intent, aliases)
+	require.ErrorContains(t, err, "does not match the root-built launch intent")
 }

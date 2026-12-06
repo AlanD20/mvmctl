@@ -32,6 +32,7 @@ type VMLaunchRequest struct {
 	CacheRoot        string                   `json:"cache_root"`
 	KernelID         string                   `json:"kernel_id"`
 	RootfsBytes      uint64                   `json:"rootfs_bytes"`
+	ColdBoot         bool                     `json:"cold_boot,omitempty"`
 	Release          ReleaseSlot              `json:"release"`
 	NetworkPlacement model.VMNetworkPlacement `json:"network_placement"`
 	NetworkID        string                   `json:"network_id"`
@@ -130,6 +131,9 @@ func (request *VMLaunchRequest) UnmarshalJSON(raw []byte) error {
 		if !ok || bytes.Equal(bytes.TrimSpace(field), []byte("null")) {
 			return fmt.Errorf("launch request %s is required", name)
 		}
+	}
+	if field, ok := fields["cold_boot"]; ok && bytes.Equal(bytes.TrimSpace(field), []byte("null")) {
+		return fmt.Errorf("launch request cold_boot must be a boolean")
 	}
 	*request = VMLaunchRequest(value)
 	return nil
@@ -235,7 +239,11 @@ func (request VMLaunchRequest) Validate() error {
 		return instanceValidationError(fmt.Sprintf("vm launch requires the matching Firecracker/Jailer %s release",
 			infra.QualifiedVMLaunchFirecrackerVersion))
 	}
-	if request.RootfsBytes < managedVMRootfsMinBytes || request.RootfsBytes > managedVMRootfsMaxBytes {
+	if request.ColdBoot {
+		if request.RootfsBytes != 0 || len(request.InitialLabels) != 0 {
+			return instanceValidationError("cold launch requires retained rootfs and VM identity")
+		}
+	} else if request.RootfsBytes < managedVMRootfsMinBytes || request.RootfsBytes > managedVMRootfsMaxBytes {
 		return instanceValidationError("VM launch rootfs size is outside receiver policy")
 	}
 	switch request.NetworkPlacement {

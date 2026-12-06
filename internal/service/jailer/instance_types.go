@@ -77,6 +77,7 @@ type instanceLaunchRelay struct {
 }
 
 type launchIntent struct {
+	coldBoot          bool
 	coldLabels        bool
 	vmID              string
 	networkPlacement  model.VMNetworkPlacement
@@ -196,6 +197,9 @@ func registerLaunchingInstanceRecord(
 	}
 	launchGeneration := uint64(1)
 	cleanupGeneration := uint64(0)
+	if intent.coldBoot && existing == nil {
+		return instanceRecord{}, instanceStateError(intent.vmID, "cold launch requires a previously registered VM")
+	}
 	if existing != nil {
 		if err := validateInstanceRecord(*existing); err != nil {
 			return instanceRecord{}, err

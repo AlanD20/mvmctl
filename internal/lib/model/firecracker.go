@@ -462,6 +462,7 @@ type FirecrackerConfig struct {
 	ConfigPath       string `json:"config_path"`
 
 	// Cloud-init
+	ColdBoot            bool           `json:"-"`
 	CloudInitMode       *CloudInitMode `json:"cloud_init_mode,omitempty"`
 	CloudInitISOPath    *string        `json:"cloud_init_iso_path,omitempty"`
 	CloudInitNoCloudURL *string        `json:"cloud_init_nocloud_url,omitempty"`

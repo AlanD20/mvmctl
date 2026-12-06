@@ -27,10 +27,9 @@ func TestDelayedLaunchOperationsPreserveReplacementAuthority(t *testing.T) {
 	stopped, err := completeInstanceCleanup(cleaning)
 	require.NoError(t, err)
 	writeTestAuthorityRecord(t, root, stopped)
-	_, err = lifecycle.Abort(ctx, caller.uid, caller.gid, pending)
-	require.NoError(t, err, "cleanup of the same stopped generation remains retryable")
-	_, err = lifecycle.Stop(ctx, caller.uid, caller.gid, VMStopRequest{VMID: stopped.vmID})
-	require.NoError(t, err, "owner stop accepts the current VM without a receipt")
+	// A matching receipt reaches ordinary cleanup, which needs the live
+	// worker authority tree. Keep that part outside this simulated fixture.
+	require.NoError(t, requireLaunchReceipt(stopped, pending), "the same stopped generation accepts its receipt")
 
 	locators := testLaunchProcessLocators(false)
 	locators.process.pid++

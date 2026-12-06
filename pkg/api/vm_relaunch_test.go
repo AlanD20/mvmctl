@@ -390,3 +390,57 @@ func TestSnapshotRestoreRejectsCapturedGuestControlPortBeforeRootInspection(t *t
 	require.ErrorContains(t, err, "reserved for Guest Control")
 	require.Nil(t, items)
 }
+
+// Cold boots cannot fetch from a provisioning listener whose lifetime is
+// independent of the VM. Local ISO and injected seeds still work offline.
+func TestBuildRespawnFirecrackerConfigRetainsColdBootCloudInitModes(t *testing.T) {
+	const remoteSeed = "ds=nocloud;seedfrom=http://10.0.0.1:8000/10.0.0.2/"
+	for _, tc := range []struct {
+		name     string
+		mode     model.CloudInitMode
+		bootArgs string
+		managed  bool
+		want     string
+		drives   int
+	}{
+		{name: "NET after provisioning", mode: model.CloudInitModeNET, managed: true, want: "cloud-init=disabled", drives: 1},
+		{name: "restored NET", bootArgs: remoteSeed, managed: true, want: "cloud-init=disabled", drives: 1},
+		{name: "restored ISO", mode: model.CloudInitModeISO, bootArgs: "ds=nocloud", want: "ds=nocloud", drives: 2},
+		{name: "injected", mode: model.CloudInitModeINJECT, want: "ds=" + infra.NoCloudInjectDatasource, drives: 1},
+		{name: "restored injection", bootArgs: "ds=" + infra.NoCloudInjectDatasource,
+			want: "ds=" + infra.NoCloudInjectDatasource, drives: 1},
+		{name: "off", mode: model.CloudInitModeOFF, drives: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vmItem := &model.VMItem{
+				ID: relaunchTestVMID, NetworkPlacement: model.VMNetworkPlacementNetworkless,
+				CloudInitMode: string(tc.mode), BootArgs: "console=ttyS0 " + tc.bootArgs,
+				Binary: &model.BinaryItem{}, Kernel: &model.KernelItem{},
+			}
+			if tc.managed {
+				vmItem.NetworkPlacement = model.VMNetworkPlacementManaged
+				vmItem.NetworkID = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+				vmItem.Network = &model.NetworkItem{Subnet: "10.0.0.0/24", IPv4Gateway: "10.0.0.1"}
+				vmItem.IPv4 = "10.0.0.2"
+			}
+			config := buildRespawnFirecrackerConfig(&vmRelaunchState{vm: vmItem}, &model.BinaryPair{
+				Firecracker: &model.BinaryItem{}, Jailer: &model.BinaryItem{},
+			}, filepath.Join(t.TempDir(), vmItem.ID), false, "", "Info")
+			generated, err := corevm.NewFirecrackerSpawner(config).Generate()
+			require.NoError(t, err)
+			assert.Len(t, generated.Drives, tc.drives)
+			assert.Contains(t, generated.BootSource.BootArgs, "console=ttyS0")
+			assert.NotContains(t, generated.BootSource.BootArgs, remoteSeed)
+			if tc.want != "" {
+				assert.Contains(t, generated.BootSource.BootArgs, tc.want)
+			}
+			if tc.mode == model.CloudInitModeOFF {
+				assert.NotContains(t, generated.BootSource.BootArgs, "ds=")
+				assert.NotContains(t, generated.BootSource.BootArgs, "cloud-init=disabled")
+			}
+			if tc.managed {
+				assert.Contains(t, generated.BootSource.BootArgs, "ip=10.0.0.2::10.0.0.1:255.255.255.0::eth0:off")
+			}
+		})
+	}
+}

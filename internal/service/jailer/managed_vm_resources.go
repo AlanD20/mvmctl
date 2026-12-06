@@ -253,16 +253,15 @@ func (cache *managedCacheLease) pinIsolatedVMLaunchResources(
 			binding.cacheIdentity != cache.identity {
 			return nil, managedVMResourceValidationError("protected volume binding differs from launch selection")
 		}
-		volumes = append(volumes, pinnedVMVolumeResource{spec: volume, fd: backing.fd, identity: binding.identity})
+		volumes = append(volumes, pinnedVMVolumeResource{
+			spec: volume, guestDriveID: backings.guestIDs[volume.id], fd: backing.fd, identity: binding.identity,
+		})
 	}
 
 	consumedConfigFD := configSourceFD
 	configSourceFD = -1
-	preparedConfig, err = prepareManagedFirecrackerConfig(
-		ctx,
-		cache.configDeps,
-		consumedConfigFD,
-		spec.firecracker,
+	preparedConfig, err = prepareManagedFirecrackerConfigWithVolumeAliases(
+		ctx, cache.configDeps, consumedConfigFD, spec.firecracker, backings.guestIDs,
 	)
 	if err != nil {
 		return nil, err

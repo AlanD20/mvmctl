@@ -29,9 +29,10 @@ type vmVolumeResourceSpec struct {
 }
 
 type pinnedVMVolumeResource struct {
-	spec     vmVolumeResourceSpec
-	fd       int
-	identity managedVMConfigStat
+	spec         vmVolumeResourceSpec
+	guestDriveID string
+	fd           int
+	identity     managedVMConfigStat
 }
 
 // vmVolumeResourceLease pins resource identity only; it grants no mount or storage-allocation authority.

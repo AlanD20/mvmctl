@@ -178,10 +178,10 @@ func (lease *launchLease) sendChildSetup(
 	if plan.Metrics {
 		fds = append(fds, metricsFD)
 	}
-	for index, volume := range resources.volumes {
-		guestID := string(volume.spec.id)
-		if resources.restoredSnapshot != nil {
-			guestID = resources.restoredSnapshot.volumes[index].guestDriveID
+	for _, volume := range resources.volumes {
+		guestID := volume.guestDriveID
+		if guestID == "" {
+			guestID = string(volume.spec.id)
 		}
 		plan.GuestDriveIDs = append(plan.GuestDriveIDs, guestID)
 		binding, err := resources.protectedBackings.volumes[volume.spec.id].Binding(ctx)

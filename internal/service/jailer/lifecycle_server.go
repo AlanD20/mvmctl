@@ -178,6 +178,7 @@ func (server *VMLifecycleServer) launch(
 		}
 	}
 	intent := launchIntent{
+		coldBoot:         request.ColdBoot,
 		coldLabels:       len(request.InitialLabels) != 0,
 		vmID:             request.VMID,
 		networkPlacement: request.NetworkPlacement,
@@ -269,9 +270,20 @@ func (server *VMLifecycleServer) launch(
 	}
 	resourceIntent := request.launchIntent(vmFirecrackerTapIdentity{name: topology.TAPName})
 	resourceIntent.deviceProfile = deviceProfile
-	spec, err := newVMLaunchResourceSpec(request.VMID, request.KernelID, request.RootfsBytes, resourceIntent)
-	if err != nil {
-		return VMLaunchResult{}, err
+	var spec vmLaunchResourceSpec
+	if request.ColdBoot {
+		spec = vmLaunchResourceSpec{
+			vmID: vmResourceID(request.VMID), kernelID: kernelResourceID(request.KernelID),
+			firecracker: cloneVMFirecrackerLaunchIntent(resourceIntent),
+		}
+		if err := validateVMFirecrackerLaunchIntent(spec.firecracker); err != nil {
+			return VMLaunchResult{}, err
+		}
+	} else {
+		spec, err = newVMLaunchResourceSpec(request.VMID, request.KernelID, request.RootfsBytes, resourceIntent)
+		if err != nil {
+			return VMLaunchResult{}, err
+		}
 	}
 	var resources *vmLaunchResourceLease
 	if restore != nil {
@@ -279,11 +291,19 @@ func (server *VMLifecycleServer) launch(
 		resources, err = prepareRestoredVMLaunchResources(ctx, cache, spec, launching.state.record, restore)
 	} else {
 		var backings *isolatedLaunchBackings
-		backings, err = prepareIsolatedLaunchBackings(ctx, cache, spec, launching.state.record)
+		backings, err = prepareIsolatedLaunchBackings(ctx, cache, spec, launching.state.record,
+			request.ColdBoot)
 		if err != nil {
 			return VMLaunchResult{}, err
 		}
 		defer func() { returnErr = errors.Join(returnErr, backings.Release(context.WithoutCancel(ctx))) }()
+		if request.ColdBoot {
+			binding, err := backings.rootfs.Binding(ctx)
+			if err != nil {
+				return VMLaunchResult{}, err
+			}
+			spec.expectedRootfsBytes = binding.bytes
+		}
 		resources, err = cache.pinIsolatedVMLaunchResources(ctx, spec, backings)
 	}
 	if err != nil {

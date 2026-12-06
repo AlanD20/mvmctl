@@ -249,7 +249,11 @@ func (prepared *preparedSnapshotRestore) prepareBackings(
 		case protectedBackingCloudInit:
 			prepared.cloudInit = lease
 		case protectedBackingVolume:
-			prepared.volumes[item.volumeIndex].backing = lease
+			volume := &prepared.volumes[item.volumeIndex]
+			volume.backing = lease
+			if err == nil {
+				err = lease.recordSnapshotDrive(ctx, prepared.targetVMID, volume.guestDriveID)
+			}
 		}
 		if lease != nil {
 			prepared.backings = append(prepared.backings, lease)

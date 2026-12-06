@@ -11,6 +11,7 @@ type isolatedLaunchBackings struct {
 	kernel    *protectedBackingLease
 	cloudInit *protectedBackingLease
 	volumes   map[vmVolumeResourceID]*protectedBackingLease
+	guestIDs  map[vmVolumeResourceID]string
 	ordered   []*protectedBackingLease
 }
 
@@ -21,20 +22,24 @@ func prepareIsolatedLaunchBackings(
 	cache *managedCacheLease,
 	spec vmLaunchResourceSpec,
 	record instanceRecord,
+	coldBoot bool,
 ) (_ *isolatedLaunchBackings, returnErr error) {
 	if record.launch == nil || record.lifecycle != instanceLifecycleLaunching || record.vmID != string(spec.vmID) ||
 		record.ownerUID != cache.ownerUID ||
 		record.launch.cacheIdentity != cache.identity {
 		return nil, instanceStateError(record.vmID, "protected backing launch binding is inconsistent")
 	}
-	result := &isolatedLaunchBackings{volumes: make(map[vmVolumeResourceID]*protectedBackingLease)}
+	result := &isolatedLaunchBackings{
+		volumes:  make(map[vmVolumeResourceID]*protectedBackingLease),
+		guestIDs: make(map[vmVolumeResourceID]string),
+	}
 	defer func() {
 		if returnErr != nil {
 			returnErr = errors.Join(returnErr, result.Release(context.WithoutCancel(ctx)))
 		}
 	}()
 	if spec.firecracker.cloudInit == cloudInitPresent {
-		seed, err := cache.protectVMCloudInit(ctx, spec.vmID)
+		seed, err := cache.protectVMCloudInit(ctx, spec.vmID, coldBoot)
 		if err != nil {
 			return nil, err
 		}
@@ -53,6 +58,15 @@ func prepareIsolatedLaunchBackings(
 	}
 	result.rootfs = rootfs
 	result.ordered = append(result.ordered, rootfs)
+	if coldBoot {
+		binding, err := rootfs.Binding(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if binding.bytes < managedVMRootfsMinBytes || binding.bytes > managedVMRootfsMaxBytes {
+			return nil, managedVMResourceValidationError("protected rootfs size is outside launch policy")
+		}
+	}
 	volumes := append([]vmVolumeResourceSpec(nil), spec.firecracker.volumes...)
 	sort.Slice(volumes, func(i, j int) bool { return volumes[i].id < volumes[j].id })
 	for _, volume := range volumes {
@@ -62,6 +76,15 @@ func prepareIsolatedLaunchBackings(
 		}
 		result.volumes[volume.id] = backing
 		result.ordered = append(result.ordered, backing)
+		if backing.record.SnapshotSource {
+			guestID, err := backing.snapshotDriveID(ctx, record.vmID)
+			if err != nil {
+				return nil, err
+			}
+			if guestID != string(volume.id) {
+				result.guestIDs[volume.id] = guestID
+			}
+		}
 	}
 	if err := rootfs.Grant(ctx, record.vmID, record.launch.executionIdentity.uid, vmVolumeReadWrite); err != nil {
 		return nil, err

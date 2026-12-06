@@ -75,6 +75,7 @@ type protectedBackingRecord struct {
 	GrowBytes       uint64                        `json:"grow_bytes,omitempty"`
 	References      []protectedBackingReference   `json:"references"`
 	NextReferences  []protectedBackingReference   `json:"next_references,omitempty"`
+	SnapshotDrive   *protectedSnapshotDrive       `json:"snapshot_drive,omitempty"`
 	SnapshotSource  bool                          `json:"snapshot_source"`
 	KernelDigest    string                        `json:"kernel_digest,omitempty"`
 	Generation      uint64                        `json:"generation,omitempty"`
@@ -105,11 +106,11 @@ type protectedBackingLease struct {
 func (cache *managedCacheLease) protectVMRootfs(
 	ctx context.Context, vmID vmResourceID, expectedBytes uint64,
 ) (*protectedBackingLease, error) {
-	if !isCanonicalManagedResourceID(string(vmID), 32) || expectedBytes < managedVMRootfsMinBytes ||
-		expectedBytes > managedVMRootfsMaxBytes {
+	if expectedBytes != 0 && (expectedBytes < managedVMRootfsMinBytes || expectedBytes > managedVMRootfsMaxBytes) {
 		return nil, managedVMResourceValidationError("protected rootfs selection is invalid")
 	}
-	return protectBacking(ctx, cache, protectedBackingRootfs, string(vmID), expectedBytes, true)
+	// Cold launch selects an existing logical disk and admits its extent from the retained pin.
+	return protectBacking(ctx, cache, protectedBackingRootfs, string(vmID), expectedBytes, expectedBytes != 0)
 }
 
 func (cache *managedCacheLease) protectVMVolume(
@@ -131,8 +132,9 @@ func (cache *managedCacheLease) protectVMKernel(
 func (cache *managedCacheLease) protectVMCloudInit(
 	ctx context.Context,
 	vmID vmResourceID,
+	coldBoot bool,
 ) (*protectedBackingLease, error) {
-	return protectBacking(ctx, cache, protectedBackingCloudInit, string(vmID), 0, true)
+	return protectBacking(ctx, cache, protectedBackingCloudInit, string(vmID), 0, !coldBoot)
 }
 
 func protectedKindIDLength(kind string) int {

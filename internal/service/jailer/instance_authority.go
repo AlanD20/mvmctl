@@ -290,6 +290,9 @@ func (prepared *preparedRelease) registerLaunching(
 	}
 	var existing *instanceRecord
 	if location == nil {
+		if intent.coldBoot {
+			return nil, instanceStateError(intent.vmID, "cold launch requires a previously registered VM")
+		}
 		directories, err = preparedState.slotLease.roots.openUIDDirectories(ctx, caller.uid)
 		if err != nil {
 			return nil, err

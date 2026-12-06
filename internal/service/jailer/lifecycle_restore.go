@@ -89,7 +89,9 @@ func prepareRestoredVMLaunchResources(
 		backings.volumes[selection.id] = volume.backing
 		volumes = append(
 			volumes,
-			pinnedVMVolumeResource{spec: selection, fd: volume.backing.fd, identity: binding.identity},
+			pinnedVMVolumeResource{
+				spec: selection, guestDriveID: volume.guestDriveID, fd: volume.backing.fd, identity: binding.identity,
+			},
 		)
 	}
 	canonical, err := marshalVMFirecrackerLaunchIntent(spec.firecracker)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1199,10 +1200,6 @@ func (op *Operation) vmRespawnFirecracker(
 	if v.KernelID == "" || v.Kernel == nil || v.Kernel.Path == "" {
 		return fmt.Errorf("kernel info is required for VM respawn")
 	}
-	managedRootfsPath := filepath.Join(vmDir, infra.VMRootfsFilename)
-	if _, err := os.Stat(managedRootfsPath); err != nil {
-		return fmt.Errorf("managed VM rootfs is unavailable: %w", err)
-	}
 	if v.ImageID != "" && v.Image == nil {
 		return fmt.Errorf("image info is required for VM respawn")
 	}
@@ -1231,7 +1228,7 @@ func (op *Operation) vmRespawnFirecracker(
 	if err := spawner.WriteToFile(); err != nil {
 		return fmt.Errorf("write firecracker config: %w", err)
 	}
-	receipt, err := spawner.Spawn(ctx)
+	receipt, err := spawner.Relaunch(ctx, state.volumes)
 	if err != nil {
 		slog.Warn("Failed to respawn Firecracker", "vm", v.Name, "error", err)
 		return err
@@ -1265,6 +1262,7 @@ func buildRespawnFirecrackerConfig(
 ) *model.FirecrackerConfig {
 	v := state.vm
 	config := &model.FirecrackerConfig{
+		ColdBoot:            true,
 		NetworkPlacement:    v.NetworkPlacement,
 		CacheRoot:           filepath.Dir(filepath.Dir(vmDir)),
 		KernelID:            v.KernelID,
@@ -1300,6 +1298,9 @@ func buildRespawnFirecrackerConfig(
 	}
 	if v.Network != nil {
 		config.NetworkGateway = v.Network.IPv4Gateway
+		if _, subnet, err := net.ParseCIDR(v.Network.Subnet); err == nil {
+			config.NetworkNetmask = net.IP(subnet.Mask).String()
+		}
 	}
 	if v.Image != nil {
 		config.ImageFSUUID = v.Image.FSUUID
