@@ -48,7 +48,8 @@ type Repository interface {
 	Upsert(ctx context.Context, vm *model.VMItem) error
 	Create(ctx context.Context, vm *model.VMItem) error
 	RecordLaunch(ctx context.Context, vm *model.VMItem) error
-	RecordSnapshotRestore(ctx context.Context, vm *model.VMItem) error
+	// RecordSnapshotRestore atomically publishes the exact staged VM and its new clone rows.
+	RecordSnapshotRestore(ctx context.Context, vm *model.VMItem, clones []model.VolumeItem) error
 	UpdateStatus(ctx context.Context, id string, status model.VMStatus) error
 	// UpdateRuntimeStatuses atomically projects a complete authoritative batch.
 	UpdateRuntimeStatuses(ctx context.Context, updates []model.VMRuntimeStatusUpdate) error
