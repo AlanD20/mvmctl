@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"mvmctl/internal/lib/validators"
 	"mvmctl/pkg/errs"
 )
 
@@ -40,7 +41,7 @@ type FloatingIPGetRequest struct {
 
 // Validate rejects incomplete resource and network identities.
 func (request FloatingIPGetRequest) Validate() error {
-	if !vmIDPattern.MatchString(request.ID) || !networkIDPattern.MatchString(request.NetworkID) {
+	if !validators.IsFloatingIPID(request.ID) || !networkIDPattern.MatchString(request.NetworkID) {
 		return networkAuthorityValidationError(
 			"floating-IP inspection requires complete resource and network identities",
 		)

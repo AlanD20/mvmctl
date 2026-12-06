@@ -602,8 +602,9 @@ Reserve private IPv4 addresses and administer exact guest permissions. See the
 [Guest Control guide](GUEST_CONTROL.md) for ownership, fencing, guest commands and service access.
 
 All commands accept `--network, -n NETWORK`; omission selects the default network. Resource selectors accept a
-name, full ID, unambiguous ID prefix or IPv4 address in that network. Grant inspection and revocation require the
-complete lowercase 32-character grant ID.
+name, full ID, unambiguous ID prefix or IPv4 address in that network. The exact ID spelling, 32 lowercase hexadecimal
+characters, is reserved for IDs and cannot be used as a new reservation name. Grant inspection and revocation
+require the complete lowercase 32-character grant ID.
 
 | Command | Flags | Description |
 |---------|-------|-------------|

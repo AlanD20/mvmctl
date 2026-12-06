@@ -33,7 +33,7 @@ type FloatingIPCreateInput struct {
 }
 
 func (input FloatingIPCreateInput) Validate() error {
-	if err := validators.EntityName(input.Name, "floating IP", 63); err != nil {
+	if err := validators.FloatingIPName(input.Name); err != nil {
 		return err
 	}
 	if input.IPv4 != "" {
