@@ -11,6 +11,10 @@ import (
 // The caller must fetch candidates before filtering by status and propagate errors before rendering any rows.
 // Activation requires the schema-3 lifecycle writer; absence cannot classify a transitional legacy launch.
 func (op *Operation) reconcileVMRuntimeStatus(ctx context.Context, vms []*model.VMItem) error {
+	return op.refreshVMRuntimeStatus(ctx, vms, true)
+}
+
+func (op *Operation) refreshVMRuntimeStatus(ctx context.Context, vms []*model.VMItem, persist bool) error {
 	client := jailer.NewRuntimeStatusClient()
 	observations := make([]jailer.RuntimeStatusObservation, 0, len(vms))
 	for offset := 0; offset < len(vms); offset += jailer.RuntimeStatusMaxVMs {
@@ -39,8 +43,10 @@ func (op *Operation) reconcileVMRuntimeStatus(ctx context.Context, vms []*model.
 			updates = append(updates, model.VMRuntimeStatusUpdate{VMID: observed.VMID, Status: status})
 		}
 	}
-	if err := op.Repos.VM.UpdateRuntimeStatuses(ctx, updates); err != nil {
-		return err
+	if persist {
+		if err := op.Repos.VM.UpdateRuntimeStatuses(ctx, updates); err != nil {
+			return err
+		}
 	}
 	for index, status := range statuses {
 		vms[index].Status = status

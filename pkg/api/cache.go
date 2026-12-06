@@ -113,6 +113,7 @@ func (op *Operation) CachePruneVMs(ctx context.Context, dryRun bool, includeAll 
 			Status:    "error",
 			Code:      "cache.prune_failed",
 			Message:   fmt.Sprintf("Failed to prune VMs: %v", err),
+			Item:      ids,
 			Exception: err,
 		}
 	}
@@ -152,8 +153,12 @@ func (op *Operation) CachePruneMisc(ctx context.Context, dryRun bool) (map[strin
 	binDir := infra.GetBinDir()
 	serviceBinariesCleaned := false
 	if _, err := os.Stat(binDir); err == nil && !dryRun {
-		os.RemoveAll(binDir)
+		if err := os.RemoveAll(binDir); err != nil {
+			return nil, errs.WrapMsg(errs.CodeCacheCleanFailed, "remove cached service binaries", err)
+		}
 		serviceBinariesCleaned = true
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, errs.WrapMsg(errs.CodeCacheCleanFailed, "inspect cached service binaries", err)
 	}
 	appliancePruned := guestfs.PruneAppliance(op.CacheDir, dryRun)
 	warmPruned := op.Services.Cache.PruneWarmImages(ctx, dryRun)
@@ -211,6 +216,11 @@ func (op *Operation) CachePruneAll(ctx context.Context, dryRun bool, includeAll 
 	}
 	vmIDs, err := op.VMPrune(ctx, dryRun, includeAll)
 	collect("vm", vmIDs, err)
+	if err != nil {
+		result := &model.PruneAllResult{PrunedIDs: prunedIDs, FailedIDs: failedIDs, HadRunningVMs: hadRunningVMs}
+		return result, errs.WrapMsg(errs.CodeCacheCleanFailed, "VM prune failed; later resources were not pruned",
+			err, errs.WithDetails(map[string]any{"failures": failures}))
+	}
 	netIDs, err := op.CachePruneNetworks(ctx, dryRun, includeAll)
 	collect("network", netIDs, err)
 	imgIDs, err := op.CachePruneImages(ctx, dryRun, includeAll)
