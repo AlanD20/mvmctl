@@ -159,15 +159,6 @@ func (op *Operation) VMCreate(
 				resultCh <- vmCreateResult{idx: idx, vmID: vmID, err: execErr}
 				return
 			}
-			// Handle volumes (per VM, inside goroutine for independence).
-			if resolved.Volumes != nil && len(resolved.Volumes) > 0 {
-				op.Services.Volume.SetVolumesState(ctx, resolved.Volumes, model.VolumeStatusAttached, &vmInstance.ID)
-				vmInstance.VolumeIDs = make([]string, len(resolved.Volumes))
-				for i, v := range resolved.Volumes {
-					vmInstance.VolumeIDs[i] = v.ID
-				}
-				op.Repos.VM.Upsert(ctx, vmInstance)
-			}
 			// Audit log per VM.
 			op.AuditLog.LogOperation("vm.create", nil, fmt.Sprintf("name=%s", name))
 			resultCh <- vmCreateResult{idx: idx, vmID: vmID, vm: vmInstance}
@@ -225,14 +216,33 @@ func (op *Operation) vmBuilderCreate(
 			} else {
 				execErr = fmt.Errorf("failed to create VM instance model")
 			}
-		} else if err := op.Repos.VM.Upsert(ctx, vmInstance); err != nil {
-			execErr = fmt.Errorf("upsert VM: %w", err)
-		} else if builder.vsockCID > 0 && builder.vsockToken != "" {
-			if err := op.Services.Vsock.PersistConfig(ctx,
-				builder.vsockCID, builder.vmID, builder.name,
-				builder.vsockUDSPath, builder.vsockPort, builder.vsockToken,
-			); err != nil {
-				execErr = fmt.Errorf("persist vsock config: %w", err)
+		} else if err := op.Repos.VM.Create(ctx, vmInstance); err != nil {
+			execErr = fmt.Errorf("create VM record: %w", err)
+		} else {
+			builder.markCreated("vm_record")
+			if builder.vsockCID > 0 && builder.vsockToken != "" {
+				if err := op.Services.Vsock.PersistConfig(ctx,
+					builder.vsockCID, builder.vmID, builder.name,
+					builder.vsockUDSPath, builder.vsockPort, builder.vsockToken,
+				); err != nil {
+					execErr = fmt.Errorf("persist vsock config: %w", err)
+				}
+			}
+			if execErr == nil && len(resolved.Volumes) > 0 {
+				ids := make([]string, 0, len(resolved.Volumes))
+				for _, vol := range resolved.Volumes {
+					ids = append(ids, vol.ID)
+				}
+				if err := op.Repos.Volume.AttachConfiguredVolumes(
+					ctx,
+					vmInstance.ID,
+					ids,
+					op.admitVolumeBacking,
+				); err != nil {
+					execErr = fmt.Errorf("configure VM volumes: %w", err)
+				} else {
+					vmInstance.VolumeIDs = ids
+				}
 			}
 		}
 	}
@@ -634,8 +644,10 @@ func (op *Operation) vmBuilderCleanup(ctx context.Context, builder *VMCreateBuil
 			return fmt.Errorf("remove partial VM directory: %w", err)
 		}
 	}
-	if err := op.Repos.VM.Delete(ctx, builder.vmID); err != nil {
-		return fmt.Errorf("delete partial VM record: %w", err)
+	if builder.wasCreated("vm_record") {
+		if err := op.Repos.VM.Delete(ctx, builder.vmID); err != nil {
+			return fmt.Errorf("delete partial VM record: %w", err)
+		}
 	}
 	return nil
 }
@@ -726,7 +738,7 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 			var vols []*model.VolumeItem
 			for _, vid := range vmLocal.VolumeIDs {
 				v, _ := op.Repos.Volume.Get(ctx, vid)
-				if v != nil {
+				if v != nil && v.VMID != nil && *v.VMID == vmLocal.ID {
 					vols = append(vols, v)
 				}
 			}
@@ -1226,7 +1238,7 @@ func (op *Operation) vmRespawnFirecracker(
 		socketPath := vm.RuntimePath(os.Geteuid(), v.ID, infra.VMConsoleSocketFilename)
 		v.RelaySocketPath = &socketPath
 	}
-	if err := op.Repos.VM.Upsert(ctx, v); err != nil {
+	if err := op.Repos.VM.RecordLaunch(ctx, v); err != nil {
 		_, cleanupErr := jailer.NewVMLifecycleClient().Cleanup(
 			context.WithoutCancel(ctx), jailer.VMCleanupRequest{VMID: v.ID},
 		)

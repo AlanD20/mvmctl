@@ -67,7 +67,7 @@ func (s *Service) CreateDisk(ctx context.Context, vol *model.VolumeItem) (*model
 			errors.Join(err, cleanupErr))
 	}
 
-	if err := s.repo.Upsert(ctx, vol); err != nil {
+	if err := s.repo.Create(ctx, vol); err != nil {
 		return nil, errs.New(errs.CodeVolumeError, fmt.Sprintf("upsert volume after creation: %s", err))
 	}
 
@@ -87,22 +87,29 @@ func (s *Service) ResizeDisk(
 	if err != nil {
 		return nil, err
 	}
-	result, err := jailer.NewProtectedVolumeClient().Grow(ctx, jailer.ProtectedVolumeGrowRequest{
-		CacheRoot: cacheRoot, VolumeID: vol.ID, TargetBytes: uint64(newSizeBytes),
+	var size int64
+	err = s.repo.GrowConfiguredVolume(ctx, vol.ID, func(ctx context.Context) (int64, error) {
+		result, err := jailer.NewProtectedVolumeClient().Grow(ctx, jailer.ProtectedVolumeGrowRequest{
+			CacheRoot: cacheRoot, VolumeID: vol.ID, TargetBytes: uint64(newSizeBytes),
+		})
+		if err != nil {
+			slog.Error("grow authoritative volume storage", "volume_id", vol.ID, "error", err)
+			return 0, err
+		}
+		size = int64(result.LogicalBytes)
+		return size, nil
 	})
 	if err != nil {
-		slog.Error("grow authoritative volume storage", "volume_id", vol.ID, "error", err)
+		if size != 0 {
+			slog.Error("update grown volume projection", "volume_id", vol.ID, "error", err)
+			return nil, errs.WrapMsg(errs.CodeVolumeError,
+				"volume storage was grown; retry the same size to update its local database record", err)
+		}
 		return nil, err
 	}
 
-	vol.SizeBytes = int64(result.LogicalBytes)
+	vol.SizeBytes = size
 	vol.UpdatedAt = time.Now().Format(time.RFC3339)
-
-	if err := s.repo.Upsert(ctx, vol); err != nil {
-		slog.Error("update grown volume projection", "volume_id", vol.ID, "error", err)
-		return nil, errs.WrapMsg(errs.CodeVolumeError,
-			"volume storage was grown; retry the same size to update its local database record", err)
-	}
 
 	return vol, nil
 }

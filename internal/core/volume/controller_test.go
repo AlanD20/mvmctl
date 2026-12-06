@@ -35,6 +35,15 @@ func (w *repoWrapper) Upsert(ctx context.Context, v *model.VolumeItem) error {
 	return w.Repository.Upsert(ctx, v)
 }
 
+func (w *repoWrapper) UpdateOwner(
+	ctx context.Context, id string, expected *string, owner *string, status model.VolumeStatus,
+) error {
+	if w.upsertErr != nil {
+		return w.upsertErr
+	}
+	return w.Repository.UpdateOwner(ctx, id, expected, owner, status)
+}
+
 func (w *repoWrapper) Delete(ctx context.Context, id string) error {
 	if w.checkCtx {
 		if err := ctx.Err(); err != nil {

@@ -23,12 +23,24 @@ type Repository interface {
 	// Upsert inserts or replaces a volume record using INSERT ... ON CONFLICT(id) DO UPDATE.
 	Upsert(ctx context.Context, volume *model.VolumeItem) error
 
+	// Create publishes a new immutable volume ID without replacing an existing row.
+	Create(ctx context.Context, volume *model.VolumeItem) error
+	UpdateSize(ctx context.Context, id string, size int64) error
+	UpdateOwner(ctx context.Context, id string, expected *string, owner *string, status model.VolumeStatus) error
+
 	// Delete removes a volume by ID. No-op if not found.
 	Delete(ctx context.Context, id string) error
 
-	// RemoveProjection atomically clears the exact volume and its configured VM references.
-	// The expected VM IDs must be sorted and verified before authoritative storage removal.
-	RemoveProjection(ctx context.Context, volumeID string, expectedOwner *string, expectedVMIDs []string) error
+	// RemoveConfiguredVolume commits admission before dispatch and clears it with the final projection.
+	RemoveConfiguredVolume(ctx context.Context, id string,
+		admit func(context.Context, *model.VolumeItem, []*model.VMItem, bool) error,
+		remove func(context.Context, string) error) error
+	RequireNoPendingRemoval(ctx context.Context, id string) error
+	GrowConfiguredVolume(ctx context.Context, id string, grow func(context.Context) (int64, error)) error
+	// AttachConfiguredVolumes admits backing and commits both parts of the configured binding under one writer.
+	AttachConfiguredVolumes(ctx context.Context, vmID string, volumeIDs []string,
+		admit func(context.Context, *model.VolumeItem) error) error
+	DetachConfiguredVolume(ctx context.Context, vmID, volumeID string) error
 
 	// FindByIDs returns all volumes matching the given IDs.
 	FindByIDs(ctx context.Context, ids []string) ([]*model.VolumeItem, error)

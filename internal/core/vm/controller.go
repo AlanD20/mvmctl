@@ -267,7 +267,7 @@ func (c *Controller) SnapshotRestore(
 	for _, volume := range result.Volumes {
 		c.vm.VolumeIDs = append(c.vm.VolumeIDs, volume.ID)
 	}
-	if err := c.repo.Upsert(ctx, c.vm); err != nil {
+	if err := c.repo.RecordSnapshotRestore(ctx, c.vm); err != nil {
 		return result, err
 	}
 	return result, nil

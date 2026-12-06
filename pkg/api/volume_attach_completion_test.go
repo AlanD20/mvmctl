@@ -5,16 +5,25 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jmoiron/sqlx"
+
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/core/vm"
+	"mvmctl/internal/core/volume"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/jailer"
 	"mvmctl/internal/testutil"
 	"mvmctl/pkg/errs"
 )
+
+var volumeAttachCompare = cmp.Options{
+	cmpopts.IgnoreFields(model.VMItem{}, "UpdatedAt"),
+	cmpopts.IgnoreFields(model.VolumeItem{}, "UpdatedAt"),
+}
 
 type volumeAttachAuthority struct {
 	result                jailer.VMVolumeResult
@@ -69,7 +78,7 @@ func (guest *volumeReadyGuest) EnsurePCIVolumeReady(ctx context.Context, identit
 
 func TestVolumeAttachCancellationAfterGuestAckRetainsBinding(t *testing.T) {
 	// Rationale: Even an acknowledged device cannot turn a cancelled attach into successful completion.
-	op, vmItem, vol, observed := volumeAttachFixture(t, model.VMStatusRunning)
+	op, vmItem, vol, observed, _ := volumeAttachFixture(t, model.VMStatusRunning)
 	authority := &volumeAttachAuthority{
 		result: jailer.VMVolumeResult{
 			VMID: vmItem.ID, VolumeID: vol.ID, LaunchGeneration: observed.LaunchGeneration, Attached: true,
@@ -85,7 +94,7 @@ func TestVolumeAttachCancellationAfterGuestAckRetainsBinding(t *testing.T) {
 		},
 		cancel: cancel,
 	}
-	err := op.attachVolumeToVM(ctx, vmItem, vol, authority, guest, nil)
+	err := op.attachVolumeToVM(ctx, vmItem, vol, authority, guest, nil, acceptVolumeAdmission)
 	assert.Equal(t, 1, guest.calls)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.Canceled)
@@ -104,36 +113,36 @@ func TestVolumeAttachCancellationAfterGuestAckRetainsBinding(t *testing.T) {
 	}
 }
 
-type volumeAttachFailingVMRepo struct {
-	vm.Repository
-	err error
-}
-
-func (repo *volumeAttachFailingVMRepo) Upsert(context.Context, *model.VMItem) error { return repo.err }
+func acceptVolumeAdmission(context.Context, *model.VolumeItem) error { return nil }
 
 // volumeAttachFixture supplies distinct caller labels and root-derived guest identity.
 func volumeAttachFixture(t *testing.T, status model.VMStatus) (
-	*Operation, *model.VMItem, *model.VolumeItem, jailer.VMVolumeObservation,
+	*Operation, *model.VMItem, *model.VolumeItem, jailer.VMVolumeObservation, *sqlx.DB,
 ) {
 	t.Helper()
-	vmRepo, volumeRepo := testutil.NewVMRepo(), testutil.NewVolumeRepo()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(t.Context(), "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	vmRepo, volumeRepo := vm.NewRepository(database), volume.NewRepository(database)
 	vmItem := &model.VMItem{
 		ID: "33333333333333333333333333333333", Name: "running-source", Status: status,
-		VolumeIDs: []string{"prior-volume"},
+		VolumeIDs: []string{"prior-volume"}, NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID: "image", KernelID: "kernel", BinaryID: "firecracker", CloudInitMode: "off",
+		VCPUCount: 1, MemSizeMiB: 128, DiskSizeMiB: 64,
 	}
 	vol := &model.VolumeItem{
 		ID: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", Name: "named-data",
 		SizeBytes: 4096, Format: model.VolumeFormatRaw, Status: model.VolumeStatusAvailable,
 	}
 	require.NoError(t, vmRepo.Upsert(t.Context(), vmItem))
-	require.NoError(t, volumeRepo.Upsert(t.Context(), vol))
+	require.NoError(t, volumeRepo.Create(t.Context(), vol))
 	op := &Operation{Repos: Repos{VM: vmRepo, Volume: volumeRepo}}
 	observed := jailer.VMVolumeObservation{
 		VMID: vmItem.ID, VolumeID: vol.ID, LaunchGeneration: 7, Attached: true,
 		GuestDriveID: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
 		Serial:       "987654", ExpectedBytes: 4096, MountID: 29, SourceMajor: 1, SourceMinor: 2, SourceInode: 31,
 	}
-	return op, vmItem, vol, observed
+	return op, vmItem, vol, observed, database
 }
 
 func TestVolumeAttachCompletionRetainsBindingUntilExactReadiness(t *testing.T) {
@@ -162,9 +171,10 @@ func TestVolumeAttachCompletionRetainsBindingUntilExactReadiness(t *testing.T) {
 			if status == "" {
 				status = model.VMStatusRunning
 			}
-			op, vmItem, vol, observed := volumeAttachFixture(t, status)
+			op, vmItem, vol, observed, _ := volumeAttachFixture(t, status)
 			if tc.shareable {
 				vol.IsReadOnly, vol.IsShareable = true, true
+				require.NoError(t, op.Repos.Volume.Upsert(t.Context(), vol))
 			}
 			fresh := observed
 			if tc.changedGeneration {
@@ -203,7 +213,7 @@ func TestVolumeAttachCompletionRetainsBindingUntilExactReadiness(t *testing.T) {
 			if tc.acquisitionFailure {
 				guestErr = errors.New("vsock configuration read failed")
 			}
-			err := op.attachVolumeToVM(t.Context(), vmItem, vol, authority, guest, guestErr)
+			err := op.attachVolumeToVM(t.Context(), vmItem, vol, authority, guest, guestErr, acceptVolumeAdmission)
 			assert.Equal(t, tc.wantGuestCalls, guestProbe.calls, "guest contact follows readiness admission")
 			if tc.wantError {
 				require.Error(t, err)
@@ -228,14 +238,14 @@ func TestVolumeAttachCompletionRetainsBindingUntilExactReadiness(t *testing.T) {
 			if !tc.shareable {
 				wantVol.Status, wantVol.VMID = model.VolumeStatusAttached, &vmItem.ID
 			}
-			if diff := cmp.Diff(&wantVol, stored); diff != "" {
+			if diff := cmp.Diff(&wantVol, stored, volumeAttachCompare); diff != "" {
 				t.Errorf("configured volume ownership (-want +got):\n%s", diff)
 			}
 			storedVM, repoErr := op.Repos.VM.Get(t.Context(), vmItem.ID)
 			require.NoError(t, repoErr)
 			wantVM := *vmItem
 			wantVM.VolumeIDs = []string{"prior-volume", vol.ID}
-			if diff := cmp.Diff(&wantVM, storedVM); diff != "" {
+			if diff := cmp.Diff(&wantVM, storedVM, volumeAttachCompare); diff != "" {
 				t.Errorf("configured VM volume set (-want +got):\n%s", diff)
 			}
 		})
@@ -249,7 +259,7 @@ func TestVolumeAttachRootFailureDistinguishesAppliedFromUnknown(t *testing.T) {
 		"root observation proves attachment": {},
 	} {
 		t.Run(name, func(t *testing.T) {
-			op, vmItem, vol, observed := volumeAttachFixture(t, model.VMStatusRunning)
+			op, vmItem, vol, observed, _ := volumeAttachFixture(t, model.VMStatusRunning)
 			rootErr := errors.New("root transport closed before acknowledgment")
 			authority := &volumeAttachAuthority{attachErr: rootErr}
 			if tc.unknown {
@@ -262,7 +272,7 @@ func TestVolumeAttachRootFailureDistinguishesAppliedFromUnknown(t *testing.T) {
 				authority.observations = []jailer.VMVolumeObservation{observed}
 			}
 			guest := &volumeReadyGuest{forbidden: true}
-			err := op.attachVolumeToVM(t.Context(), vmItem, vol, authority, guest, nil)
+			err := op.attachVolumeToVM(t.Context(), vmItem, vol, authority, guest, nil, acceptVolumeAdmission)
 			assert.Zero(t, guest.calls, "an unacknowledged root effect must not contact the guest")
 			require.Error(t, err)
 			assert.ErrorIs(t, err, rootErr)
@@ -286,12 +296,12 @@ func TestVolumeAttachRootFailureDistinguishesAppliedFromUnknown(t *testing.T) {
 				wantVol.Status, wantVol.VMID = model.VolumeStatusAttached, &vmItem.ID
 				wantVM.VolumeIDs = []string{"prior-volume", vol.ID}
 			}
-			if diff := cmp.Diff(&wantVol, stored); diff != "" {
+			if diff := cmp.Diff(&wantVol, stored, volumeAttachCompare); diff != "" {
 				t.Errorf("root-fate volume projection (-want +got):\n%s", diff)
 			}
 			storedVM, repoErr := op.Repos.VM.Get(t.Context(), vmItem.ID)
 			require.NoError(t, repoErr)
-			if diff := cmp.Diff(&wantVM, storedVM); diff != "" {
+			if diff := cmp.Diff(&wantVM, storedVM, volumeAttachCompare); diff != "" {
 				t.Errorf("root-fate VM projection (-want +got):\n%s", diff)
 			}
 		})
@@ -300,34 +310,38 @@ func TestVolumeAttachRootFailureDistinguishesAppliedFromUnknown(t *testing.T) {
 
 func TestVolumeAttachProjectionFailureRetryRepairsWithoutDuplicateBinding(t *testing.T) {
 	// Rationale: A root effect survives a failed second projection; retry must repair rather than roll it back.
-	op, vmItem, vol, observed := volumeAttachFixture(t, model.VMStatusRunning)
+	op, vmItem, vol, observed, database := volumeAttachFixture(t, model.VMStatusRunning)
 	vmRepo := op.Repos.VM
-	projectionErr := errors.New("VM projection unavailable")
-	op.Repos.VM = &volumeAttachFailingVMRepo{Repository: vmRepo, err: projectionErr}
+	_, err := database.ExecContext(
+		t.Context(),
+		`CREATE TRIGGER reject_attachment BEFORE UPDATE OF volume_ids ON vm_instances
+		BEGIN SELECT RAISE(FAIL, 'reference projection rejected'); END`,
+	)
+	require.NoError(t, err)
 	result := jailer.VMVolumeResult{
 		VMID: vmItem.ID, VolumeID: vol.ID, LaunchGeneration: observed.LaunchGeneration, Attached: true,
 	}
 	authority := &volumeAttachAuthority{result: result}
 	guest := &volumeReadyGuest{forbidden: true}
-	err := op.attachVolumeToVM(t.Context(), vmItem, vol, authority, guest, nil)
+	err = op.attachVolumeToVM(t.Context(), vmItem, vol, authority, guest, nil, acceptVolumeAdmission)
 	assert.Zero(t, guest.calls, "failed projection must not contact the guest")
 	require.Error(t, err)
-	assert.ErrorIs(t, err, projectionErr)
+	require.ErrorContains(t, errors.Unwrap(err), "update configured VM volumes")
 	de := errs.AsDomainError(err)
 	assert.Equal(t, errs.CodeDatabaseError, de.Code)
 	assert.Equal(t, true, de.Details["vmm_attached"])
 	assert.Equal(t, true, de.Details["projection_failed"])
 	stored, repoErr := op.Repos.Volume.Get(t.Context(), vol.ID)
 	require.NoError(t, repoErr)
-	assert.Equal(t, model.VolumeStatusAttached, stored.Status)
-	require.NotNil(t, stored.VMID)
-	assert.Equal(t, vmItem.ID, *stored.VMID)
+	assert.Equal(t, model.VolumeStatusAvailable, stored.Status)
+	assert.Nil(t, stored.VMID)
 	storedVM, repoErr := vmRepo.Get(t.Context(), vmItem.ID)
 	require.NoError(t, repoErr)
 	if diff := cmp.Diff([]string{"prior-volume"}, []string(storedVM.VolumeIDs)); diff != "" {
 		t.Errorf("failed VM projection must not change durable state (-want +got):\n%s", diff)
 	}
-	op.Repos.VM = vmRepo
+	_, err = database.ExecContext(t.Context(), `DROP TRIGGER reject_attachment`)
+	require.NoError(t, err)
 	for _, attempt := range []string{"repair", "already complete"} {
 		t.Run(attempt, func(t *testing.T) {
 			currentVM, err := vmRepo.Get(t.Context(), vmItem.ID)
@@ -336,7 +350,10 @@ func TestVolumeAttachProjectionFailureRetryRepairsWithoutDuplicateBinding(t *tes
 			require.NoError(t, err)
 			authority.observations = []jailer.VMVolumeObservation{observed, observed}
 			guest := &volumeReadyGuest{identity: model.PCIVolumeIdentity{Serial: observed.Serial, ExpectedBytes: 4096}}
-			assert.NoError(t, op.attachVolumeToVM(t.Context(), currentVM, currentVol, authority, guest, nil))
+			assert.NoError(
+				t,
+				op.attachVolumeToVM(t.Context(), currentVM, currentVol, authority, guest, nil, acceptVolumeAdmission),
+			)
 			assert.Equal(t, 1, guest.calls)
 			got, err := vmRepo.Get(t.Context(), vmItem.ID)
 			require.NoError(t, err)

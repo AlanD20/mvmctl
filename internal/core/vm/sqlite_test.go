@@ -221,3 +221,31 @@ func TestRepositoryFindBySSHKeyIDMatchesExactStoredValue(t *testing.T) {
 		})
 	}
 }
+
+func TestRepositoryRecordLaunchPreservesCurrentVolumesAndCannotRecreateVM(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	repo := vm.NewRepository(database)
+	item := &model.VMItem{ID: "vm", Name: "vm", NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID: "image", KernelID: "kernel", BinaryID: "binary", VolumeIDs: []string{"current"}}
+	require.NoError(t, repo.Create(ctx, item))
+	staleLaunch := *item
+	staleLaunch.VolumeIDs = []string{"removed"}
+	staleLaunch.Status, staleLaunch.PID = model.VMStatusRunning, 1234
+	require.NoError(t, repo.RecordLaunch(ctx, &staleLaunch))
+	current, err := repo.Get(ctx, item.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, item.VolumeIDs, current.VolumeIDs)
+	assert.Equal(t, model.VMStatusRunning, current.Status)
+	assert.Equal(t, 1234, current.PID)
+
+	require.NoError(t, repo.Delete(ctx, item.ID))
+	require.Error(t, repo.RecordLaunch(ctx, &staleLaunch))
+	require.Error(t, repo.RecordSnapshotRestore(ctx, &staleLaunch))
+	current, err = repo.Get(ctx, item.ID)
+	require.NoError(t, err)
+	assert.Nil(t, current)
+}
