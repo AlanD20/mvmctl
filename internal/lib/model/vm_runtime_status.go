@@ -1,7 +1,9 @@
 package model
 
-// VMRuntimeStatusUpdate projects one authoritative observation into the user-owned VM database.
+// VMRuntimeStatusUpdate pairs root liveness with the previously read SQLite projection.
 type VMRuntimeStatusUpdate struct {
-	VMID   string   `json:"vm_id" db:"id"`
-	Status VMStatus `json:"status" db:"status"`
+	VMID           string
+	Revision       string
+	PreviousStatus VMStatus
+	Status         VMStatus
 }

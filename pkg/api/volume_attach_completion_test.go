@@ -144,6 +144,9 @@ func volumeAttachFixture(t *testing.T, status model.VMStatus) (
 		SizeBytes: 4096, Format: model.VolumeFormatRaw, Status: model.VolumeStatusAvailable,
 	}
 	require.NoError(t, vmRepo.Upsert(t.Context(), vmItem))
+	vmItem, err = vmRepo.Get(t.Context(), vmItem.ID)
+	require.NoError(t, err)
+	require.NotNil(t, vmItem)
 	require.NoError(t, volumeRepo.Create(t.Context(), vol))
 	op := &Operation{Repos: Repos{VM: vmRepo, Volume: volumeRepo}}
 	observed := jailer.VMVolumeObservation{

@@ -64,7 +64,7 @@ func (op *Operation) retireCachePersistentData(
 	}
 	for _, item := range data.volumes {
 		if !dryRun {
-			if err := op.removeVolume(ctx, item, false, op.refreshVMRuntimeStatus, volume.RemoveBacking); err != nil {
+			if err := op.removeVolume(ctx, item, false, observeVMRuntimeStatusUnderWriter, volume.RemoveBacking); err != nil {
 				return retired, errs.WrapMsg(errs.CodeCacheCleanFailed, "retire volume during cache cleanup", err,
 					errs.WithEntity(item.ID))
 			}

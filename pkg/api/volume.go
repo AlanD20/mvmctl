@@ -142,7 +142,7 @@ func (op *Operation) VolumeRemove(ctx context.Context, input inputs.VolumeInput,
 			ctx,
 			vol,
 			force,
-			op.refreshVMRuntimeStatus,
+			observeVMRuntimeStatusUnderWriter,
 			volume.RemoveBacking,
 		); err != nil {
 			results = append(results, errs.OperationResult{
@@ -176,7 +176,7 @@ func (op *Operation) removeVolume(
 	ctx context.Context,
 	vol *model.VolumeItem,
 	force bool,
-	observe func(context.Context, []*model.VMItem, bool) error,
+	observe func(context.Context, []*model.VMItem) error,
 	removeBacking func(context.Context, string) error,
 ) error {
 	var rootDispatched, rootAcknowledged bool
@@ -206,7 +206,7 @@ func (op *Operation) removeVolume(
 				}
 			}
 			if len(references) > 0 {
-				if err := observe(ctx, references, false); err != nil {
+				if err := observe(ctx, references); err != nil {
 					return errs.WrapMsg(errs.CodeVolumeError, "observe the runtime of referencing VMs", err)
 				}
 				for _, item := range references {
@@ -294,7 +294,7 @@ func (op *Operation) VolumeResize(ctx context.Context, input inputs.VolumeCreate
 	_, err = op.Services.Volume.ResizeDisk(ctx, vol, sizeBytes, func(
 		ctx context.Context, references []*model.VMItem,
 	) error {
-		if err := op.refreshVMRuntimeStatus(ctx, references, false); err != nil {
+		if err := observeVMRuntimeStatusUnderWriter(ctx, references); err != nil {
 			return errs.WrapMsg(errs.CodeVolumeResizeFailed, "failed to admit attached VM runtime", err)
 		}
 		for _, vmItem := range references {
@@ -579,7 +579,7 @@ func volumeAttachPending(vmID, volumeID, message string, cause error, deferred b
 // A stopped configuration projection is valid only after root is observed under the writer.
 func (op *Operation) requireStoppedVolumeConfiguration(ctx context.Context, vmID string) error {
 	item := &model.VMItem{ID: vmID}
-	if err := op.refreshVMRuntimeStatus(ctx, []*model.VMItem{item}, false); err != nil {
+	if err := observeVMRuntimeStatusUnderWriter(ctx, []*model.VMItem{item}); err != nil {
 		return err
 	}
 	if item.Status != model.VMStatusStopped && item.Status != model.VMStatusCrashed {

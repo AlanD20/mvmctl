@@ -32,8 +32,7 @@ func TestVolumeRemoveChecksEverySharedReferenceBeforeEffects(t *testing.T) {
 
 	for _, status := range []model.VMStatus{model.VMStatusRunning, model.VMStatusPaused, model.VMStatusStarting} {
 		t.Run(string(status), func(t *testing.T) {
-			observe := func(_ context.Context, vms []*model.VMItem, persist bool) error {
-				assert.False(t, persist)
+			observe := func(_ context.Context, vms []*model.VMItem) error {
 				var ids []string
 				for _, item := range vms {
 					ids = append(ids, item.ID)
@@ -202,7 +201,7 @@ func volumeRemovalPeer(t *testing.T, database *sqlx.DB) *Operation {
 	return &Operation{Repos: Repos{Volume: volume.NewRepository(peer), VM: vm.NewRepository(peer)}}
 }
 
-func observeVolumeRemovalStopped(_ context.Context, items []*model.VMItem, _ bool) error {
+func observeVolumeRemovalStopped(_ context.Context, items []*model.VMItem) error {
 	for _, item := range items {
 		item.Status = model.VMStatusStopped
 	}

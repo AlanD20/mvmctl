@@ -59,8 +59,8 @@ type Repository interface {
 		ctx context.Context, vm *model.VMItem, clones []model.VolumeItem, verify func(context.Context) error,
 	) error
 	UpdateStatus(ctx context.Context, id string, status model.VMStatus) error
-	// UpdateRuntimeStatuses atomically projects a complete authoritative batch.
-	UpdateRuntimeStatuses(ctx context.Context, updates []model.VMRuntimeStatusUpdate) error
+	// ReconcileRuntimeStatuses checks the complete batch against its original revisions and optionally projects it.
+	ReconcileRuntimeStatuses(ctx context.Context, updates []model.VMRuntimeStatusUpdate, persist bool) error
 	// nil pid clears the PID field.
 	UpdatePID(ctx context.Context, id string, pid *int) error
 	UpdateProcessInfo(ctx context.Context, id string, pid *int, processStartTime *int64) error

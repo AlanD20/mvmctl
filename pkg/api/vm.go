@@ -1203,7 +1203,7 @@ func (op *Operation) vmRespawnFirecracker(
 		ctx context.Context, status model.VMStatus, volumes []*model.VolumeItem,
 	) (*model.VMItem, error) {
 		v.Status = status
-		if err := op.refreshVMRuntimeStatus(ctx, []*model.VMItem{v}, false); err != nil {
+		if err := observeVMRuntimeStatusUnderWriter(ctx, []*model.VMItem{v}); err != nil {
 			return nil, err
 		}
 		switch v.Status {

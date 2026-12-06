@@ -58,6 +58,7 @@ type VMItem struct {
 	ID               string             `json:"id"              db:"id"`
 	Name             string             `json:"name"            db:"name"`
 	Status           VMStatus           `json:"status"          db:"status"`
+	RuntimeRevision  string             `json:"-"               db:"runtime_revision"`
 	PID              int                `json:"pid"             db:"pid"`
 	IPv4             string             `json:"ipv4"            db:"ipv4"`
 	MAC              string             `json:"mac"             db:"mac"`

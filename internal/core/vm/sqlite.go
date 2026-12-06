@@ -636,10 +636,10 @@ func (r *sqliteRepo) UpdateStatus(ctx context.Context, id string, status model.V
 	return err
 }
 
-// UpdateRuntimeStatuses commits every changed observation together or leaves the projection untouched.
-func (r *sqliteRepo) UpdateRuntimeStatuses(
+func (r *sqliteRepo) ReconcileRuntimeStatuses(
 	ctx context.Context,
 	updates []model.VMRuntimeStatusUpdate,
+	persist bool,
 ) (returnErr error) {
 	if len(updates) == 0 {
 		return nil
@@ -654,10 +654,15 @@ func (r *sqliteRepo) UpdateRuntimeStatuses(
 				errors.Join(returnErr, err))
 		}
 	}()
+
+	var unchanged []model.VMRuntimeStatusUpdate
 	for _, update := range updates {
-		result, err := tx.ExecContext(ctx,
-			"UPDATE vm_instances SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-			update.Status, update.VMID)
+		if !persist || update.Status == update.PreviousStatus {
+			unchanged = append(unchanged, update)
+			continue
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE vm_instances SET status = ?, updated_at = CURRENT_TIMESTAMP
+			WHERE id = ? AND runtime_revision = ?`, update.Status, update.VMID, update.Revision)
 		if err != nil {
 			return errs.WrapMsg(errs.CodeDatabaseError, "project VM runtime status", err)
 		}
@@ -666,13 +671,56 @@ func (r *sqliteRepo) UpdateRuntimeStatuses(
 			return errs.WrapMsg(errs.CodeDatabaseError, "read VM runtime status projection count", err)
 		}
 		if count != 1 {
-			return errs.New(errs.CodeDatabaseError, "VM disappeared during runtime status projection")
+			return staleRuntimeProjection(update.VMID)
 		}
+	}
+	// Check unchanged rows too. A concurrent pause can invalidate a result that
+	// initially needed no write. Checking after writes also avoids upgrading a read transaction.
+	if err := checkRuntimeRevisions(ctx, tx, unchanged); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return errs.WrapMsg(errs.CodeDatabaseError, "commit VM runtime status projection", err)
 	}
 	return nil
+}
+
+func checkRuntimeRevisions(ctx context.Context, tx *sqlx.Tx, updates []model.VMRuntimeStatusUpdate) error {
+	// Bound the parameter count independently of the size of the full selection.
+	const chunkSize = 400
+	for offset := 0; offset < len(updates); offset += chunkSize {
+		batch := updates[offset:min(offset+chunkSize, len(updates))]
+		ids := make([]string, 0, len(batch))
+		for _, update := range batch {
+			ids = append(ids, update.VMID)
+		}
+		query, args, err := sqlx.In("SELECT id, runtime_revision FROM vm_instances WHERE id IN (?)", ids)
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "build VM runtime revision check", err)
+		}
+		var current []struct {
+			ID       string `db:"id"`
+			Revision string `db:"runtime_revision"`
+		}
+		if err := tx.SelectContext(ctx, &current, query, args...); err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "check VM runtime revisions", err)
+		}
+		revisions := make(map[string]string, len(current))
+		for _, item := range current {
+			revisions[item.ID] = item.Revision
+		}
+		for _, update := range batch {
+			if revision, exists := revisions[update.VMID]; !exists || revision != update.Revision {
+				return staleRuntimeProjection(update.VMID)
+			}
+		}
+	}
+	return nil
+}
+
+func staleRuntimeProjection(id string) error {
+	return errs.New(errs.CodeVMStateInvalid, "VM runtime changed while observing it. Retry the operation",
+		errs.WithClass(errs.ClassRetryable), errs.WithEntity(id))
 }
 
 func (r *sqliteRepo) UpdatePID(ctx context.Context, id string, pid *int) error {

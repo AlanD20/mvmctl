@@ -201,14 +201,17 @@ func TestVMRebootRejectsUnsupportedOrMissingVolumesBeforeStop(t *testing.T) {
 			require.NoError(t, volumeRepo.Upsert(t.Context(), &model.VolumeItem{
 				ID: relaunchTestVolumeID, Name: "data", Format: tc.format,
 			}))
-			original := model.VMItem{
+			vmItem := &model.VMItem{
 				ID: relaunchTestVMID, Name: "vm-volumes", Status: model.VMStatusRunning,
 				VolumeIDs: tc.ids, CgroupLimits: model.VMCgroupLimits{PolicyVersion: 1},
 				Volumes: []*model.VolumeItem{{ID: "stale", Format: model.VolumeFormatRaw}},
 			}
-			vmItem := original
 			vmRepo := testutil.NewVMRepo()
-			require.NoError(t, vmRepo.Upsert(t.Context(), &vmItem))
+			require.NoError(t, vmRepo.Upsert(t.Context(), vmItem))
+			persisted, err := vmRepo.Get(t.Context(), vmItem.ID)
+			require.NoError(t, err)
+			require.NotNil(t, persisted)
+			before := *persisted
 			runner := &testutil.FakeRunner{}
 			old := system.DefaultRunner
 			system.DefaultRunner = runner
@@ -224,9 +227,9 @@ func TestVMRebootRejectsUnsupportedOrMissingVolumesBeforeStop(t *testing.T) {
 			assert.Equal(t, tc.code, errs.AsDomainError(result.Items[0].Exception).Code)
 			assert.Equal(t, "error", result.Items[0].Status)
 			assert.Empty(t, runner.Calls)
-			stored, err := vmRepo.Get(t.Context(), original.ID)
+			stored, err := vmRepo.Get(t.Context(), vmItem.ID)
 			require.NoError(t, err)
-			testutil.AssertDiff(t, &original, stored)
+			testutil.AssertDiff(t, &before, stored)
 		})
 	}
 }

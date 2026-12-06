@@ -147,6 +147,7 @@ CREATE TABLE vm_instances (
     status TEXT NOT NULL,
     pid INTEGER NOT NULL,
     process_start_time INTEGER NULL,
+    runtime_revision TEXT NOT NULL DEFAULT (hex(randomblob(16))),
     network_placement TEXT NOT NULL DEFAULT 'managed' CHECK(network_placement IN ('managed', 'networkless')),
     ipv4 TEXT NOT NULL CHECK(
         (network_placement = 'managed' AND ipv4 GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*') OR
@@ -201,6 +202,12 @@ CREATE TABLE vm_instances (
 CREATE INDEX idx_vm_instances_name ON vm_instances(name);
 CREATE INDEX idx_vm_instances_status ON vm_instances(status);
 CREATE INDEX idx_vm_instances_jailer_binary ON vm_instances(jailer_binary_id);
+
+-- Even a same-status lifecycle write invalidates an earlier root observation.
+CREATE TRIGGER advance_vm_runtime_revision AFTER UPDATE OF status, pid, process_start_time ON vm_instances
+BEGIN
+    UPDATE vm_instances SET runtime_revision = hex(randomblob(16)) WHERE id = NEW.id;
+END;
 
 -- A removed VM releases only the data volumes it still owns.
 CREATE TRIGGER release_removed_vm_volumes AFTER DELETE ON vm_instances
