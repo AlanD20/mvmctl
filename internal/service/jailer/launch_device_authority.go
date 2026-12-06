@@ -348,7 +348,8 @@ func (metadata vmLaunchDeviceAuthority) admitVolumeCount(count int) error {
 	if !metadata.PCIEnabled || metadata.Release.Version != infra.QualifiedVMLaunchFirecrackerVersion {
 		return instanceValidationError("live device changes require the admitted Firecracker PCI release")
 	}
-	return validateManagedPCITopology(metadata.Release.Architecture, metadata.CloudInit, metadata.Vsock, count)
+	return validateManagedPCITopology(metadata.Release.Architecture, metadata.NetworkPlacement,
+		metadata.CloudInit, metadata.Vsock, count)
 }
 
 func (metadata vmLaunchDeviceAuthority) matchesConfig(config managedFirecrackerConfig) error {
