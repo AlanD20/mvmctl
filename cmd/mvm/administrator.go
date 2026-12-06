@@ -11,6 +11,7 @@ import (
 	"mvmctl/internal/app"
 	"mvmctl/internal/cli"
 	"mvmctl/internal/cli/common"
+	"mvmctl/pkg/errs"
 )
 
 // hostAdministratorHelp keeps both administrator help forms outside ordinary initialization.
@@ -50,9 +51,21 @@ func runHostAdministrator(
 		return err
 	})
 	var help bytes.Buffer
+	var helpErr error
+	renderHelp := root.HelpFunc()
+	root.SetHelpFunc(func(cmd *cobra.Command, args []string) {
+		if cmd.Flags().NArg() != 0 {
+			helpErr = errs.New(errs.CodeValidationFailed, "unexpected host administrator arguments")
+			return
+		}
+		renderHelp(cmd, args)
+	})
 	root.SetOut(&help)
 	root.SetArgs(args)
 	err := root.ExecuteContext(ctx)
+	if err == nil {
+		err = helpErr
+	}
 	structured, _ := root.PersistentFlags().GetBool("json")
 	if structured {
 		if !common.StructuredOutput() {

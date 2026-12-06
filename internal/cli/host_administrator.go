@@ -25,6 +25,9 @@ func NewHostAdministratorRoot(run func(*cobra.Command, string, bool) error) *cob
 		return errs.WrapMsg(errs.CodeValidationFailed, "invalid host administrator flags", err)
 	})
 	root.AddCommand(host)
+	// Cobra discovers the command before registering its default local help flag.
+	root.InitDefaultHelpFlag()
+	host.InitDefaultHelpFlag()
 	root.SetHelpCommand(&cobra.Command{
 		Use:  "help [command]",
 		Args: cobra.ExactArgs(2),
@@ -47,7 +50,7 @@ func newHostAdministratorCommands(run func(*cobra.Command, string, bool) error) 
 		Short: "Host configuration",
 		Long:  "Inspect host state and manage host configuration. Run administrator operations through sudo or direct root.",
 	}
-	host.AddCommand(&cobra.Command{
+	install := &cobra.Command{
 		Use:   "install-system",
 		Short: "Install or upgrade the trusted system mvm binary",
 		Long: fmt.Sprintf(`Install or upgrade the trusted system mvm binary at %s.
@@ -59,8 +62,15 @@ Installation accepts no flags or arguments.`, infra.SystemBinaryPath),
 		Args: cobra.NoArgs,
 		// Installation still uses the exact pre-Cobra entry point.
 		RunE: requireHostAdministratorCommand,
-	})
+	}
+	install.SetUsageTemplate(`Usage:
+  {{.CommandPath}}
+
+Flags:
+{{.LocalFlags.FlagUsages | trimTrailingWhitespaces}}
+`)
 	host.AddCommand(
+		install,
 		newHostAdministratorCommand("init", "Initialize the host and enroll an operator", run),
 		newHostAdministratorCommand("reset", "Restore recorded host settings and disable admission", run),
 	)

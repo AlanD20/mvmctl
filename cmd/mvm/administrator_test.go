@@ -30,6 +30,14 @@ func TestHostAdministratorHelpFormsMatchWithoutRunningOperations(t *testing.T) {
 			assert.Contains(t, flagUsage.String(), "mvm host "+action)
 			assert.Equal(t, action == "reset", bytes.Contains(flagUsage.Bytes(), []byte("--force")))
 			assert.Equal(t, action != "install-system", bytes.Contains(flagUsage.Bytes(), []byte("--operator")))
+			assert.Equal(t, action != "install-system", bytes.Contains(flagUsage.Bytes(), []byte("--json")))
+			if action != "install-system" {
+				for _, args := range [][]string{{"--help", "host", action}, {"host", "--help", action}} {
+					var precedingFlagUsage bytes.Buffer
+					require.Zero(t, runHostAdministrator(t.Context(), args, entry, &precedingFlagUsage))
+					assert.Equal(t, flagUsage.String(), precedingFlagUsage.String())
+				}
+			}
 		})
 	}
 }
@@ -95,6 +103,7 @@ func TestRun_MalformedAdministratorInvocationsStayBeforeOrdinaryInitialization(t
 		{"host", "init", "--operator", "alice", "--operator", "bob"},
 		{"host", "--", "init"},
 		{"host", "reset", "--force", "unexpected"},
+		{"host", "init", "--help", "unexpected"},
 	} {
 		exit := run(t.Context(), args, entrypoints{
 			hostAdministrator: func(context.Context, string, string, bool) (*app.HostAdministratorResult, error) {
