@@ -22,14 +22,22 @@ func (uid *networkStoreUID) readRecord(
 	}
 	record, err := decodeNetworkAuthorityRecord(raw)
 	if err != nil {
-		return networkAuthorityRecord{}, false, appendNetworkAuthorityError(err, "close network authority record", readErr)
+		return networkAuthorityRecord{}, false, appendNetworkAuthorityError(
+			err,
+			"close network authority record",
+			readErr,
+		)
 	}
 	if record.ownerUID != uid.uid || record.networkID != networkID {
 		err := networkAuthorityCorruptError(
 			"network authority record identity is inconsistent",
 			nil,
 		)
-		return networkAuthorityRecord{}, false, appendNetworkAuthorityError(err, "close network authority record", readErr)
+		return networkAuthorityRecord{}, false, appendNetworkAuthorityError(
+			err,
+			"close network authority record",
+			readErr,
+		)
 	}
 	return record, true, readErr
 }

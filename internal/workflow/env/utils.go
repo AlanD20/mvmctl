@@ -83,7 +83,10 @@ func ResolveWorkflowID(specOrID string) (string, error) {
 	info, err := os.Lstat(filepath.Join(statesDir, specOrID))
 	if err == nil {
 		if !info.IsDir() {
-			return "", errs.New(errs.CodeValidationFailed, fmt.Sprintf("workflow state %q is not a directory", specOrID))
+			return "", errs.New(
+				errs.CodeValidationFailed,
+				fmt.Sprintf("workflow state %q is not a directory", specOrID),
+			)
 		}
 		return specOrID, nil
 	}

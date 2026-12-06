@@ -396,7 +396,11 @@ func (state *mutationLeaseState) verifyCascadeFloatingIPBindings(
 			binding.OwnerVMID != "" || binding.OwnerLaunchGeneration != 0 || binding.Lifetime != "" ||
 			binding.LeaseDuration != 0 || binding.Generation == 0 || !validResourceID(binding.ID) ||
 			!binding.IPv4.Is4() || !binding.IPv4.IsPrivate() {
-			return generationAuthorityError("network removal floating-IP plan is not exact ownerless authority", nil, nil)
+			return generationAuthorityError(
+				"network removal floating-IP plan is not exact ownerless authority",
+				nil,
+				nil,
+			)
 		}
 		if _, exists := selected[binding.ID]; exists {
 			return generationAuthorityError("network removal floating-IP plan contains a duplicate identity", nil, nil)

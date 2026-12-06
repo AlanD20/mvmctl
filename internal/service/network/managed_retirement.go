@@ -44,7 +44,10 @@ func newManagedNetworkRetirement(
 	history := sha256.New()
 	for index, record := range selected {
 		if record.OwnerUID != network.ownerUID || index > 0 && selected[index-1].ID == record.ID {
-			return managedNetworkRetirement{}, networkAuthorityCorruptError("floating-IP removal inventory differs", nil)
+			return managedNetworkRetirement{}, networkAuthorityCorruptError(
+				"floating-IP removal inventory differs",
+				nil,
+			)
 		}
 		if !record.Retired {
 			next, err := floatingIPRetirementRecord(record)

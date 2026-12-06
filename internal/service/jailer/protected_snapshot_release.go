@@ -36,7 +36,9 @@ func requireNetworkSnapshotReferencesAbsent(
 	ctx context.Context, policy instanceAuthorityPolicy, ownerUID uint32, networkID string,
 ) error {
 	if ownerUID == 0 || ownerUID == math.MaxUint32 || !isCanonicalManagedResourceID(networkID, 64) {
-		return instanceValidationError("protected snapshot network dependency requires exact owner and network identity")
+		return instanceValidationError(
+			"protected snapshot network dependency requires exact owner and network identity",
+		)
 	}
 	return requireProtectedSnapshotReferencesAbsent(ctx, policy, protectedSnapshotDependency{
 		ownerUID: ownerUID, networkID: networkID,

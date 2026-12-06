@@ -188,7 +188,11 @@ func (authority *persistentGenerationAuthority) acquireWithRetirement(
 		record.lifecycle == generationRecordApplying
 	if mode.committedOnly && !admitHistorical && !admitApplying &&
 		(!found || record.binding != binding || record.lifecycle != generationRecordCommitted) {
-		return nil, generationAuthorityError("network removal requires a committed current firewall generation", nil, nil)
+		return nil, generationAuthorityError(
+			"network removal requires a committed current firewall generation",
+			nil,
+			nil,
+		)
 	}
 	if !found {
 		// CRITICAL: Only the production concrete network hold can establish initial authority, and only
