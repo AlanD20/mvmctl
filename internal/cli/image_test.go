@@ -69,6 +69,54 @@ func TestNewImageCmd(t *testing.T) {
 	})
 }
 
+func TestImageImportResolvesNameAndVersion(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		wantVersion string
+	}{
+		{"embedded version", []string{"my-image:v1", "source.raw"}, "v1"},
+		{"flag version", []string{"my-image", "source.raw", "--version", "v2"}, "v2"},
+		{"flag overrides embedded version", []string{"my-image:v1", "source.raw", "--version", "v2"}, "v2"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var imported inputs.ImageImportInput
+			mock := &testutil.MockImageAPI{
+				ImageImportFunc: func(
+					_ context.Context, input inputs.ImageImportInput, _ event.OnProgressCallback,
+				) (*model.ImageItem, error) {
+					imported = input
+					return &model.ImageItem{Name: input.Name}, nil
+				},
+			}
+			cmd := cli.NewImageCmd(mock, nil)
+			cmd.SetArgs(append([]string{"import"}, tt.args...))
+
+			require.NoError(t, cmd.Execute())
+			assert.Equal(t, "my-image", imported.Name)
+			assert.Equal(t, tt.wantVersion, imported.Version)
+			assert.Equal(t, "source.raw", imported.Source)
+		})
+	}
+}
+
+func TestImageWarmRejectsSelectorWithAll(t *testing.T) {
+	mock := &testutil.MockImageAPI{
+		ImageWarmFunc: func(
+			_ context.Context, _ inputs.ImageInput, _ bool, _ event.OnProgressCallback,
+		) ([]string, error) {
+			t.Error("image warm must reject conflicting operands before calling the API")
+			return nil, nil
+		},
+	}
+	cmd := cli.NewImageCmd(mock, nil)
+	cmd.SetArgs([]string{"warm", "my-image", "--all"})
+
+	require.ErrorContains(t, cmd.Execute(), "--all cannot be used with an image selector")
+}
+
 // --- image ls (via image ls) ---
 // Rationale: Image listing is the primary user-facing output for image
 // operations. A broken list command prevents users from discovering available

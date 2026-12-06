@@ -61,6 +61,7 @@ func newKernelListCmd(kernelAPI api.KernelAPI, configAPI api.ConfigAPI) *cobra.C
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
+		Args:    cobra.NoArgs,
 		Short:   "List cached kernels (or available remote kernels with --remote)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if remote {
@@ -222,7 +223,7 @@ func newKernelRemoveCmd(kernelAPI api.KernelAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "rm [selectors...]",
+		Use:               "rm <selector>...",
 		Aliases:           []string{"remove", "delete", "del"},
 		Short:             "Remove one or more kernels",
 		ValidArgsFunction: completeKernelIDs,
@@ -267,7 +268,7 @@ func newKernelRemoveCmd(kernelAPI api.KernelAPI) *cobra.Command {
 func newKernelInspectCmd(kernelAPI api.KernelAPI) *cobra.Command {
 
 	cmd := &cobra.Command{
-		Use:               "inspect [selector]",
+		Use:               "inspect <selector>",
 		Short:             "Show detailed information about a kernel",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeKernelIDs,
@@ -297,7 +298,7 @@ func newKernelInspectCmd(kernelAPI api.KernelAPI) *cobra.Command {
 
 func newKernelDefaultCmd(kernelAPI api.KernelAPI) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:               "default [selector]",
+		Use:               "default <selector>",
 		Short:             "Set a kernel as the default",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeKernelIDs,
@@ -322,7 +323,7 @@ func newKernelImportCmd(kernelAPI api.KernelAPI) *cobra.Command {
 	var setDefault bool
 
 	cmd := &cobra.Command{
-		Use:   "import [name] [path]",
+		Use:   "import <name> <path>",
 		Short: "Register a vmlinux file as a kernel in the database",
 		Long: `Register a vmlinux file as a kernel in the database.
 
