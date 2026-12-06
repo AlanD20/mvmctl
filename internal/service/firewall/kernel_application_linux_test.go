@@ -699,6 +699,22 @@ func TestKernelApplicationConnectionRestoresAfterPostSetnsConstructorCancellatio
 	}
 }
 
+func TestKernelApplicationConnectionClosesAfterConstructorCancels(t *testing.T) {
+	t.Parallel()
+
+	identity := generationNamespaceIdentity{device: 41, inode: 73}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	connection := &recordingKernelApplicationConnection{}
+	fixture := newKernelApplicationNamespaceFixture(identity, connection)
+	fixture.newConnectionHook = cancel
+
+	got, err := openKernelApplicationConnectionOnWorker(ctx, fixture.applicationDeps(), 20, identity)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, got)
+	assert.Equal(t, 1, connection.closeCalls)
+}
+
 func TestKernelApplicationSocketConfigurationSetsDeadlineAndVerifiedScaleBuffers(t *testing.T) {
 	t.Parallel()
 

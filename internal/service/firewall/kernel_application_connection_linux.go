@@ -206,6 +206,7 @@ func openKernelApplicationConnectionOnWorker(
 	hostFD := -1
 	currentFD := -1
 	hostIdentity := generationNamespaceIdentity{}
+	var connection kernelApplicationConnection
 	defer func() {
 		cleanupCtx := context.WithoutCancel(ctx)
 		if mustRestore {
@@ -221,8 +222,8 @@ func openKernelApplicationConnectionOnWorker(
 		if threadLocked && (!mustRestore || restoreSafe) {
 			returnErr = errors.Join(returnErr, deps.unlockThread(cleanupCtx))
 		}
-		if returnErr != nil && returnConnection != nil {
-			returnErr = errors.Join(returnErr, returnConnection.close())
+		if returnErr != nil && connection != nil {
+			returnErr = errors.Join(returnErr, connection.close())
 			returnConnection = nil
 		}
 	}()
@@ -265,17 +266,17 @@ func openKernelApplicationConnectionOnWorker(
 	if currentIdentity != targetIdentity {
 		return nil, errors.New("kernel application worker entered the wrong network namespace")
 	}
-	returnConnection, err = deps.newConnection(ctx)
+	connection, err = deps.newConnection(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("create lasting kernel application connection: %w", err)
 	}
-	if returnConnection == nil {
+	if connection == nil {
 		return nil, errors.New("lasting kernel application constructor returned no connection")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return returnConnection, nil
+	return connection, nil
 }
 
 func restoreKernelApplicationNamespace(
