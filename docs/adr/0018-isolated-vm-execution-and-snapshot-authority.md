@@ -52,6 +52,9 @@ the isolation prerequisite after previously pausing it for a separate design dec
   observation proves its VM stopped; ambiguous or missing VM identity refuses removal. The same stopped-VM requirement
   applies to growth of an attached volume, without requiring detach. Unattached volumes may grow normally. Root
   protected-backing reference checks remain the final authority against a concurrent launch or retained writer.
+- Live attach and detach confirm current root state for the same VM launch while holding the SQLite writer
+  for the configured binding. A delayed or missing acknowledgment cannot override a newer attachment state.
+  The pending removal fence is checked before observing or changing that binding.
 - Running-VM attachment completion requires authenticated guest readiness for the root-derived serial and capacity,
   a bound `virtio_blk` device, and a final unchanged root attachment/generation observation. A sysfs rescan's successful
   exit is not sufficient. Paused attachment is staged with an explicit retryable deferred-readiness result; resume
@@ -173,6 +176,9 @@ not an ordinary-launch fallback or a general resurrection mechanism.
   remains a soft deletion that retains protected backing.
 - Pull and explicit import authorize protected publication after the ID-derived caller leaf exists and before the
   public database projection is published. Launch and restore cannot reopen a retired kernel through caller state.
+- Pull, import, and removal hold one per-cache, per-ID caller lock through their file and SQLite effects. The
+  privileged receiver checks the connected caller and that lock under the root kernel lock before publishing
+  intent. An abandoned request cannot later overtake a replacement caller.
 - A completed retirement may be explicitly reimported only from identical bytes, proven by hashing the new protected
   candidate against the retained root digest. Kernel-only intermediate phases retain candidate identity across retries;
   publication rechecks the digest and advances the backing generation once. Retained bindings compare generation
