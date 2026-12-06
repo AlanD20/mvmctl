@@ -195,17 +195,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- SSH key removal preserves private keys and original external files. VMs that reference a key block removal.
+- SSH key removal deletes verified managed copies and generated pairs. Imported originals, explicitly selected
+  output files, and changed files are preserved. VMs that reference a key block removal.
 - Snapshot removal resolves each selector once and resumes incomplete directory cleanup before dropping its record.
 - Image removal preserves unrelated warm files and images needed by snapshots.
 - Network removal checks durable VM and floating IP references before lowering the bridge. Traffic policy removal
   preserves a replacement grant, and revoking a host grant also blocks established guest-to-host traffic.
+- Forced network removal verifies all dependencies before retiring unassociated floating IPs. Interrupted removal
+  resumes the recorded plan and does not restore retired policy projections.
 - VM cache pruning reports failed removals and stops bulk cleanup before later resources. VM prune previews leave
   recorded status unchanged. Cleanup commands reject stray arguments and ambiguous environment selectors.
 - VM removal records retirement before shutdown so the same VM cannot restart during cleanup. Stopped VMs and
-  snapshots protect the exact Firecracker/Jailer pair they need.
+  snapshots protect the exact Firecracker/Jailer pair they need. The binary catalog reconciles from the current root
+  release, so a delayed result cannot hide an identical reinstall.
 - Volume removal checks every configured attachment, including shared read-only attachments. It clears VM disk lists
-  only after root confirms backing removal.
+  only after root confirms backing removal. VM removal releases only volumes it still owns, and snapshot restore
+  publishes the VM and its cloned-volume records together.
 - Cache clean retires managed snapshots and volumes before removing dependent resources. It rejects mounted data and
   changed cache paths. The uninstaller can resume when the original cache and its retained quarantine still match.
 - Match resource ID prefixes literally while preserving selector precedence.
