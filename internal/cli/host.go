@@ -8,50 +8,11 @@ import (
 
 	"mvmctl/internal/infra"
 	"mvmctl/pkg/api"
-	"mvmctl/pkg/errs"
 
 	"mvmctl/internal/cli/common"
 
 	"github.com/spf13/cobra"
 )
-
-// formatChange returns a concise one-line description of a host change.
-func formatChange(mechanism, setting, appliedValue, originalValue string) string {
-	switch mechanism {
-	case "file_create", "file_remove":
-		return fmt.Sprintf("%s: created %s", setting, appliedValue)
-	case "groupadd":
-		return fmt.Sprintf("group '%s' created", appliedValue)
-	case "usermod":
-		// Only use 2-part form when exactly 2 parts.
-		// For "user:group:extra", fall back to displaying the full value.
-		parts := strings.Split(appliedValue, ":")
-		user := appliedValue
-		group := appliedValue
-		if len(parts) == 2 {
-			user = parts[0]
-			group = parts[1]
-		}
-		return fmt.Sprintf("user '%s' added to group '%s'", user, group)
-	case "sysctl":
-		if originalValue == "" {
-			originalValue = "0"
-		}
-		return fmt.Sprintf("%s: %s → %s", setting, originalValue, appliedValue)
-	case "modprobe":
-		if setting == "kernel_module_load" {
-			return fmt.Sprintf("loaded kernel module '%s'", appliedValue)
-		}
-	case "network_create":
-		return fmt.Sprintf("Default network '%s' ready", appliedValue)
-	}
-	// Fallback: use %q for repr-style display (proper escaping of quotes, backslashes, newlines).
-	origDisplay := originalValue
-	if len(origDisplay) > 50 {
-		origDisplay = origDisplay[:50] + "…"
-	}
-	return fmt.Sprintf("%s: %q → %q", setting, origDisplay, appliedValue)
-}
 
 // abortIfVMsRunning exits with an error if any VMs are currently running.
 func abortIfVMsRunning(ctx context.Context, hostAPI api.HostAPI) error {
@@ -71,98 +32,9 @@ func abortIfVMsRunning(ctx context.Context, hostAPI api.HostAPI) error {
 
 // NewHostCmd creates the host command and its subcommands.
 func NewHostCmd(hostAPI api.HostAPI) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "host",
-		Short: "Host configuration",
-		Long: `Manage the host system configuration for running Firecracker microVMs.
-
-Requires root privileges for most operations. Run with: sudo mvm host <command>`,
-	}
-
-	cmd.AddCommand(newHostInstallSystemCmd(hostAPI))
-	cmd.AddCommand(newHostInitCmd(hostAPI))
-	cmd.AddCommand(newHostStatusCmd(hostAPI))
-	cmd.AddCommand(newHostInfoCmd(hostAPI))
-	cmd.AddCommand(newHostCleanCmd(hostAPI))
-	cmd.AddCommand(newHostResetCmd(hostAPI))
-
+	cmd := newHostAdministratorCommands(nil)
+	cmd.AddCommand(newHostStatusCmd(hostAPI), newHostInfoCmd(hostAPI), newHostCleanCmd(hostAPI))
 	return cmd
-}
-
-func newHostInstallSystemCmd(hostAPI api.HostAPI) *cobra.Command {
-	return &cobra.Command{
-		Use:   "install-system",
-		Short: "Install or upgrade the trusted system mvm binary",
-		Long: fmt.Sprintf(`Install or upgrade the trusted system mvm binary at %s.
-
-This is an explicit administrator bootstrap operation. Run the trusted
-artifact you intend to install with sudo:
-
-  sudo <trusted-mvm-binary> host install-system`, infra.SystemBinaryPath),
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			changed, err := hostAPI.HostInstallSystemBinary(cmd.Context())
-			if common.RecordResult(changed) {
-				return err
-			}
-			if err != nil {
-				if changed {
-					common.Cli.Warning(systemInstallPartialWarning(err))
-				}
-				return err
-			}
-			if !changed {
-				common.Cli.Info(fmt.Sprintf("System binary already current at %s.", infra.SystemBinaryPath))
-				return nil
-			}
-			common.Cli.Success(fmt.Sprintf("Installed trusted system binary at %s.", infra.SystemBinaryPath))
-			return nil
-		},
-	}
-}
-
-func systemInstallPartialWarning(err error) string {
-	if domainErr := errs.AsDomainError(err); domainErr != nil {
-		if durabilityUncertain, _ := domainErr.Details["durability_uncertain"].(bool); durabilityUncertain {
-			return fmt.Sprintf(
-				"System binary was replaced at %s, but directory durability could not be confirmed.",
-				infra.SystemBinaryPath,
-			)
-		}
-	}
-	return fmt.Sprintf(
-		"System binary was replaced at %s, but final completion checks failed.",
-		infra.SystemBinaryPath,
-	)
-}
-
-func newHostInitCmd(hostAPI api.HostAPI) *cobra.Command {
-	return &cobra.Command{
-		Use:   "init",
-		Short: "Initialize the host through the administrator entry",
-		Long:  "Run sudo /usr/local/bin/mvm host init. Direct root must add --operator <non-root-user>.",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			result, err := hostAPI.HostInit(cmd.Context(), nil)
-			if err != nil {
-				return err
-			}
-			if common.RecordResult(result) {
-				return nil
-			}
-			for _, change := range result.Changes {
-				original := ""
-				if change.OriginalValue != nil {
-					original = *change.OriginalValue
-				}
-				common.Cli.Success(formatChange(change.Mechanism, change.Setting, change.AppliedValue, original))
-			}
-			if result.UserAddedToGroup {
-				common.Cli.Warning("Log out and back in for group membership to take effect")
-			}
-			return nil
-		},
-	}
 }
 
 func newHostStatusCmd(hostAPI api.HostAPI) *cobra.Command {
@@ -342,72 +214,6 @@ Sysctl settings, sudoers, and the '%s' group will NOT be affected.`,
 			}
 
 			common.Cli.Success(fmt.Sprintf("Cleaned %d networking item(s)", len(summary)))
-			return nil
-		},
-	}
-
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Skip confirmation")
-	return cmd
-}
-
-func newHostResetCmd(hostAPI api.HostAPI) *cobra.Command {
-	var force bool
-
-	cmd := &cobra.Command{
-		Use:   "reset",
-		Short: "Full rollback: remove networking, revert sysctl, remove sudoers and group",
-		Long: fmt.Sprintf(`Full rollback: remove networking, revert sysctl, remove sudoers and group.
-
-Reverts every change made by '%s host init':
-
-- Tears down managed network bridges, namespaces, and firewall policy.
-- Restores the original sysctl ip_forward value.
-- Removes the sudoers drop-in file.
-- Removes the '%s' system group.
-
-All running VMs must be stopped before running this command.
-
-Examples:
-  sudo mvm host reset --force`, infra.CLIName, infra.MVMUnixGroup),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := abortIfVMsRunning(cmd.Context(), hostAPI); err != nil {
-				return err
-			}
-
-			if !force {
-				common.Cli.Warning(
-					"This will tear down all networking, revert sysctl changes, remove the sudoers drop-in, and remove the project group. This is a full rollback to pre-init state.",
-				)
-				common.Cli.Info("")
-				proceed, pErr := common.Cli.PromptConfirm(cmd.Context(), "Proceed with host reset?", false)
-				if pErr != nil {
-					return pErr
-				}
-				if !proceed {
-					common.Cli.Info("Aborted")
-					return nil
-				}
-			}
-
-			summary, err := hostAPI.HostReset(cmd.Context())
-			if common.RecordResult(summary) {
-				return err
-			}
-			if err != nil {
-				return err
-			}
-
-			// Show per-item lines
-			for _, item := range summary {
-				if strings.HasPrefix(item, "Warning:") {
-					remainder := strings.TrimSpace(item[len("Warning:"):])
-					common.Cli.Warning(fmt.Sprintf("  %s", remainder))
-				} else {
-					common.Cli.Info(fmt.Sprintf("  %s", item))
-				}
-			}
-
-			common.Cli.Success(fmt.Sprintf("Reset %d item(s)", len(summary)))
 			return nil
 		},
 	}

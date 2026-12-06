@@ -130,13 +130,14 @@ Host configuration commands for one-time, machine-global setup.
 | `mvm host status` | `--json` | Show current host configuration state vs expected |
 | `mvm host info` | `--refresh`, `--json` | Show host hardware, limits, and VM capacity projection |
 | `mvm host clean` | `-f, --force` | Observe the caller's root VM inventory, then remove its locally registered networks through typed root authority. Refuses running VMs or incomplete observation; does not force-stop VMs or reset shared host settings. |
-| `mvm host reset` | `--force`, `--operator USER` (direct root only), `--json` | Early administrator rollback under retained global quiescence. Requires marker-only sudoers and compatible journals; refuses live or ambiguous state rather than force-stopping VMs. Admission remains disabled afterward. |
+| `mvm host reset` | `-f, --force` (required), `--operator USER` (direct root only), `--json` | Early administrator rollback under retained global quiescence. Requires marker-only sudoers and compatible journals; refuses live or ambiguous state rather than force-stopping VMs. Admission remains disabled afterward. |
 
 For full v0.3.0 removal, the separate [administrator uninstall script](UNINSTALL.md) cleans all enrolled
 operators' managed data, performs host reset, then removes installation files and authority.
 
-`host install-system` accepts only the exact command shown: no flags or extra arguments, including `--json`,
-`--debug`, or `--verbose`. It runs before ordinary CLI initialization.
+For `init`, `reset`, and `install-system`, `mvm help host ACTION` and `mvm host ACTION --help` print the same
+usage and exit before application initialization. Installation requires the exact invocation `mvm host install-system`
+with no flags or extra arguments and runs before Cobra.
 
 `host info` reads a caller-owned capacity cache, detecting and saving capacity on the first read and again with
 `--refresh`. It does not infer administrator setup from that cache. Structured `host info --json` omits `setup`;
@@ -170,9 +171,10 @@ older wildcard and raw-tool policies. No host policy activation or runtime quali
 Administrator reset is implemented for compatible recorded state: it refuses live or ambiguous ownership, restores
 recorded settings through retryable receipts, and leaves admission disabled afterward or after a restoration error.
 It does not force-stop VMs, erase authority history, or turn old unowned state into managed state.
+Reset follows the same operator selection rules as init.
 
-The early parser supports JSON boolean forms, help, and argument boundaries. Host clean/reset are not a supported
-legacy-state removal procedure in this development build.
+The early parser for `host init` and `host reset` supports JSON boolean forms and argument boundaries.
+Host clean/reset are not a supported legacy-state removal procedure in this development build.
 
 ---
 
