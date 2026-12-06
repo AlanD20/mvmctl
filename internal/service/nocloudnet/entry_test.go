@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -26,7 +27,7 @@ import (
 // Rationale: exec hands the child a blocking descriptor, so wrapping an ordinary
 // os.Pipe writer directly would miss the failure of both ready and error acknowledgements.
 func TestStartupPipeAcknowledgesBlockingInheritedWriter(t *testing.T) {
-	tests := map[string]startupResult{
+	tests := map[string]listenerResult{
 		"startup_error": {Error: "reserved gateway listener is unavailable"},
 		"ready_endpoint": {Endpoint: &network.HostServiceResult{
 			NetworkID: strings.Repeat("a", 64), Gateway: "10.81.0.1", Port: 8000,
@@ -56,8 +57,8 @@ func TestStartupPipeAcknowledgesBlockingInheritedWriter(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, reader.SetReadDeadline(time.Now().Add(time.Second)))
 
-			require.NoError(t, writeStartup(ready, want))
-			var got startupResult
+			require.NoError(t, writeListenerResult(ready, want))
+			var got listenerResult
 			require.NoError(t, json.NewDecoder(io.LimitReader(reader, 4096)).Decode(&got))
 			if diff := cmp.Diff(want, got); diff != "" {
 				t.Errorf("startup acknowledgement mismatch (-want +got):\n%s", diff)
@@ -140,6 +141,67 @@ func TestSpawnSerializesSelectedMetadataMode(t *testing.T) {
 				return nil, stop
 			})
 			require.ErrorIs(t, err, stop)
+		})
+	}
+}
+
+func TestSpawnShutdownWaitsForOwnedChild(t *testing.T) {
+	const markerEnv = "MVM_TEST_NOCLOUD_SHUTDOWN_MARKER"
+	const omitReleaseEnv = "MVM_TEST_NOCLOUD_OMIT_RELEASE_ACK"
+	networkID := strings.Repeat("a", 64)
+	if marker := os.Getenv(markerEnv); marker != "" {
+		ctx, stop := signal.NotifyContext(t.Context(), syscall.SIGTERM)
+		defer stop()
+		ready, err := openStartupPipe(ctx, 3)
+		require.NoError(t, err)
+		require.NoError(t, writeListenerResult(ready, listenerResult{Endpoint: &network.HostServiceResult{
+			NetworkID: networkID, Gateway: "10.81.0.1", Port: 8000,
+		}}))
+		<-ctx.Done()
+		require.NoError(t, os.WriteFile(marker, []byte("released"), 0600))
+		if os.Getenv(omitReleaseEnv) == "" {
+			require.NoError(t, writeListenerResult(ready, listenerResult{Released: true}))
+		}
+		require.NoError(t, ready.Close())
+		return
+	}
+
+	for name, acknowledged := range map[string]bool{"confirmed release": true, "exit without release proof": false} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "cleanup")
+			cfg := Config{BaseDir: dir, NetworkID: networkID, LogFile: filepath.Join(dir, "nocloud.log")}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var child *os.Process
+			result, err := spawn(ctx, cfg, func(_ context.Context, config system.SpawnConfig) (*exec.Cmd, error) {
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSpawnShutdownWaitsForOwnedChild$")
+				cmd.Env = append(os.Environ(), markerEnv+"="+marker)
+				if !acknowledged {
+					cmd.Env = append(cmd.Env, omitReleaseEnv+"=1")
+				}
+				cmd.ExtraFiles = config.ExtraFiles
+				err := cmd.Start()
+				child = cmd.Process
+				return cmd, err
+			})
+			require.NoError(t, err)
+			require.Equal(t, "http://10.81.0.1:8000/", result.URL)
+			_, err = os.Stat(marker)
+			require.ErrorIs(t, err, os.ErrNotExist, "readiness must leave the child running")
+
+			result.PID = 0 // The legacy PID projection has no role in shutdown.
+			err = result.Shutdown(ctx)
+			require.ErrorIs(t, child.Signal(syscall.Signal(0)), os.ErrProcessDone)
+			got, readErr := os.ReadFile(marker)
+			require.NoError(t, readErr)
+			assert.Equal(t, "released", string(got))
+			if acknowledged {
+				require.NoError(t, err)
+				require.NoError(t, result.Shutdown(ctx))
+			} else {
+				require.ErrorIs(t, err, io.EOF)
+			}
 		})
 	}
 }

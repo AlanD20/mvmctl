@@ -1,6 +1,10 @@
 package jailer
 
-import "context"
+import (
+	"context"
+
+	"mvmctl/pkg/errs"
+)
 
 // VMLifecycleClient exposes only named lifecycle operations over the authenticated receiver.
 type VMLifecycleClient struct{ transport *TrustedReleaseClient }
@@ -21,6 +25,18 @@ func (client *VMLifecycleClient) Launch(ctx context.Context, request VMLaunchReq
 		result = LaunchReceiptFromError(err, request.VMID)
 	}
 	return result, err
+}
+
+// VMLaunchUndispatched reports the transport's positive proof that the receiver
+// process never started. Missing a launch receipt alone does not establish this.
+func VMLaunchUndispatched(err error) bool {
+	failure := errs.AsDomainError(err)
+	if failure == nil || failure.Code != errs.CodeProcessError {
+		return false
+	}
+	started, hasStarted := failure.Details["process_started"].(bool)
+	unknown, hasUnknown := failure.Details["outcome_unknown"].(bool)
+	return hasStarted && !started && hasUnknown && !unknown
 }
 
 // Abort terminates only processes admitted from the exact root-owned instance authority.

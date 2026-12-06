@@ -34,6 +34,7 @@ type FirecrackerSpawner struct {
 	ProcessStartTime *int64
 	fcLogFP          *os.File
 	serialOutputFP   *os.File
+	launchDispatched bool
 }
 
 // NewFirecrackerSpawner creates a new FirecrackerSpawner.

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -203,6 +204,88 @@ func TestCollectVMCreateResultsPreservesMixedFailuresAndRecovery(t *testing.T) {
 			}
 			if diff := cmp.Diff(want, got); diff != "" {
 				t.Errorf("recovery diagnostics (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestFailedVMCreateReleasesOnlyConsumerFreeNoCloud(t *testing.T) {
+	success := &model.VMItem{ID: "confirmed"}
+	failure := errors.New("create failed")
+	databaseFailure := errors.New("persist removal failed")
+	shutdownFailure := errors.New("NoCloud grant removal unconfirmed")
+	tests := map[string]struct {
+		succeeded    bool
+		unknown      bool
+		rollback     *errs.OperationResult
+		shutdownErr  error
+		wantRetained string
+	}{
+		"all failed before launch or cleaned": {},
+		"listener release failed":             {shutdownErr: shutdownFailure},
+		"partial batch":                       {succeeded: true, wantRetained: "confirmed"},
+		"launch not confirmed":                {unknown: true, wantRetained: "unconfirmed"},
+		"atomic rollback confirmed": {succeeded: true, rollback: &errs.OperationResult{
+			Status: "success", Item: success,
+		}},
+		"atomic rollback confirmed root removal before local failure": {
+			succeeded: true, rollback: &errs.OperationResult{
+				Status: "error", Item: success, EffectAcknowledged: true, Exception: databaseFailure,
+			},
+		},
+		"atomic rollback unconfirmed": {
+			succeeded: true, rollback: &errs.OperationResult{
+				Status: "error", Item: success, Exception: errors.New("root outcome unknown"),
+			},
+			wantRetained: "confirmed",
+		},
+		"atomic rollback acknowledged an unrelated VM": {
+			succeeded: true, rollback: &errs.OperationResult{
+				Status: "success", Item: &model.VMItem{ID: "replacement"},
+			},
+			wantRetained: "confirmed",
+		},
+		"atomic rollback removed successful VM but failed launch remains unknown": {
+			succeeded: true, unknown: true, rollback: &errs.OperationResult{
+				Status: "success", Item: success,
+			},
+			wantRetained: "unconfirmed",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			names := []string{"failed"}
+			results := make(chan vmCreateResult, 2)
+			results <- vmCreateResult{vmID: "unconfirmed", err: failure, mayUseNoCloud: tc.unknown}
+			if tc.succeeded {
+				names = append(names, "created")
+				results <- vmCreateResult{idx: 1, vmID: success.ID, vm: success}
+			}
+			outcome := collectVMCreateResults(names, results, tc.rollback != nil, cancel)
+			if tc.rollback != nil {
+				outcome.recordRollback(&errs.BatchResult{Items: []errs.OperationResult{*tc.rollback}})
+			}
+			cancel()
+			released := false
+			outcome.finishNoCloudFailure(ctx, func(cleanup context.Context) error {
+				require.NoError(t, cleanup.Err(), "cleanup must outlive VM creation cancellation")
+				released = true
+				return tc.shutdownErr
+			})
+			require.Equal(t, tc.wantRetained == "", released)
+			err := outcome.failure(errs.CodeVMCreateFailure, strings.Join(outcome.messages, "; "))
+			require.ErrorIs(t, err, failure)
+			if tc.shutdownErr != nil {
+				require.ErrorIs(t, err, tc.shutdownErr)
+				require.ErrorContains(t, err, "release unused NoCloud listener")
+			}
+			if tc.wantRetained != "" {
+				require.ErrorContains(t, err, "NoCloud listener retained for VM IDs "+tc.wantRetained)
+			}
+			if tc.rollback != nil && tc.rollback.Exception != nil {
+				require.ErrorIs(t, err, tc.rollback.Exception)
 			}
 		})
 	}

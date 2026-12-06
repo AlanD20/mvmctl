@@ -101,8 +101,9 @@ or the VM launch authority. See [DEPENDENCIES.md](DEPENDENCIES.md) for required 
 
 Cloud-init delivery has four modes. `inject` writes seed data into the admitted rootfs before boot. `net` serves
 NoCloud metadata through an ordinary-user service bound to the managed network's root-derived gateway on fixed TCP
-**8000** for initial provisioning. The gateway port must be free. Later starts use the existing disk and skip
-NET seed delivery.
+**8000** for initial provisioning. The gateway port must be free. A failed batch releases the listener once cleanup
+confirms that no VM can still use it. If a VM might still need the listener, mvm retains it for its configured
+lifetime. Later starts use the existing disk and skip NET seed delivery.
 `iso` creates a seed ISO using `cloud-localds` and requires
 that optional package. `off` disables delivery and independently suppresses the supported guest cloud-init services,
 including when `--skip-deblob` is set. LoopMount writes the fixed disabled marker and datasource configuration,

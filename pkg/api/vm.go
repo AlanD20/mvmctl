@@ -114,7 +114,8 @@ func (op *Operation) VMCreate(
 			return nil, fmt.Errorf("ensure managed network before VM creation: %w", err)
 		}
 	}
-	// Shared nocloudnet server for NET mode (across all VMs in the batch).
+	// Retain the exact NET listener until every VM launch and any atomic rollback has settled.
+	var listener *nocloudnetsvc.SpawnResult
 	if sharedResolved.CloudInitMode == model.CloudInitModeNET {
 		// Create shared batch directory.
 		batchID := crypto.BatchID(input.Name, time.Now().Format(time.RFC3339))
@@ -124,7 +125,7 @@ func (op *Operation) VMCreate(
 		}
 		// Spawn ONE nocloud server for the entire batch.
 		nocloudLog := infra.GetNoCloudNetLogPath(batchID)
-		result, err := nocloudnetsvc.Spawn(ctx, nocloudnetsvc.Config{
+		listener, err = nocloudnetsvc.Spawn(ctx, nocloudnetsvc.Config{
 			BaseDir:   nocloudDir,
 			NetworkID: sharedResolved.Network.ID,
 			LogFile:   nocloudLog,
@@ -133,9 +134,9 @@ func (op *Operation) VMCreate(
 		if err != nil {
 			return nil, fmt.Errorf("spawn nocloud server: %w", err)
 		}
-		sharedResolved.NoCloudURL = result.URL
-		sharedResolved.NoCloudPort = result.Port
-		sharedResolved.NoCloudPID = result.PID
+		sharedResolved.NoCloudURL = listener.URL
+		sharedResolved.NoCloudPort = listener.Port
+		sharedResolved.NoCloudPID = listener.PID
 		sharedResolved.NoCloudSharedDir = nocloudDir
 	}
 	// Parallel VM creation: one goroutine per VM.
@@ -161,9 +162,9 @@ func (op *Operation) VMCreate(
 					}
 				}
 			}
-			vmInstance, receipt, execErr := op.vmBuilderCreate(batchCtx, resolved, progress)
+			vmInstance, receipt, mayUseNoCloud, execErr := op.vmBuilderCreate(batchCtx, resolved, progress)
 			if execErr != nil {
-				resultCh <- vmCreateResult{idx: idx, vmID: vmID, err: execErr}
+				resultCh <- vmCreateResult{idx: idx, vmID: vmID, mayUseNoCloud: mayUseNoCloud, err: execErr}
 				return
 			}
 			// Audit log per VM.
@@ -174,34 +175,34 @@ func (op *Operation) VMCreate(
 	// Collect results. On first error in atomic mode, cancel remaining goroutines.
 	outcome := collectVMCreateResults(names, resultCh, input.Atomic, batchCancel)
 	createdVMs := outcome.createdVMs
+	if len(outcome.failures) == 0 {
+		return createdVMs, nil
+	}
+	code := errs.CodeVMCreateFailure
 	// Atomic rollback: remove all successfully created VMs.
-	if input.Atomic && len(outcome.failures) > 0 && len(createdVMs) > 0 {
+	if input.Atomic && len(createdVMs) > 0 {
 		rollback := op.vmRemoveResolved(context.WithoutCancel(ctx), createdVMs, true, outcome.receipts, false)
-		for _, result := range rollback.Items {
-			if result.IsError() {
-				outcome.causes = append(outcome.causes, result.Exception)
-			}
-		}
-		return nil, outcome.failure(errs.CodeVMAtomicFailed, fmt.Sprintf(
-			"Atomic creation failed: %s. Rollback requested for %d created VMs.",
-			strings.Join(outcome.messages, "; "), len(createdVMs),
-		))
+		outcome.recordRollback(rollback)
+		code = errs.CodeVMAtomicFailed
+		outcome.messages = append(outcome.messages,
+			fmt.Sprintf("atomic rollback requested for %d created VMs", len(createdVMs)))
+		createdVMs = nil
 	}
-	if len(outcome.failures) > 0 {
-		return createdVMs, outcome.failure(errs.CodeVMCreateFailure, strings.Join(outcome.messages, "; "))
+	if listener != nil {
+		outcome.finishNoCloudFailure(ctx, listener.Shutdown)
 	}
-	return createdVMs, nil
+	return createdVMs, outcome.failure(code, strings.Join(outcome.messages, "; "))
 }
 func (op *Operation) vmBuilderCreate(
 	ctx context.Context,
 	resolved *inputs.ResolvedVMCreateInput,
 	onProgress event.OnProgressCallback,
-) (*model.VMItem, jailer.VMLaunchResult, error) {
+) (*model.VMItem, jailer.VMLaunchResult, bool, error) {
 	if resolved == nil {
-		return nil, jailer.VMLaunchResult{}, fmt.Errorf("failed to resolve necessary dependencies")
+		return nil, jailer.VMLaunchResult{}, false, fmt.Errorf("failed to resolve necessary dependencies")
 	}
 	if resolved.VMDir == "" {
-		return nil, jailer.VMLaunchResult{}, fmt.Errorf("vm directory not set")
+		return nil, jailer.VMLaunchResult{}, false, fmt.Errorf("vm directory not set")
 	}
 	// Create data holder for creation state
 	builder := &VMCreateBuilder{
@@ -259,16 +260,19 @@ func (op *Operation) vmBuilderCreate(
 		}
 	}
 	if execErr != nil {
+		mayUseNoCloud := builder.wasCreated("launch_attempted")
 		if !resolved.SkipCleanup {
-			execErr = errors.Join(execErr, op.vmBuilderCleanup(context.WithoutCancel(ctx), builder))
+			consumerFree, cleanupErr := op.vmBuilderCleanup(context.WithoutCancel(ctx), builder)
+			mayUseNoCloud = !consumerFree
+			execErr = errors.Join(execErr, cleanupErr)
 		}
 		if builder.launchReceipt.LaunchGeneration != 0 {
 			execErr = jailer.WithLaunchFailureReceipt(execErr, builder.launchReceipt)
 		}
-		return nil, builder.launchReceipt, execErr
+		return nil, builder.launchReceipt, mayUseNoCloud, execErr
 	}
 	emitProgress(builder.onProgress, "complete", "complete", "VM created successfully")
-	return vmInstance, builder.launchReceipt, nil
+	return vmInstance, builder.launchReceipt, true, nil
 }
 
 // vmBuilderExecute performs the actual VM creation steps.
@@ -620,9 +624,11 @@ func (builder *VMCreateBuilder) launch(ctx context.Context, configured []*model.
 	if err := spawner.WriteToFile(); err != nil {
 		return fmt.Errorf("write firecracker config: %w", err)
 	}
-	builder.markCreated("launch_attempted")
 	receipt, err := spawner.Spawn(ctx, configured)
 	builder.launchReceipt = receipt
+	if spawner.LaunchMayHaveDispatched() {
+		builder.markCreated("launch_attempted")
+	}
 	if err != nil {
 		return fmt.Errorf("failed to spawn Firecracker: %w", err)
 	}
@@ -630,36 +636,37 @@ func (builder *VMCreateBuilder) launch(ctx context.Context, configured []*model.
 	return nil
 }
 
-// vmBuilderCleanup preserves local artifacts whenever root cannot prove cleanup complete.
-func (op *Operation) vmBuilderCleanup(ctx context.Context, builder *VMCreateBuilder) error {
-	if builder.vmDir == "" || builder.resolved == nil {
-		return nil
-	}
+// vmBuilderCleanup reports when the VM can no longer consume NoCloud, independently of local cleanup.
+// It preserves VM artifacts whenever root cannot prove cleanup complete.
+func (op *Operation) vmBuilderCleanup(ctx context.Context, builder *VMCreateBuilder) (consumerFree bool, err error) {
 	if builder.wasCreated("launch_attempted") {
 		if builder.launchReceipt.LaunchGeneration == 0 {
-			return errs.New(errs.CodeVMStateInvalid, "VM launch was not confirmed. Inspect this VM before cleanup",
-				errs.WithEntity(builder.vmID))
+			return false, errs.New(
+				errs.CodeVMStateInvalid,
+				"VM launch was not confirmed. Inspect this VM before cleanup",
+				errs.WithEntity(builder.vmID),
+			)
 		}
 		if _, err := jailer.NewVMLifecycleClient().Remove(ctx, jailer.VMRemoveRequest{
 			VMID: builder.vmID, Force: true, Launch: &builder.launchReceipt,
 		}); err != nil {
-			return fmt.Errorf("remove partial VM authority: %w", err)
+			return false, fmt.Errorf("remove partial VM authority: %w", err)
 		}
 	}
 	if err := op.Repos.Lease.ReleaseByVM(ctx, builder.vmID); err != nil {
-		return fmt.Errorf("release partial VM lease: %w", err)
+		return true, fmt.Errorf("release partial VM lease: %w", err)
 	}
 	if builder.wasCreated("vm_dir") {
 		if err := authorityfs.RemoveVMCacheDirectory(ctx, op.CacheDir, builder.vmID); err != nil {
-			return fmt.Errorf("remove partial VM directory: %w", err)
+			return true, fmt.Errorf("remove partial VM directory: %w", err)
 		}
 	}
 	if builder.wasCreated("vm_record") {
 		if err := op.Repos.VM.Delete(ctx, builder.vmID); err != nil {
-			return fmt.Errorf("delete partial VM record: %w", err)
+			return true, fmt.Errorf("delete partial VM record: %w", err)
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // --- Remove ---

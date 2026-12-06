@@ -28,6 +28,11 @@ func (s *FirecrackerSpawner) Spawn(
 	return s.spawn(ctx, volumes)
 }
 
+// LaunchMayHaveDispatched reports whether the most recent spawn could have reached root.
+func (s *FirecrackerSpawner) LaunchMayHaveDispatched() bool {
+	return s.launchDispatched
+}
+
 // Relaunch boots retained VM backing and exact configured raw volume selections.
 func (s *FirecrackerSpawner) Relaunch(
 	ctx context.Context,
@@ -46,12 +51,14 @@ func (s *FirecrackerSpawner) spawn(
 	ctx context.Context,
 	configuredVolumes []*model.VolumeItem,
 ) (receipt jailersvc.VMLaunchResult, returnErr error) {
+	s.launchDispatched = false
 	request, err := s.lifecycleRequest(configuredVolumes)
 	if err != nil {
 		return jailersvc.VMLaunchResult{}, err
 	}
 	client := jailersvc.NewVMLifecycleClient()
 	receipt, err = client.Launch(ctx, request)
+	s.launchDispatched = receipt.LaunchGeneration != 0 || !jailersvc.VMLaunchUndispatched(err)
 	if err != nil {
 		return receipt, err
 	}

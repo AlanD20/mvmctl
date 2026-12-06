@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/jailer"
@@ -11,11 +14,12 @@ import (
 )
 
 type vmCreateResult struct {
-	idx     int
-	vmID    string
-	vm      *model.VMItem
-	receipt jailer.VMLaunchResult
-	err     error
+	idx           int
+	vmID          string
+	vm            *model.VMItem
+	receipt       jailer.VMLaunchResult
+	mayUseNoCloud bool
+	err           error
 }
 
 // These selectors describe attempted effects, not authority to remove resources.
@@ -36,11 +40,12 @@ type vmCreateCause struct {
 }
 
 type vmCreateOutcome struct {
-	createdVMs []*model.VMItem
-	receipts   map[string]jailer.VMLaunchResult
-	failures   []vmCreateFailure
-	causes     []error
-	messages   []string
+	createdVMs       []*model.VMItem
+	receipts         map[string]jailer.VMLaunchResult
+	noCloudConsumers map[string]struct{}
+	failures         []vmCreateFailure
+	causes           []error
+	messages         []string
 }
 
 func collectVMCreateResults(
@@ -54,8 +59,14 @@ func collectVMCreateResults(
 			cancel()
 		}
 	}
-	outcome := vmCreateOutcome{receipts: make(map[string]jailer.VMLaunchResult)}
+	outcome := vmCreateOutcome{
+		receipts:         make(map[string]jailer.VMLaunchResult),
+		noCloudConsumers: make(map[string]struct{}),
+	}
 	for idx, result := range ordered {
+		if result.err == nil || result.mayUseNoCloud {
+			outcome.noCloudConsumers[result.vmID] = struct{}{}
+		}
 		if result.err == nil {
 			outcome.createdVMs = append(outcome.createdVMs, result.vm)
 			outcome.receipts[result.vmID] = result.receipt
@@ -68,6 +79,38 @@ func collectVMCreateResults(
 		outcome.messages = append(outcome.messages, fmt.Sprintf("%s: %v", names[idx], result.err))
 	}
 	return outcome
+}
+
+func (outcome *vmCreateOutcome) recordRollback(rollback *errs.BatchResult) {
+	for _, result := range rollback.Items {
+		if result.IsError() {
+			outcome.causes = append(outcome.causes, result.Exception)
+		}
+		// Successful retirement, or root acknowledgement before a local failure,
+		// proves this exact previously successful VM cannot consume the listener.
+		if result.Status == string(errs.StatusSuccess) || result.EffectAcknowledged {
+			if vm, ok := result.Item.(*model.VMItem); ok {
+				if _, selected := outcome.receipts[vm.ID]; selected {
+					delete(outcome.noCloudConsumers, vm.ID)
+				}
+			}
+		}
+	}
+}
+
+func (outcome *vmCreateOutcome) finishNoCloudFailure(ctx context.Context, shutdown func(context.Context) error) {
+	if len(outcome.noCloudConsumers) > 0 {
+		ids := slices.Sorted(maps.Keys(outcome.noCloudConsumers))
+		outcome.messages = append(outcome.messages, fmt.Sprintf(
+			"NoCloud listener retained for VM IDs %s. Inspect affected VMs before retrying NET creation on this gateway",
+			strings.Join(ids, ", "),
+		))
+		return
+	}
+	if err := shutdown(context.WithoutCancel(ctx)); err != nil {
+		outcome.causes = append(outcome.causes, err)
+		outcome.messages = append(outcome.messages, fmt.Sprintf("release unused NoCloud listener: %v", err))
+	}
 }
 
 func (outcome vmCreateOutcome) failure(code errs.Code, message string) *errs.DomainError {

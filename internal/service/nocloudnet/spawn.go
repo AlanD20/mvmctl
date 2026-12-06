@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"syscall"
 	"time"
 
 	"mvmctl/internal/lib/system"
@@ -19,6 +20,36 @@ type SpawnResult struct {
 	URL  string
 	Port int
 	PID  int
+
+	child *spawnedListener
+}
+
+type spawnedListener struct {
+	process *os.Process
+	done    chan struct{}
+	err     error
+}
+
+// Shutdown requests graceful shutdown of the exact acknowledged child and waits
+// for revocation and socket release. The child retains its socket until revocation.
+func (result *SpawnResult) Shutdown(ctx context.Context) error {
+	child := result.child
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	// Signal through the handle returned by Start. A concurrently reaped child
+	// yields os.ErrProcessDone, even if its numeric PID has been reused.
+	if err := child.process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return errs.WrapMsg(errs.CodeCloudInitNetModeFailed, "signal owned NoCloud listener", err)
+	}
+	select {
+	case <-child.done:
+		if child.err != nil {
+			return errs.WrapMsg(errs.CodeCloudInitNetModeFailed, "NoCloud listener shutdown failed", child.err)
+		}
+		return nil
+	case <-ctx.Done():
+		return errs.WrapMsg(errs.CodeCloudInitNetModeFailed, "NoCloud listener shutdown was not confirmed", ctx.Err())
+	}
 }
 
 // Spawn starts one batch listener and waits for its private readiness acknowledgement.
@@ -40,7 +71,12 @@ func spawn(
 	if err != nil {
 		return nil, errs.Wrap(errs.CodeCloudInitNetModeFailed, err)
 	}
-	defer reader.Close()
+	readerTransferred := false
+	defer func() {
+		if !readerTransferred {
+			_ = reader.Close()
+		}
+	}()
 	defer writer.Close()
 	dirFlag := "--cloud-init-dir"
 	if cfg.BaseDir != "" {
@@ -64,20 +100,43 @@ func spawn(
 	if err := reader.SetReadDeadline(deadline); err != nil {
 		return nil, errors.Join(err, cmd.Process.Kill(), cmd.Wait())
 	}
+	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		// Interrupt startup only; the child owns its lifetime after acknowledgement.
 		_ = reader.SetReadDeadline(time.Now())
+		close(interrupted)
 	})
 	defer stop()
-	var startup startupResult
-	decodeErr := json.NewDecoder(io.LimitReader(reader, 4096)).Decode(&startup)
-	if decodeErr == nil && startup.Error == "" && startup.Endpoint != nil {
+	decoder := json.NewDecoder(io.LimitReader(reader, 4096))
+	var startup listenerResult
+	decodeErr := decoder.Decode(&startup)
+	if decodeErr == nil && startup.Error == "" && startup.Endpoint != nil && !startup.Released {
 		decodeErr = startup.Endpoint.Validate(cfg.NetworkID)
+		if !stop() {
+			<-interrupted
+		}
+		if decodeErr == nil {
+			decodeErr = reader.SetReadDeadline(time.Time{})
+		}
 		if decodeErr == nil && ctx.Err() == nil {
-			// Reap this exact child when it exits; persisted numeric PIDs never authorize cleanup.
-			go func() { _ = cmd.Wait() }()
+			readerTransferred = true
+			child := &spawnedListener{process: cmd.Process, done: make(chan struct{})}
+			go func() {
+				var release listenerResult
+				err := decoder.Decode(&release)
+				if err == nil {
+					switch {
+					case release.Error != "" && release.Endpoint == nil && !release.Released:
+						err = errors.New(release.Error)
+					case !release.Released || release.Endpoint != nil || release.Error != "":
+						err = errors.New("invalid NoCloud release acknowledgement")
+					}
+				}
+				child.err = errors.Join(err, reader.Close(), cmd.Wait())
+				close(child.done)
+			}()
 			return &SpawnResult{URL: fmt.Sprintf("http://%s:%d/", startup.Endpoint.Gateway, startup.Endpoint.Port),
-				Port: int(startup.Endpoint.Port), PID: cmd.Process.Pid}, nil
+				Port: int(startup.Endpoint.Port), PID: cmd.Process.Pid, child: child}, nil
 		}
 	}
 	if startup.Error == "" {
