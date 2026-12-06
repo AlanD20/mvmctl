@@ -39,21 +39,13 @@ func NewRootCmd(op *api.Operation) *cobra.Command {
 		},
 	}
 
-	// Persistent flags: --verbose, --debug
-	// SortFlags = false to preserve flag display order.
-	cmd.PersistentFlags().SortFlags = false
-	cmd.PersistentFlags().Bool("verbose", false, "Enable verbose output")
-	cmd.PersistentFlags().Bool("debug", false, "Enable debug mode")
-	cmd.PersistentFlags().Bool("json", false, "Emit one structured JSON response")
-
 	// Version flag on root command only (not persistent).
 	// Handled in RunE: PersistentPreRunE short-circuits when --version is set,
 	// and the RunE prints the version.
-	var showVersion bool
-	cmd.Flags().BoolVar(&showVersion, "version", false, "Show version and exit")
+	showVersion := registerRootFlags(cmd)
 	originalRunE := cmd.RunE
 	cmd.RunE = func(c *cobra.Command, args []string) error {
-		if showVersion {
+		if *showVersion {
 			if common.RecordResult(struct {
 				Version string `json:"version"`
 			}{
@@ -152,6 +144,19 @@ func NewRootCmd(op *api.Operation) *cobra.Command {
 		}{Text: text.String()})
 	})
 	return cmd
+}
+
+func registerRootFlags(cmd *cobra.Command) *bool {
+	flags := cmd.PersistentFlags()
+	flags.SortFlags = false
+	flags.Bool("verbose", false, "Enable verbose output")
+	flags.Bool("debug", false, "Enable debug mode")
+	registerStructuredOutputFlag(cmd)
+	return cmd.Flags().Bool("version", false, "Show version and exit")
+}
+
+func registerStructuredOutputFlag(cmd *cobra.Command) {
+	cmd.PersistentFlags().Bool("json", false, "Emit one structured JSON response")
 }
 
 // RequestsStructuredOutput reads the actual command flags without initializing services or running a command.
