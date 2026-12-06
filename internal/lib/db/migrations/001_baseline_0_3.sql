@@ -278,6 +278,14 @@ CREATE TABLE ssh_keys (
     comment TEXT NOT NULL,
     private_key_path TEXT NULL,
     public_key_path TEXT NOT NULL,
+    managed_key_identity TEXT NOT NULL DEFAULT '' CHECK (
+        managed_key_identity IN ('', 'external') OR (
+            (length(managed_key_identity) = 64 OR (
+                private_key_path IS NOT NULL AND length(managed_key_identity) = 128
+            ))
+            AND managed_key_identity NOT GLOB '*[^0-9a-f]*'
+        )
+    ),
     is_default INTEGER DEFAULT 0 NOT NULL,  -- Boolean: 0 or 1
     is_present INTEGER DEFAULT 0 NOT NULL,  -- Boolean: 0=file missing, 1=file exists
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,

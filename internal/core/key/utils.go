@@ -117,6 +117,7 @@ func ParseComment(pubKeyContent string) string {
 
 // CreateParams holds parameters for key generation.
 type CreateParams struct {
+	Managed    bool
 	Name       string
 	Algorithm  string
 	Bits       int
