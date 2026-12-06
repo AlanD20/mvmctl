@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import stat
@@ -367,9 +368,27 @@ class TestKeyLifecycle:
 
     def test_key_add_existing(self, runner_vm, unique_key_name, key_owner):
         source = key_owner.source_pair()
-        imported = key_owner.import_key(unique_key_name, source.with_suffix(".pub"))
+        source_public = source.with_suffix(".pub")
+        source_identity = _file_identity(source)
+        source_digest = hashlib.sha256(source.read_bytes()).digest()
+        public_identity = _file_identity(source_public)
+        public_contents = source_public.read_bytes()
+        imported = key_owner.import_key(unique_key_name, source_public)
         assert key_owner.entry(unique_key_name)["id"] == imported["id"]
-        assert Path(imported["public_key_path"]).read_bytes() == source.with_suffix(".pub").read_bytes()
+        assert Path(imported["private_key_path"]) == source
+        managed_public = Path(imported["public_key_path"])
+        assert managed_public != source_public
+        assert managed_public.read_bytes() == public_contents
+
+        key_owner.remove(unique_key_name)
+
+        assert imported["id"] not in _key_inventory(runner_vm)
+        with pytest.raises(FileNotFoundError):
+            managed_public.lstat()
+        assert _file_identity(source) == source_identity
+        assert hashlib.sha256(source.read_bytes()).digest() == source_digest
+        assert _file_identity(source_public) == public_identity
+        assert source_public.read_bytes() == public_contents
 
     def test_key_import_shows_fingerprint(self, runner_vm, unique_key_name, key_owner):
         source = key_owner.source_pair()
