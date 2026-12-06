@@ -9,9 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+
+	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/model"
 )
 
 func TestStoppedVMDeviceArchiveRequiresExactReleaseForCurrentGeneration(t *testing.T) {
@@ -88,4 +92,211 @@ func TestStoppedVMDeviceArchiveRemovalSyncsAdmittedParentAfterInterruptedUnlink(
 	require.NoFileExists(t, path)
 	require.NoError(t, removeStoppedVMDeviceRecord(t.Context(), directory, record))
 	assert.Equal(t, 2, syncs, "retry must sync the directory even after the archive disappeared")
+}
+
+func TestStoppedSnapshotVolumeInventoryUsesSealedOrderAndCompletedHotplugState(t *testing.T) {
+	t.Parallel()
+	source, instance := testStoppedSnapshotSource()
+	first := testStoppedSnapshotVolume(source, "f", "b", 20)
+	second := testStoppedSnapshotVolume(source, "9", "2", 21)
+	removed := testStoppedSnapshotVolume(source, "0", "7", 22)
+	source.Volumes = []launchDeviceVolume{first, second, removed}
+	require.NoError(t, updateSnapshotDeviceConfig(&source))
+
+	earlier := testStoppedSnapshotVolume(source, "1", "1", 23)
+	later := testStoppedSnapshotVolume(source, "8", "8", 24)
+	record := func(volume launchDeviceVolume, state string) volumeHotplugRecord {
+		result := newVolumeHotplugRecord(instance, volume.Selection)
+		result.State, result.GuestDriveID = state, volume.GuestDriveID
+		result.SourceMajor, result.SourceMinor, result.SourceInode = volume.DeviceMajor, volume.DeviceMinor, volume.Inode
+		result.SourceUID, result.SourceGID, result.SourceMode = volume.UID, volume.GID, volume.Mode
+		return result
+	}
+	detached := record(removed, "detached")
+	detached.Initial = true
+	reattached := record(first, "attached")
+	reattached.Initial = true
+	conflict := record(earlier, "attached")
+	conflict.GuestDriveID = first.GuestDriveID
+	// A temporary add and detach can leave a root journal directory with no effective changes.
+	temporary := record(earlier, "detached")
+
+	for _, tc := range []struct {
+		name    string
+		records []volumeHotplugRecord
+		drives  []string
+		err     string
+	}{
+		{
+			name: "completed attach and detach",
+			records: []volumeHotplugRecord{
+				record(later, "attached"), detached, reattached, record(earlier, "attached"),
+			},
+			drives: []string{"rootfs", first.GuestDriveID, second.GuestDriveID, earlier.GuestDriveID, later.GuestDriveID},
+		},
+		{
+			name:    "temporary hotplug ended",
+			records: []volumeHotplugRecord{temporary},
+			drives:  []string{"rootfs", first.GuestDriveID, second.GuestDriveID, removed.GuestDriveID},
+		},
+		{
+			name:    "reserved launch alias",
+			records: []volumeHotplugRecord{conflict},
+			err:     "guest drive ID belongs to another launch volume",
+		},
+		{
+			name:    "incomplete detach",
+			records: []volumeHotplugRecord{record(removed, "detaching")},
+			err:     "incomplete hotplug transition",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			merged, err := mergeSnapshotVolumeDevices(instance, source, tc.records)
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			var drives []string
+			for _, drive := range merged.Config.Drives {
+				drives = append(drives, drive.DriveID)
+			}
+			if diff := cmp.Diff(tc.drives, drives); diff != "" {
+				t.Errorf("archived config drives differ (-want +got):\n%s", diff)
+			}
+			require.NoError(t, merged.validate())
+		})
+	}
+}
+
+func TestStoppedSnapshotProjectsCurrentProtectedExtent(t *testing.T) {
+	t.Parallel()
+	source, _ := testStoppedSnapshotSource()
+	volume := testStoppedSnapshotVolume(source, "c", "a", 20)
+	source.Volumes = []launchDeviceVolume{volume}
+	require.NoError(t, updateSnapshotDeviceConfig(&source))
+
+	const grownBytes uint64 = 8192
+	archived := volume.Backing
+	lease := testStoppedSnapshotBackingLease(archived)
+	lease.identity.size = grownBytes
+	lease.record.Backing.Size = int64(grownBytes)
+	require.Error(t, lease.requireBinding(archived), "live capture must retain exact launch extent")
+	require.NoError(t, lease.requireStoppedSnapshotBinding(t.Context(), archived))
+
+	admitted, err := lease.Binding(t.Context())
+	require.NoError(t, err)
+	backing := snapshotCapturedBacking{
+		name: "volume-" + volume.GuestDriveID + ".raw", binding: admitted, volume: &source.Volumes[0],
+	}
+	backing.projectStoppedExtent(&source)
+	capture := snapshotCaptureRecord{
+		Schema: 1, SnapshotID: strings.Repeat("3", 64), OwnerUID: source.OwnerUID, Mode: "disks", Source: source,
+		Artifacts: []snapshotArtifact{
+			{Name: "rootfs.img", Bytes: source.Rootfs.bytes, Inode: 13, SHA256: strings.Repeat("1", 64)},
+			{Name: "kernel", Bytes: source.KernelBacking.bytes, Inode: 14, SHA256: strings.Repeat("2", 64)},
+			{Name: backing.name, Bytes: grownBytes, Inode: 15, SHA256: strings.Repeat("3", 64)},
+		},
+	}
+	raw, err := json.Marshal(capture)
+	require.NoError(t, err)
+	var reopened snapshotCaptureRecord
+	require.NoError(t, json.Unmarshal(raw, &reopened))
+	require.NoError(t, reopened.validate())
+	got := reopened.Source.Volumes[0]
+	assert.Equal(t, grownBytes, got.Selection.ExpectedBytes)
+	assert.Equal(t, grownBytes, got.Backing.bytes)
+	assert.Equal(t, grownBytes, got.Backing.identity.size)
+	assert.Equal(t, volume.Selection.ID, got.Selection.ID)
+	assert.Equal(t, volume.GuestDriveID, got.GuestDriveID)
+}
+
+func TestStoppedSnapshotRefusesBackingChangesOutsideGrowth(t *testing.T) {
+	t.Parallel()
+	source, _ := testStoppedSnapshotSource()
+	archive := testStoppedSnapshotVolume(source, "c", "a", 20).Backing
+	for _, tc := range []struct {
+		name string
+		edit func(*protectedBackingLease)
+		err  string
+	}{
+		{"replacement inode", func(lease *protectedBackingLease) { lease.identity.inode++ }, "archived disk identity"},
+		{"new generation", func(lease *protectedBackingLease) { lease.record.Generation++ }, "archived disk identity"},
+		{"different owner", func(lease *protectedBackingLease) { lease.ownerUID++ }, "archived disk identity"},
+		{
+			"different cache", func(lease *protectedBackingLease) { lease.cacheIdentity.inode++ },
+			"archived disk identity",
+		},
+		{"different kind", func(lease *protectedBackingLease) { lease.record.Kind = "rootfs" }, "archived disk identity"},
+		{"different ID", func(lease *protectedBackingLease) { lease.record.ID = source.VMID }, "archived disk identity"},
+		{"shrink", func(lease *protectedBackingLease) {
+			lease.identity.size /= 2
+			lease.record.Backing.Size /= 2
+		}, "extent differs"},
+		{"unrecorded growth", func(lease *protectedBackingLease) { lease.identity.size *= 2 }, "extent differs"},
+		{"non-ready backing", func(lease *protectedBackingLease) { lease.record.Phase = "growing" }, "not active"},
+		{"writable grant", func(lease *protectedBackingLease) {
+			lease.record.References = []protectedBackingReference{{VMID: source.VMID, Writable: true}}
+		}, "writable VM grant"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			lease := testStoppedSnapshotBackingLease(archive)
+			tc.edit(lease)
+			require.ErrorContains(t, lease.requireStoppedSnapshotBinding(t.Context(), archive), tc.err)
+		})
+	}
+}
+
+func testStoppedSnapshotSource() (vmLaunchDeviceAuthority, instanceRecord) {
+	source := testManagedLaunchDeviceAuthority()
+	source.Release.Version = infra.QualifiedVMLaunchFirecrackerVersion
+	source.PCIEnabled = true
+	source.Config.MachineConfig.MemSizeMiB = 128
+	cache := managedCacheIdentity{deviceMinor: 1, inode: 11}
+	for _, binding := range []*protectedBackingBinding{&source.Rootfs, &source.KernelBacking} {
+		binding.cacheIdentity = cache
+		binding.identity = managedVMConfigStat{
+			deviceMinor: 1, inode: 12, mode: unix.S_IFREG | 0400, nlink: 1, size: binding.bytes,
+		}
+	}
+	instance := instanceRecord{vmID: source.VMID, ownerUID: source.OwnerUID, launchGeneration: source.LaunchGeneration,
+		launch: &instanceLaunchRecord{cacheIdentity: cache, hostBootID: source.HostBootID}}
+	return source, instance
+}
+
+func testStoppedSnapshotVolume(
+	source vmLaunchDeviceAuthority, logical, guest string, inode uint64,
+) launchDeviceVolume {
+	logicalID, guestID := strings.Repeat(logical, 64), strings.Repeat(guest, 64)
+	return launchDeviceVolume{
+		GuestDriveID: guestID, Path: "/volumes/" + guestID + ".raw", DeviceMinor: 1, Inode: inode,
+		Mode: unix.S_IFREG | 0600,
+		Backing: protectedBackingBinding{
+			kind:          protectedBackingVolume,
+			logicalID:     logicalID,
+			ownerUID:      source.OwnerUID,
+			cacheIdentity: source.Rootfs.cacheIdentity,
+			bytes:         4096,
+			identity: managedVMConfigStat{
+				deviceMinor: 1,
+				inode:       inode,
+				mode:        unix.S_IFREG | 0600,
+				nlink:       1,
+				size:        4096,
+			},
+		},
+		Selection: VMLaunchVolume{
+			ID: logicalID, Format: model.VolumeFormatRaw, CacheType: model.CacheTypeWriteback, ExpectedBytes: 4096,
+		},
+	}
+}
+
+func testStoppedSnapshotBackingLease(binding protectedBackingBinding) *protectedBackingLease {
+	return &protectedBackingLease{
+		fd: 1, lockFD: 1, ownerUID: binding.ownerUID, cacheIdentity: binding.cacheIdentity, identity: binding.identity,
+		record: protectedBackingRecord{Kind: binding.kind, ID: binding.logicalID, Phase: "ready",
+			Backing: protectedBackingIdentity{Size: int64(binding.bytes)}, Generation: binding.generation},
+	}
 }

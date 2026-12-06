@@ -186,13 +186,7 @@ func archiveStoppedVMLaunchDevices(ctx context.Context, record instanceRecord, r
 		VMID:             record.vmID,
 		LaunchGeneration: record.launchGeneration,
 	}
-	metadata, sourceErr := readVMLaunchDeviceAuthority(ctx, record, rootFD)
-	if sourceErr == nil {
-		metadata, sourceErr = mergeStoppedVMDeviceInventory(ctx, record, rootFD, metadata)
-	}
-	if sourceErr == nil {
-		sourceErr = metadata.validate()
-	}
+	metadata, sourceErr := readSnapshotVMLaunchDevices(ctx, record, rootFD)
 	if sourceErr == nil {
 		archive.Source = &metadata
 	}
@@ -246,31 +240,6 @@ func archiveStoppedVMLaunchDevices(ctx context.Context, record instanceRecord, r
 	}
 	published = true
 	return unix.Fsync(directory)
-}
-
-func mergeStoppedVMDeviceInventory(
-	ctx context.Context,
-	record instanceRecord,
-	rootFD int,
-	initial vmLaunchDeviceAuthority,
-) (_ vmLaunchDeviceAuthority, returnErr error) {
-	volumes, err := openVolumeHotplugDirectory(ctx, rootFD, "volumes", 0755, false)
-	if errors.Is(err, unix.ENOENT) {
-		return initial, nil
-	}
-	if err != nil {
-		return vmLaunchDeviceAuthority{}, err
-	}
-	defer func() { returnErr = errors.Join(returnErr, unix.Close(volumes)) }()
-	journal, err := openVolumeHotplugDirectory(ctx, volumes, volumeHotplugJournalDirectory, 0700, false)
-	if errors.Is(err, unix.ENOENT) {
-		return initial, nil
-	}
-	if err != nil {
-		return vmLaunchDeviceAuthority{}, err
-	}
-	defer func() { returnErr = errors.Join(returnErr, unix.Close(journal)) }()
-	return mergeVolumeHotplugDeviceAuthority(ctx, journal, record, initial)
 }
 
 func removeStoppedVMLaunchDeviceAuthority(ctx context.Context, record instanceRecord) (returnErr error) {

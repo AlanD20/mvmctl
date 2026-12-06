@@ -119,21 +119,32 @@ func volumeHotplugDesiredCount(
 	return count
 }
 
-// readCurrentVMVolumeInventory combines the immutable launch inventory with
-// completed root-owned hotplug transactions. The caller retains the active VM
-// lock and verified root; uncertain transitions cannot authorize a snapshot.
-func readCurrentVMVolumeInventory(
+// readSnapshotVMLaunchDevices rebuilds the config from the sealed launch and
+// completed hotplug records. The caller retains the VM lock and verified jail root.
+func readSnapshotVMLaunchDevices(
 	ctx context.Context,
 	instance instanceRecord,
 	rootFD int,
-) (_ []launchDeviceVolume, returnErr error) {
+) (vmLaunchDeviceAuthority, error) {
 	initial, err := readVMLaunchDeviceAuthority(ctx, instance, rootFD)
 	if err != nil {
-		return nil, err
+		return vmLaunchDeviceAuthority{}, err
 	}
+	records, err := readSnapshotHotplugRecords(ctx, instance, rootFD)
+	if err != nil {
+		return vmLaunchDeviceAuthority{}, err
+	}
+	return mergeSnapshotVolumeDevices(instance, initial, records)
+}
+
+func readSnapshotHotplugRecords(
+	ctx context.Context,
+	instance instanceRecord,
+	rootFD int,
+) (_ []volumeHotplugRecord, returnErr error) {
 	volumes, err := openVolumeHotplugDirectory(ctx, rootFD, "volumes", 0755, false)
 	if errors.Is(err, unix.ENOENT) {
-		return initial.Volumes, nil
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
@@ -141,44 +152,46 @@ func readCurrentVMVolumeInventory(
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(volumes)) }()
 	journal, err := openVolumeHotplugDirectory(ctx, volumes, volumeHotplugJournalDirectory, 0700, false)
 	if errors.Is(err, unix.ENOENT) {
-		return initial.Volumes, nil
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(journal)) }()
-	merged, err := mergeVolumeHotplugDeviceAuthority(ctx, journal, instance, initial)
-	if err != nil {
-		return nil, err
-	}
-	return merged.Volumes, nil
+	return listVolumeHotplugRecords(ctx, journal, instance)
 }
 
-// mergeVolumeHotplugDeviceAuthority applies only completed, root-owned intents.
-// The caller retains the VM lock and exact journal directory; stopped cleanup
-// must archive this result before removing either journal or launch metadata.
-func mergeVolumeHotplugDeviceAuthority(
-	ctx context.Context,
-	journalFD int,
+func mergeSnapshotVolumeDevices(
 	instance instanceRecord,
 	initial vmLaunchDeviceAuthority,
+	records []volumeHotplugRecord,
 ) (vmLaunchDeviceAuthority, error) {
-	records, err := listVolumeHotplugRecords(ctx, journalFD, instance)
-	if err != nil {
-		return vmLaunchDeviceAuthority{}, err
-	}
 	byID := make(map[string]launchDeviceVolume, len(initial.Volumes)+len(records))
 	for _, volume := range initial.Volumes {
 		byID[volume.Selection.ID] = volume
 	}
 	for _, record := range records {
+		sealed, inherited := byID[record.Volume.ID]
+		if inherited && (sealed.GuestDriveID != record.GuestDriveID || sealed.DeviceMajor != record.SourceMajor ||
+			sealed.DeviceMinor != record.SourceMinor || sealed.Inode != record.SourceInode) {
+			return vmLaunchDeviceAuthority{}, instanceStateError(
+				instance.vmID, "volume journal differs from sealed launch device identity",
+			)
+		}
+		if err := admitVolumeGuestDriveID(record, initial, records); err != nil {
+			return vmLaunchDeviceAuthority{}, err
+		}
 		switch record.State {
 		case "detached":
 			delete(byID, record.Volume.ID)
 		case "attached":
+			binding := record.backingBinding(instance)
+			if inherited {
+				binding.generation = sealed.Backing.generation
+			}
 			byID[record.Volume.ID] = launchDeviceVolume{
 				GuestDriveID: record.GuestDriveID, Path: "/volumes/" + record.GuestDriveID + ".raw",
-				Backing:   record.backingBinding(instance),
+				Backing:   binding,
 				Selection: record.Volume, DeviceMajor: record.SourceMajor, DeviceMinor: record.SourceMinor,
 				Inode: record.SourceInode, UID: record.SourceUID, GID: record.SourceGID, Mode: record.SourceMode,
 				TargetDevice: record.TargetDevice, TargetInode: record.TargetInode,
@@ -190,15 +203,27 @@ func mergeVolumeHotplugDeviceAuthority(
 			)
 		}
 	}
+	// Preserve the launch order of inherited drives. The journal binds later
+	// additions by identity, so append those in deterministic logical-ID order.
+	result := make([]launchDeviceVolume, 0, len(byID))
+	for _, launchVolume := range initial.Volumes {
+		id := launchVolume.Selection.ID
+		if volume, present := byID[id]; present {
+			result = append(result, volume)
+			delete(byID, id)
+		}
+	}
 	ids := make([]string, 0, len(byID))
 	for id := range byID {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	result := make([]launchDeviceVolume, 0, len(ids))
 	for _, id := range ids {
 		result = append(result, byID[id])
 	}
 	initial.Volumes = result
+	if err := updateSnapshotDeviceConfig(&initial); err != nil {
+		return vmLaunchDeviceAuthority{}, err
+	}
 	return initial, nil
 }

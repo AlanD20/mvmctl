@@ -96,15 +96,8 @@ func (server *VMSnapshotServer) Capture(
 			return model.SnapshotCaptureResult{}, err
 		}
 		defer func() { returnErr = errors.Join(returnErr, unix.Close(rootFD)) }()
-		source, err = readVMLaunchDeviceAuthority(ctx, record, rootFD)
+		source, err = readSnapshotVMLaunchDevices(ctx, record, rootFD)
 		if err != nil {
-			return model.SnapshotCaptureResult{}, err
-		}
-		source.Volumes, err = readCurrentVMVolumeInventory(ctx, record, rootFD)
-		if err != nil {
-			return model.SnapshotCaptureResult{}, err
-		}
-		if err := updateSnapshotDeviceConfig(&source); err != nil {
 			return model.SnapshotCaptureResult{}, err
 		}
 		session, err = openSnapshotAPISession(ctx, record, processes)
@@ -124,7 +117,7 @@ func (server *VMSnapshotServer) Capture(
 			"snapshot cache differs from recorded source",
 		)
 	}
-	backings, err := lockSnapshotBackings(ctx, record, source)
+	backings, err := lockSnapshotBackings(ctx, record, &source)
 	if err != nil {
 		return model.SnapshotCaptureResult{}, err
 	}
@@ -280,13 +273,14 @@ func (server *VMSnapshotServer) Capture(
 type snapshotCapturedBacking struct {
 	name    string
 	binding protectedBackingBinding
+	volume  *launchDeviceVolume
 	lease   *protectedBackingLease
 }
 
 func lockSnapshotBackings(
 	ctx context.Context,
 	record instanceRecord,
-	source vmLaunchDeviceAuthority,
+	source *vmLaunchDeviceAuthority,
 ) (_ []snapshotCapturedBacking, returnErr error) {
 	items := []snapshotCapturedBacking{
 		{name: "rootfs.img", binding: source.Rootfs},
@@ -298,11 +292,11 @@ func lockSnapshotBackings(
 		}
 		items = append(items, snapshotCapturedBacking{name: "cloud-init.iso", binding: *source.CloudInitBacking})
 	}
-	for _, volume := range source.Volumes {
-		items = append(
-			items,
-			snapshotCapturedBacking{name: "volume-" + volume.GuestDriveID + ".raw", binding: volume.Backing},
-		)
+	for i := range source.Volumes {
+		volume := &source.Volumes[i]
+		items = append(items, snapshotCapturedBacking{
+			name: "volume-" + volume.GuestDriveID + ".raw", binding: volume.Backing, volume: volume,
+		})
 	}
 	slices.SortFunc(items, func(a, b snapshotCapturedBacking) int {
 		return strings.Compare(a.binding.kind+"/"+a.binding.logicalID, b.binding.kind+"/"+b.binding.logicalID)
@@ -329,20 +323,44 @@ func lockSnapshotBackings(
 			) {
 			return nil, instanceValidationError("snapshot backing owner/cache differs from producer")
 		}
-		lease, err := reopenProtectedBacking(ctx, items[i].binding)
-		if err != nil {
+		if err := items[i].lock(ctx, record); err != nil {
 			return nil, err
 		}
-		items[i].lease = lease
-		if record.lifecycle == instanceLifecycleCleaned {
-			if err := lease.RequireStoppedCapture(ctx); err != nil {
-				return nil, err
-			}
-		} else if err := lease.RequireExclusiveCapture(ctx, record.vmID); err != nil {
+	}
+	if record.lifecycle == instanceLifecycleCleaned {
+		for _, item := range items {
+			item.projectStoppedExtent(source)
+		}
+		if err := source.validate(); err != nil {
 			return nil, err
 		}
 	}
 	return items, nil
+}
+
+func (item *snapshotCapturedBacking) lock(ctx context.Context, record instanceRecord) error {
+	var err error
+	if record.lifecycle == instanceLifecycleCleaned {
+		item.lease, err = reopenStoppedSnapshotBacking(ctx, item.binding)
+		if err == nil && item.binding.isGrowableDisk() {
+			item.binding, err = item.lease.Binding(ctx)
+		}
+		return err
+	}
+	item.lease, err = reopenProtectedBacking(ctx, item.binding)
+	if err != nil {
+		return err
+	}
+	return item.lease.RequireExclusiveCapture(ctx, record.vmID)
+}
+
+func (item snapshotCapturedBacking) projectStoppedExtent(source *vmLaunchDeviceAuthority) {
+	if item.volume != nil {
+		item.volume.Backing = item.binding
+		item.volume.Selection.ExpectedBytes = item.binding.bytes
+	} else if item.binding.kind == protectedBackingRootfs {
+		source.Rootfs = item.binding
+	}
 }
 
 func updateSnapshotDeviceConfig(source *vmLaunchDeviceAuthority) error {
