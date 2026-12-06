@@ -18,6 +18,8 @@ const (
 	maxInstanceRecordBytes      = 16 * 1024
 )
 
+const maxSnapshotInstanceRecordBytes = maxInstanceRecordBytes + (4*snapshotRestoreReceiptMaxBytes+2)/3
+
 var (
 	authorityHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	hostBootIDPattern    = regexp.MustCompile(
@@ -100,6 +102,9 @@ type instanceLaunchRecord struct {
 	cacheIdentity     managedCacheIdentity
 	cacheLocator      managedCacheLocator
 	release           releaseIdentity
+
+	// Bounded, canonical completion for recovery of the original launch generation.
+	snapshotRestoreReceipt string
 }
 
 type instanceOutputIdentities struct {
@@ -485,6 +490,10 @@ func validateInstanceRecord(record instanceRecord) error {
 		}
 		if record.launch.executionIdentity.uid == record.ownerUID {
 			return instanceAtomicError("execution identity must be isolated from the operator", nil)
+		}
+		if record.launch.snapshotRestoreReceipt != "" &&
+			(record.launch.snapshotID == "" || record.lifecycle == instanceLifecycleLaunching) {
+			return instanceAtomicError("unexpected snapshot restore completion evidence", nil)
 		}
 		if err := validateInstanceLaunchRecord(*record.launch); err != nil {
 			return instanceAtomicError(err.Error(), nil)

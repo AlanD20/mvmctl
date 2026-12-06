@@ -39,6 +39,8 @@ type instanceLaunchWire struct {
 	Relay             instanceLaunchRelayWire       `json:"relay"`
 	ManagedCache      managedCacheIdentityWire      `json:"managed_cache"`
 	Release           releaseIdentityWire           `json:"release"`
+
+	SnapshotRestoreReceipt string `json:"snapshot_restore_receipt,omitempty"`
 }
 
 type instanceExecutionIdentityWire struct {
@@ -160,7 +162,7 @@ func encodeInstanceRecord(record instanceRecord) ([]byte, error) {
 	if err != nil {
 		return nil, instanceAtomicError("encode instance authority record", err)
 	}
-	if len(raw) > maxInstanceRecordBytes {
+	if len(raw) > instanceRecordSizeLimit(record.launch) {
 		return nil, instanceAtomicError("encoded instance authority record exceeds size limit", nil)
 	}
 	return raw, nil
@@ -170,7 +172,7 @@ func decodeInstanceRecord(raw []byte) (instanceRecord, error) {
 	if len(raw) == 0 {
 		return instanceRecord{}, instanceAtomicError("instance authority record is empty", nil)
 	}
-	if len(raw) > maxInstanceRecordBytes {
+	if len(raw) > maxSnapshotInstanceRecordBytes {
 		return instanceRecord{}, instanceAtomicError("instance authority record exceeds size limit", nil)
 	}
 	wire, err := decodeInstanceRecordWire(raw)
@@ -184,10 +186,20 @@ func decodeInstanceRecord(raw []byte) (instanceRecord, error) {
 	if err != nil {
 		return instanceRecord{}, err
 	}
+	if len(raw) > instanceRecordSizeLimit(record.launch) {
+		return instanceRecord{}, instanceAtomicError("instance authority record exceeds size limit", nil)
+	}
 	if err := validateInstanceRecord(record); err != nil {
 		return instanceRecord{}, err
 	}
 	return record, nil
+}
+
+func instanceRecordSizeLimit(launch *instanceLaunchRecord) int {
+	if launch != nil && launch.snapshotRestoreReceipt != "" {
+		return maxSnapshotInstanceRecordBytes
+	}
+	return maxInstanceRecordBytes
 }
 
 func decodeInstanceRecordWire(raw []byte) (instanceRecordWire, error) {
@@ -291,6 +303,9 @@ func instanceJSONObjectFields(
 		fields := instanceLaunchJSONFields()
 		if wire.Launch != nil && wire.Launch.OutputIdentity != nil {
 			fields["output_identity"] = instanceJSONField{kind: instanceJSONObject, child: "output_identity"}
+		}
+		if wire.Launch != nil && wire.Launch.SnapshotRestoreReceipt != "" {
+			fields["snapshot_restore_receipt"] = instanceJSONField{kind: instanceJSONScalar}
 		}
 		return fields, nil
 	case "output_identity":
@@ -562,6 +577,7 @@ func instanceLaunchToWire(launch instanceLaunchRecord) *instanceLaunchWire {
 		},
 		Release: instanceReleaseToWire(launch.release),
 	}
+	wire.SnapshotRestoreReceipt = launch.snapshotRestoreReceipt
 	if launch.outputIdentity != nil {
 		wire.OutputIdentity = &instanceOutputIdentitiesWire{
 			Log: instanceObjectIdentityWire{
@@ -701,6 +717,7 @@ func instanceLaunchFromWire(wire instanceLaunchWire) (instanceLaunchRecord, erro
 		cacheIdentity:     cacheIdentity,
 		release:           instanceReleaseFromWire(wire.Release),
 	}
+	launch.snapshotRestoreReceipt = wire.SnapshotRestoreReceipt
 	if wire.OutputIdentity != nil {
 		launch.outputIdentity = &instanceOutputIdentities{
 			log: instanceObjectIdentity{device: wire.OutputIdentity.Log.Device, inode: wire.OutputIdentity.Log.Inode},

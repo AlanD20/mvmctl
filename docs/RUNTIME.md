@@ -174,6 +174,10 @@ no data-volume size or aggregate-storage quota and reserves no physical storage.
 [ADR-0018](adr/0018-isolated-vm-execution-and-snapshot-authority.md)
 and [the resource-limit decision](improvements/volume-snapshot-resource-limits.md).
 
+If restore reports that the guest started but local recording failed, retry the same restore with the same
+capture, target name and resume choice. mvm records the confirmed VM and its cloned volumes without
+starting another guest. Use the full capture ID if the disk-only capture was removed after the guest booted.
+
 VM stop, remove, reboot, and restore use typed cleanup and reconciliation rather than deleting a PID file as proof
 of process death. `host clean` is caller-scoped and refuses running or incompletely observed VMs; administrator
 `host reset` is a separate, quiescence-checked operation and is not an old-state migration command. The exact

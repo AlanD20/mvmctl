@@ -43,7 +43,13 @@ func TestSnapshotRestoreProjectionCommitsOrRollsBackVMAndClonesTogether(t *testi
 	// Runtime observation may project Running before root's precise paused state is received.
 	require.NoError(t, vmRepo.UpdateStatus(ctx, staged.ID, model.VMStatusRunning))
 	require.NoError(t, volumeRepo.Delete(ctx, conflict.ID))
-	require.NoError(t, vmRepo.RecordSnapshotRestore(ctx, restored, clones, acceptLaunchProjection))
+	// Retry from a freshly loaded staging row, as the public recovery command does.
+	reopened, err := vmRepo.Get(ctx, staged.ID)
+	require.NoError(t, err)
+	require.NotNil(t, reopened)
+	reopened.PID, reopened.ProcessStartTime, reopened.Status = restored.PID, restored.ProcessStartTime, restored.Status
+	reopened.VolumeIDs, reopened.VCPUCount = restored.VolumeIDs, restored.VCPUCount
+	require.NoError(t, vmRepo.RecordSnapshotRestore(ctx, reopened, clones, acceptLaunchProjection))
 	got, err = vmRepo.Get(ctx, staged.ID)
 	require.NoError(t, err)
 	require.NotNil(t, got)

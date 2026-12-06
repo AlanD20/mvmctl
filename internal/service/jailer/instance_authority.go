@@ -318,6 +318,9 @@ func (prepared *preparedRelease) registerLaunching(
 		existing = &record
 	}
 	if existing != nil {
+		if intent.snapshotID != "" {
+			return nil, instanceStateError(intent.vmID, "snapshot launch requires a new target identity")
+		}
 		if intent.coldLabels {
 			return nil, instanceValidationError("initial labels require a new VM identity")
 		}

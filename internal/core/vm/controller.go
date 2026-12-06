@@ -239,8 +239,28 @@ func (c *Controller) SnapshotRestore(
 	ctx context.Context,
 	cfg model.SnapshotRestoreConfig,
 ) (model.SnapshotRestoreResult, error) {
+	return c.restoreSnapshot(ctx, cfg, false)
+}
+
+// RecoverSnapshotRestore reads the exact confirmed result without starting another guest.
+func (c *Controller) RecoverSnapshotRestore(
+	ctx context.Context,
+	cfg model.SnapshotRestoreConfig,
+) (model.SnapshotRestoreResult, error) {
+	return c.restoreSnapshot(ctx, cfg, true)
+}
+
+func (c *Controller) restoreSnapshot(
+	ctx context.Context,
+	cfg model.SnapshotRestoreConfig,
+	recoverOnly bool,
+) (model.SnapshotRestoreResult, error) {
 	result, err := jailersvc.NewVMSnapshotClient().Restore(ctx, jailersvc.VMSnapshotRestoreRequest{
-		CacheRoot: cfg.CacheRoot, SnapshotID: cfg.SnapshotID, VMID: c.vm.ID, Resume: cfg.Resume,
+		CacheRoot:   cfg.CacheRoot,
+		SnapshotID:  cfg.SnapshotID,
+		VMID:        c.vm.ID,
+		Resume:      cfg.Resume,
+		RecoverOnly: recoverOnly,
 	})
 	if err != nil {
 		slog.Error("failed to restore trusted VM snapshot", "vm", c.vm.ID, "error", err)

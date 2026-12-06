@@ -257,15 +257,17 @@ func (server *VMSnapshotServer) Capture(
 			return capture.projection(paused), err
 		}
 		if wasRunning && !request.PauseOnly {
-			progress.Stage, progress.VMState = "resume_inflight", "unknown"
-			if err := entry.writeProgress(ctx, progress); err != nil {
+			pending := progress
+			pending.Stage, pending.VMState, pending.ResumeOutcome = "resume_inflight", "unknown", snapshotResumeUnknown
+			if err := entry.writeProgress(ctx, pending); err != nil {
 				return capture.projection(true), err
 			}
+			progress = pending
 			if err := session.resume(ctx); err != nil {
 				return capture.projection(true), err
 			}
 			paused = false
-			progress.VMState = "running"
+			progress.VMState, progress.ResumeOutcome = "running", snapshotResumeConfirmed
 		}
 	}
 	progress.Stage = "complete"

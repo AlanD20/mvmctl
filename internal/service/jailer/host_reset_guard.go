@@ -221,7 +221,7 @@ func readHostResetRecord(
 	if err := unix.Fstat(fd, &before); err != nil {
 		return instanceRecord{}, instanceAtomicError("inspect reset instance record", err)
 	}
-	raw, err := readAllInstanceRecord(ctx, directories.deps, fd)
+	raw, err := readInstanceRecordBytes(ctx, directories.deps, fd, maxSnapshotInstanceRecordBytes)
 	if err != nil {
 		return instanceRecord{}, instanceAtomicError("read reset instance record", err)
 	}

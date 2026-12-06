@@ -204,6 +204,11 @@ func (server *VMLifecycleServer) launch(
 	if err != nil {
 		return VMLaunchResult{}, err
 	}
+	if restore != nil {
+		if err := restore.publishReference(ctx, cache, launching.state.record); err != nil {
+			return VMLaunchResult{}, err
+		}
+	}
 	if err := launching.prepareJailDestination(ctx, realJailDestinationDeps()); err != nil {
 		return VMLaunchResult{}, err
 	}
@@ -351,19 +356,30 @@ func (server *VMLifecycleServer) launch(
 	if err != nil {
 		return VMLaunchResult{}, err
 	}
+	result = launchReceipt(active.state.record)
+	var restoreErr error
 	if restore != nil {
-		if err := restore.loadIntoActive(ctx, active, topology); err != nil {
+		receipt, err := encodeSnapshotRestoreReceipt(ctx, restore.result(result))
+		if err != nil {
 			return VMLaunchResult{}, err
 		}
+		loadErr := restore.loadIntoActive(ctx, active, topology)
+		if !restore.completed {
+			return VMLaunchResult{}, loadErr
+		}
+		restoreErr = errors.Join(loadErr, active.recordSnapshotRestoreReceipt(context.WithoutCancel(ctx), receipt))
 	}
-	result = launchReceipt(active.state.record)
-	// A detach attempt never falls back to destructive rollback: close-only partial
-	// completion is recovered from the durable active identity on the next operation.
+	// Once the guest has started, a receipt write or detach failure needs
+	// reconciliation of this exact generation. It cannot undo the boot.
 	committed = true
-	if err := active.detachCommittedLaunch(ctx); err != nil {
-		return result, err
+	if restoreErr == nil && restore != nil && restore.metadata.Mode == "disks" {
+		restoreErr = removeSnapshotReference(ctx, active.state.record, true)
 	}
-	return result, nil
+	detachErr := active.detachCommittedLaunch(ctx)
+	if restoreErr != nil {
+		return result, errors.Join(restoreErr, detachErr)
+	}
+	return result, detachErr
 }
 
 // Abort cleans only the admitted generation, even if another launch has since become current.
