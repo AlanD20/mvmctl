@@ -2,6 +2,7 @@ package jailer
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -23,11 +24,10 @@ func validVMLaunchRequest() VMLaunchRequest {
 		BootArgs:         "console=ttyS0",
 		VCPUs:            1,
 		MemoryMiB:        256,
-		CgroupLimits: model.NewVMCgroupLimits(1, 256, model.VMCgroupPolicy{
-			VMMHeadroomMiB: 128,
-			CPUWeight:      100,
-			PIDsMax:        64,
-		}),
+		CgroupLimits: model.VMCgroupLimits{
+			PolicyVersion: 2, CPUQuotaMicros: 100000, CPUPeriodMicros: 100000, CPUWeight: 100,
+			MemoryHighBytes: 384 << 20, MemoryMaxUnlimited: true, PIDsMax: 64,
+		},
 	}
 }
 
@@ -189,5 +189,22 @@ func TestVMLaunchRequestNetworklessAdmitsOnlyLocalNoCloudDatasource(t *testing.T
 				t.Fatalf("local networkless datasource was rejected: %v", err)
 			}
 		})
+	}
+}
+
+func TestVMLaunchRequestRequiresPageRepresentableMemoryLimits(t *testing.T) {
+	request := validVMLaunchRequest()
+	request.CgroupLimits.SwapMaxBytes = int64(os.Getpagesize())
+	if err := request.Validate(); err != nil {
+		t.Fatalf("aligned swap limit was rejected: %v", err)
+	}
+	request.CgroupLimits.SwapMaxBytes++
+	if err := request.Validate(); err == nil || !strings.Contains(err.Error(), "cgroup_swap_max_bytes") {
+		t.Fatalf("unaligned swap limit validation = %v", err)
+	}
+	request.CgroupLimits.SwapMaxBytes = 0
+	request.CgroupLimits.MemoryHighBytes++
+	if err := request.Validate(); err == nil || !strings.Contains(err.Error(), "memory.high") {
+		t.Fatalf("unaligned memory.high validation = %v", err)
 	}
 }

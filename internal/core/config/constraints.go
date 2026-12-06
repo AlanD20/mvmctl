@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 
+	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/validators"
 	"mvmctl/pkg/errs"
@@ -87,19 +88,37 @@ func validateMACPrefix(key string, resolve ResolveFn) error {
 	return nil
 }
 
-func validateCgroupDefaults(key string, resolve ResolveFn) error {
+func validateVMResourceDefaults(key string, resolve ResolveFn) error {
 	valueRaw, err := resolve(key)
 	if err != nil {
 		return err
 	}
-	value, err := validators.ToInt(valueRaw)
+	value, err := vmResourceInt(valueRaw)
 	if err != nil {
 		return err
 	}
 	switch key {
-	case "cgroup_vmm_headroom_mib", "cgroup_swap_max_bytes":
-		if value < 0 {
-			return errs.New(errs.CodeConfigError, fmt.Sprintf("%s must be non-negative", key))
+	case "mem_size_mib":
+		if value < infra.MemMinMB || value > infra.MemMaxMB {
+			return errs.New(errs.CodeConfigError,
+				fmt.Sprintf("mem_size_mib must be between %d and %d MiB", infra.MemMinMB, infra.MemMaxMB))
+		}
+	case "vcpu_count":
+		if value < infra.VCPUMin || value > infra.VCPUMax {
+			return errs.New(errs.CodeConfigError,
+				fmt.Sprintf("vcpu_count must be between %d and %d", infra.VCPUMin, infra.VCPUMax))
+		}
+	case "vsock_port":
+		if err := validators.VMExecVsockPort(value); err != nil {
+			return errs.Wrap(errs.CodeConfigError, err)
+		}
+	case "cgroup_vmm_headroom_mib":
+		if _, err := model.VMCgroupMemoryHighBytes(infra.MemMaxMB, int64(value)); err != nil {
+			return errs.Wrap(errs.CodeConfigError, err)
+		}
+	case "cgroup_swap_max_bytes":
+		if err := model.ValidateVMCgroupSwapMax(int64(value)); err != nil {
+			return errs.Wrap(errs.CodeConfigError, err)
 		}
 	case "cgroup_cpu_weight":
 		if value < 1 || value > 10000 {
@@ -137,12 +156,7 @@ func RegisterBuiltinConstraints(r *ConstraintRegistry) {
 		[]string{"guest_mac_prefix"},
 		validateMACPrefix,
 	)
-	r.Register("defaults.vm", []string{
-		"cgroup_vmm_headroom_mib",
-		"cgroup_cpu_weight",
-		"cgroup_pids_max",
-		"cgroup_swap_max_bytes",
-	}, validateCgroupDefaults)
+	r.Register("defaults.vm", vmResourceIntegerKeys[:], validateVMResourceDefaults)
 
 	r.RegisterTransform("defaults.volume", []string{"cache_type"}, NormalizeCacheType)
 }

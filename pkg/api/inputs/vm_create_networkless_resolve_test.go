@@ -6,10 +6,14 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/core/config"
+	"mvmctl/internal/infra"
+	"mvmctl/internal/infra/ptr"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/system"
 	"mvmctl/internal/testutil"
@@ -18,7 +22,7 @@ import (
 )
 
 func networklessResolveFixture(
-	t *testing.T, noNetwork, protectedBinary bool,
+	t *testing.T, input inputs.VMCreateInput, protectedBinary bool,
 ) (*inputs.VMCreateRequest, *testutil.ConfigRepo) {
 	t.Helper()
 	dir := t.TempDir()
@@ -52,7 +56,7 @@ func networklessResolveFixture(
 	configRepo := testutil.NewConfigRepo()
 	request := inputs.NewVMCreateRequest(
 		strings.Repeat("a", 32), filepath.Join(dir, "vms", strings.Repeat("a", 32)),
-		inputs.VMCreateInput{Name: "offline-qa", NoNetwork: noNetwork},
+		input,
 		config.NewService(configRepo, config.NewConstraintRegistry()),
 		testutil.NewVMRepo(), testutil.NewNetworkRepo(), imageRepo, kernelRepo, binaryRepo,
 		testutil.NewKeyRepo(), testutil.NewVolumeRepo(), testutil.NewLeaseRepo(),
@@ -63,7 +67,7 @@ func networklessResolveFixture(
 // Rationale: explicit absence bypasses default-network lookup while omission
 // must retain the managed default requirement; neither may fabricate an endpoint.
 func TestVMCreateRequestResolveNetworklessWithoutDefaultNetwork(t *testing.T) {
-	request, _ := networklessResolveFixture(t, true, false)
+	request, _ := networklessResolveFixture(t, inputs.VMCreateInput{Name: "offline-qa", NoNetwork: true}, false)
 	resolved, err := request.Resolve(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, model.VMNetworkPlacementNetworkless, resolved.NetworkPlacement)
@@ -72,7 +76,7 @@ func TestVMCreateRequestResolveNetworklessWithoutDefaultNetwork(t *testing.T) {
 	assert.Empty(t, resolved.NetworkNetmask)
 	assert.True(t, resolved.SkipCINetworkConfig)
 
-	managed, _ := networklessResolveFixture(t, false, false)
+	managed, _ := networklessResolveFixture(t, inputs.VMCreateInput{Name: "offline-qa"}, false)
 	_, err = managed.Resolve(t.Context())
 	require.Error(t, err)
 	assert.Equal(t, errs.CodeVMNetworkNotFound, errs.AsDomainError(err).Code)
@@ -84,18 +88,83 @@ func TestVMCreateRequestResolveWithRootOnlyBinary(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("requires an unprivileged operator")
 	}
-	request, _ := networklessResolveFixture(t, true, true)
+	request, _ := networklessResolveFixture(t, inputs.VMCreateInput{Name: "offline-qa", NoNetwork: true}, true)
 	resolved, err := request.Resolve(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, model.VMNetworkPlacementNetworkless, resolved.NetworkPlacement)
 }
 
 func TestVMCreateRequestRejectsNetworkBootArgumentFromDefault(t *testing.T) {
-	request, configRepo := networklessResolveFixture(t, true, false)
+	input := inputs.VMCreateInput{Name: "offline-qa", NoNetwork: true}
+	request, configRepo := networklessResolveFixture(t, input, false)
 	require.NoError(t, configRepo.Set(t.Context(), "defaults.vm", "boot_args", "console=ttyS0 ip=dhcp"))
 	resolved, err := request.Resolve(t.Context())
 	require.Error(t, err)
 	assert.Nil(t, resolved)
 	assert.Equal(t, errs.CodeValidationFailed, errs.AsDomainError(err).Code)
 	assert.ErrorContains(t, err, "from input or defaults")
+}
+
+func TestVMCreateResolvesOrdinaryExecPort(t *testing.T) {
+	tests := map[string]struct {
+		override *int
+		setting  int
+		want     int
+		wantErr  string
+	}{
+		"omitted uses default":     {setting: 10789, want: 10789},
+		"zero uses default":        {override: ptr.Ptr(0), setting: 10791, want: 10791},
+		"configured zero disables": {},
+		"explicit custom port":     {override: ptr.Ptr(10791), setting: infra.GuestControlVsockPort, want: 10791},
+		"reserved flag": {
+			override: ptr.Ptr(infra.GuestControlVsockPort), wantErr: "reserved for Guest Control",
+		},
+		"reserved stored default": {setting: infra.GuestControlVsockPort, wantErr: "reserved for Guest Control"},
+		"negative flag":           {override: ptr.Ptr(-1), wantErr: "between 0 and 65535"},
+		"overflowing default":     {setting: 65536, wantErr: "between 0 and 65535"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			input := inputs.VMCreateInput{Name: "offline-qa", NoNetwork: true, VsockPort: tc.override}
+			request, repo := networklessResolveFixture(t, input, false)
+			require.NoError(t, repo.Set(t.Context(), "defaults.vm", "vsock_port", tc.setting))
+			resolved, err := request.Resolve(t.Context())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, resolved)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, resolved.VsockPort)
+		})
+	}
+}
+
+func TestVMCreateYAMLRejectsReservedGuestControlPort(t *testing.T) {
+	var input inputs.VMCreateInput
+	require.NoError(t, yaml.Unmarshal([]byte("name: offline-qa\nvsock_port: 10790\n"), &input))
+	require.ErrorContains(t, input.Validate(), "reserved for Guest Control")
+	require.NoError(t, yaml.Unmarshal([]byte("name: offline-qa\nvsock_port: 10791\n"), &input))
+	require.NoError(t, input.Validate())
+}
+
+func TestVMCreateRejectsInvalidEffectiveResourceSettings(t *testing.T) {
+	for _, tc := range []struct {
+		key   string
+		value any
+		want  string
+	}{
+		{key: "cgroup_vmm_headroom_mib", value: int64(1 << 44), want: "exceeds the supported memory.high byte range"},
+		{key: "cgroup_swap_max_bytes", value: os.Getpagesize() + 1, want: "host page size"},
+		{key: "mem_size_mib", value: infra.MemMaxMB + 1, want: "Invalid mem_size_mib"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			input := inputs.VMCreateInput{Name: "offline-qa", NoNetwork: true}
+			request, repo := networklessResolveFixture(t, input, false)
+			require.NoError(t, repo.Set(t.Context(), "defaults.vm", tc.key, tc.value))
+			resolved, err := request.Resolve(t.Context())
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, resolved)
+		})
+	}
 }

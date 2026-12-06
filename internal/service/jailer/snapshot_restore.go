@@ -60,6 +60,9 @@ func prepareSnapshotRestore(
 	if err != nil {
 		return nil, err
 	}
+	if err := validateManagedVMCgroupLimits(metadata.Source.CgroupLimits); err != nil {
+		return nil, err
+	}
 	if protectedCacheIdentity(metadata.Source.Rootfs.cacheIdentity) != protectedCacheIdentity(cache.identity) {
 		return nil, instanceValidationError("restore cache differs from immutable capture identity")
 	}

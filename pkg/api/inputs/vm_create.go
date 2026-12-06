@@ -316,12 +316,29 @@ func (r *VMCreateRequest) resolveVolumes(ctx context.Context, input *VMCreateInp
 }
 
 // resolveMemory resolves mem_size_mib from input or defaults to setting.
-// mem_size_mib resolution.
 func (r *VMCreateRequest) resolveMemory(ctx context.Context, input *VMCreateInput) (int, error) {
 	if input.MemSizeMib == "" {
 		return r.cfg.GetInt(ctx, "defaults.vm", "mem_size_mib")
 	}
 	return parseVMMemory(input.MemSizeMib)
+}
+
+func (r *VMCreateRequest) resolveExecVsockPort(ctx context.Context) (int, error) {
+	if r.input.VsockPort != nil && *r.input.VsockPort != 0 {
+		return *r.input.VsockPort, nil // Explicit ports passed VMCreateInput.Validate.
+	}
+	port, err := r.cfg.GetInt(ctx, "defaults.vm", "vsock_port")
+	if err != nil {
+		return 0, errs.Wrap(errs.CodeConfigError, fmt.Errorf("resolve defaults.vm.vsock_port: %w", err))
+	}
+	if err := validators.VMExecVsockPort(port); err != nil {
+		return 0, errs.Wrap(errs.CodeConfigError, err)
+	}
+	return port, nil
+}
+
+func validVMGuestMemory(memoryMiB int) bool {
+	return memoryMiB >= infra.MemMinMB && memoryMiB <= infra.MemMaxMB
 }
 
 func parseVMMemory(value string) (int, error) {
@@ -359,11 +376,14 @@ func (input VMCreateInput) Validate() error {
 		if err != nil {
 			return err
 		}
-		if mib < infra.MemMinMB || mib > infra.MemMaxMB {
-			return errs.New(
-				errs.CodeValidationFailed,
-				fmt.Sprintf("memory must be between %d and %d MiB", infra.MemMinMB, infra.MemMaxMB),
-			)
+		if !validVMGuestMemory(mib) {
+			return errs.New(errs.CodeValidationFailed,
+				fmt.Sprintf("memory must be between %d and %d MiB", infra.MemMinMB, infra.MemMaxMB))
+		}
+	}
+	if input.VsockPort != nil {
+		if err := validators.VMExecVsockPort(*input.VsockPort); err != nil {
+			return err
 		}
 	}
 	if input.DiskSize != "" {
@@ -476,38 +496,30 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 		rootfsDiskSizeMib = img.MinRootfsSizeMiB
 	}
 	rootfsDiskSizeBytes := int64(rootfsDiskSizeMib) * disk.MebibyteBytes
-	// Resolve mem_size_mib
 	memMib, err := r.resolveMemory(ctx, input)
 	if err != nil {
 		return nil, err
 	}
-	// Resolve VCPU count
-	vcpuCount, _ := r.cfg.GetInt(ctx, "defaults.vm", "vcpu_count")
-	if input.VCPUCount != nil && *input.VCPUCount > 0 {
+	var vcpuCount int
+	if input.VCPUCount != nil {
 		vcpuCount = *input.VCPUCount
+	} else {
+		vcpuCount, err = r.cfg.GetInt(ctx, "defaults.vm", "vcpu_count")
+		if err != nil {
+			return nil, errs.Wrap(errs.CodeConfigError, fmt.Errorf("resolve defaults.vm.vcpu_count: %w", err))
+		}
 	}
-	cgroupHeadroomMiB, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_vmm_headroom_mib")
+	if err := validateVMResolvedMachine(vcpuCount, memMib); err != nil {
+		return nil, err
+	}
+	cgroupLimits, err := r.resolveCgroupLimits(ctx, vcpuCount, memMib)
 	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeConfigError, "resolve defaults.vm.cgroup_vmm_headroom_mib", err)
+		return nil, err
 	}
-	cgroupCPUWeight, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_cpu_weight")
+	vsockPort, err := r.resolveExecVsockPort(ctx)
 	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeConfigError, "resolve defaults.vm.cgroup_cpu_weight", err)
+		return nil, err
 	}
-	cgroupPIDsMax, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_pids_max")
-	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeConfigError, "resolve defaults.vm.cgroup_pids_max", err)
-	}
-	cgroupSwapMaxBytes, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_swap_max_bytes")
-	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeConfigError, "resolve defaults.vm.cgroup_swap_max_bytes", err)
-	}
-	cgroupLimits := model.NewVMCgroupLimits(vcpuCount, memMib, model.VMCgroupPolicy{
-		VMMHeadroomMiB: int64(cgroupHeadroomMiB),
-		CPUWeight:      int64(cgroupCPUWeight),
-		PIDsMax:        int64(cgroupPIDsMax),
-		SwapMaxBytes:   int64(cgroupSwapMaxBytes),
-	})
 	// Resolve cloud-init mode
 	// Default to "off" when no explicit mode is set — the provisioner injects
 	// SSH keys directly into the rootfs regardless of cloud-init mode.
@@ -619,12 +631,6 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 	guestMACPrefix, _ := r.cfg.GetString(ctx, "defaults.vm", "guest_mac_prefix")
 	logLevel, _ := r.cfg.GetString(ctx, "defaults.firecracker", "log_level")
 	nocloudKillAfter, _ := r.cfg.GetDuration(ctx, "defaults.cloudinit", "nocloud_kill_after")
-	vsockPort := 0
-	if r.input.VsockPort != nil && *r.input.VsockPort > 0 {
-		vsockPort = *r.input.VsockPort
-	} else {
-		vsockPort, _ = r.cfg.GetInt(ctx, "defaults.vm", "vsock_port")
-	}
 	// Build the resolved result
 	result := &ResolvedVMCreateInput{
 		Labels:                maps.Clone(input.Labels),
@@ -685,6 +691,51 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 	return result, nil
 }
 
+func (r *VMCreateRequest) resolveCgroupLimits(
+	ctx context.Context, vcpuCount, memoryMiB int,
+) (model.VMCgroupLimits, error) {
+	headroom, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_vmm_headroom_mib")
+	if err != nil {
+		return model.VMCgroupLimits{}, errs.Wrap(errs.CodeConfigError,
+			fmt.Errorf("resolve defaults.vm.cgroup_vmm_headroom_mib: %w", err))
+	}
+	weight, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_cpu_weight")
+	if err != nil {
+		return model.VMCgroupLimits{}, errs.Wrap(errs.CodeConfigError,
+			fmt.Errorf("resolve defaults.vm.cgroup_cpu_weight: %w", err))
+	}
+	pidsMax, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_pids_max")
+	if err != nil {
+		return model.VMCgroupLimits{}, errs.Wrap(errs.CodeConfigError,
+			fmt.Errorf("resolve defaults.vm.cgroup_pids_max: %w", err))
+	}
+	swapMax, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_swap_max_bytes")
+	if err != nil {
+		return model.VMCgroupLimits{}, errs.Wrap(errs.CodeConfigError,
+			fmt.Errorf("resolve defaults.vm.cgroup_swap_max_bytes: %w", err))
+	}
+	return model.NewVMCgroupLimits(vcpuCount, memoryMiB, model.VMCgroupPolicy{
+		VMMHeadroomMiB: int64(headroom), CPUWeight: int64(weight),
+		PIDsMax: int64(pidsMax), SwapMaxBytes: int64(swapMax),
+	})
+}
+
+func validateVMResolvedMachine(vcpuCount, memoryMiB int) error {
+	if vcpuCount < infra.VCPUMin || vcpuCount > infra.VCPUMax {
+		return errs.New(errs.CodeVMCreateFailed,
+			fmt.Sprintf("Invalid vcpu=%d: must be between %d and %d", vcpuCount, infra.VCPUMin, infra.VCPUMax),
+			errs.WithClass(errs.ClassValidation),
+		)
+	}
+	if !validVMGuestMemory(memoryMiB) {
+		return errs.New(errs.CodeVMCreateFailed,
+			fmt.Sprintf("Invalid mem_size_mib=%d: must be between %d and %d", memoryMiB, infra.MemMinMB, infra.MemMaxMB),
+			errs.WithClass(errs.ClassValidation),
+		)
+	}
+	return nil
+}
+
 // ensureValidate validates resolved dependencies and batch constraints.
 func (r *VMCreateRequest) ensureValidate(ctx context.Context, result *ResolvedVMCreateInput) error {
 	if result == nil {
@@ -706,23 +757,8 @@ func (r *VMCreateRequest) ensureValidate(ctx context.Context, result *ResolvedVM
 			return errs.New(errs.CodeValidationFailed, err.Error())
 		}
 	}
-	if result.VCPUCount < infra.VCPUMin || result.VCPUCount > infra.VCPUMax {
-		return errs.New(errs.CodeVMCreateFailed,
-			fmt.Sprintf("Invalid vcpu=%d: must be between %d and %d", result.VCPUCount, infra.VCPUMin, infra.VCPUMax),
-			errs.WithClass(errs.ClassValidation),
-		)
-	}
-	if result.MemSizeMib < infra.MemMinMB || result.MemSizeMib > infra.MemMaxMB {
-		return errs.New(
-			errs.CodeVMCreateFailed,
-			fmt.Sprintf(
-				"Invalid mem_size_mib=%d: must be between %d and %d",
-				result.MemSizeMib,
-				infra.MemMinMB,
-				infra.MemMaxMB,
-			),
-			errs.WithClass(errs.ClassValidation),
-		)
+	if err := validateVMResolvedMachine(result.VCPUCount, result.MemSizeMib); err != nil {
+		return err
 	}
 	switch result.NetworkPlacement {
 	case model.VMNetworkPlacementManaged:

@@ -2,6 +2,7 @@ package model_test
 
 import (
 	"database/sql/driver"
+	"math"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -12,12 +13,13 @@ import (
 )
 
 func TestNewVMCgroupLimits_DerivesDeterministicEnvelope(t *testing.T) {
-	got := model.NewVMCgroupLimits(2, 512, model.VMCgroupPolicy{
+	got, err := model.NewVMCgroupLimits(2, 512, model.VMCgroupPolicy{
 		VMMHeadroomMiB: 128,
 		CPUWeight:      100,
 		PIDsMax:        256,
 		SwapMaxBytes:   0,
 	})
+	require.NoError(t, err)
 	want := model.VMCgroupLimits{
 		PolicyVersion:      2,
 		CPUQuotaMicros:     200000,
@@ -35,9 +37,10 @@ func TestNewVMCgroupLimits_DerivesDeterministicEnvelope(t *testing.T) {
 }
 
 func TestVMCgroupLimits_SQLRoundTrip(t *testing.T) {
-	want := model.NewVMCgroupLimits(4, 1024, model.VMCgroupPolicy{
+	want, err := model.NewVMCgroupLimits(4, 1024, model.VMCgroupPolicy{
 		VMMHeadroomMiB: 128, CPUWeight: 250, PIDsMax: 512, SwapMaxBytes: 0,
 	})
+	require.NoError(t, err)
 	value, err := want.Value()
 	require.NoError(t, err)
 	encoded, ok := value.([]byte)
@@ -58,9 +61,10 @@ func TestVMCgroupLimits_SQLRoundTrip(t *testing.T) {
 }
 
 func TestSnapshotExtraConfig_PreservesCgroupEnvelope(t *testing.T) {
-	wantLimits := model.NewVMCgroupLimits(3, 768, model.VMCgroupPolicy{
+	wantLimits, err := model.NewVMCgroupLimits(3, 768, model.VMCgroupPolicy{
 		VMMHeadroomMiB: 128, CPUWeight: 100, PIDsMax: 256, SwapMaxBytes: 0,
 	})
+	require.NoError(t, err)
 	want := model.SnapshotExtraConfig{BootArgs: "quiet", CgroupLimits: wantLimits}
 	value, err := want.Value()
 	require.NoError(t, err)
@@ -68,4 +72,26 @@ func TestSnapshotExtraConfig_PreservesCgroupEnvelope(t *testing.T) {
 	var got model.SnapshotExtraConfig
 	require.NoError(t, got.Scan(value))
 	assert.Equal(t, want, got)
+}
+
+func TestNewVMCgroupLimitsChecksMemoryBeforeConvertingToBytes(t *testing.T) {
+	const largestHeadroomMiB = math.MaxInt64/(1<<20) - 512
+	policy := model.VMCgroupPolicy{CPUWeight: 100, PIDsMax: 256}
+	noHeadroom, err := model.NewVMCgroupLimits(1, 512, policy)
+	require.NoError(t, err)
+	require.Equal(t, int64(512<<20), noHeadroom.MemoryHighBytes)
+	require.True(t, noHeadroom.MemoryMaxUnlimited)
+	require.Zero(t, noHeadroom.SwapMaxBytes)
+
+	policy.VMMHeadroomMiB = largestHeadroomMiB
+	largest, err := model.NewVMCgroupLimits(1, 512, policy)
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MaxInt64)&^int64((1<<20)-1), largest.MemoryHighBytes)
+
+	for _, headroom := range []int64{largestHeadroomMiB + 1, math.MaxInt64, -1} {
+		policy.VMMHeadroomMiB = headroom
+		limits, err := model.NewVMCgroupLimits(1, 512, policy)
+		require.Error(t, err, "headroom %d MiB", headroom)
+		require.Equal(t, model.VMCgroupLimits{}, limits)
+	}
 }

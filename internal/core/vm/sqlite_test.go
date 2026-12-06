@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -22,6 +23,10 @@ func TestRepository_PersistsJailerBinaryID(t *testing.T) {
 	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
 	require.NoError(t, err)
 	repo := vm.NewRepository(database)
+	limits, err := model.NewVMCgroupLimits(2, 512, model.VMCgroupPolicy{
+		VMMHeadroomMiB: 128, CPUWeight: 100, PIDsMax: 256, SwapMaxBytes: 0,
+	})
+	require.NoError(t, err)
 	item := &model.VMItem{
 		ID: "0123456789abcdef0123456789abcdef", Name: "persisted-jailer", Status: model.VMStatusStopped,
 		IPv4: "10.0.0.2", MAC: "02:00:00:00:00:02", NetworkPlacement: model.VMNetworkPlacementManaged,
@@ -29,10 +34,8 @@ func TestRepository_PersistsJailerBinaryID(t *testing.T) {
 		ImageID: "image-id", KernelID: "kernel-id", BinaryID: "firecracker-id", JailerBinaryID: "jailer-id",
 		ConfigPath: "/tmp/config.json", CloudInitMode: "off",
 		VCPUCount: 2, MemSizeMiB: 512, DiskSizeMiB: 1024, RootfsPath: "/tmp/rootfs", RootfsSuffix: ".ext4",
-		CgroupLimits: model.NewVMCgroupLimits(2, 512, model.VMCgroupPolicy{
-			VMMHeadroomMiB: 128, CPUWeight: 100, PIDsMax: 256, SwapMaxBytes: 0,
-		}),
-		CreatedAt: "2026-08-09T00:00:00Z", UpdatedAt: "2026-08-09T00:00:00Z",
+		CgroupLimits: limits,
+		CreatedAt:    "2026-08-09T00:00:00Z", UpdatedAt: "2026-08-09T00:00:00Z",
 	}
 
 	require.NoError(t, repo.Upsert(ctx, item))
@@ -48,9 +51,10 @@ func TestRepository_PersistsJailerBinaryID(t *testing.T) {
 	require.NoError(t, json.Unmarshal(serialized, &publicVM))
 	assert.NotContains(t, publicVM, "api_socket_path")
 
-	item.CgroupLimits = model.NewVMCgroupLimits(4, 1024, model.VMCgroupPolicy{
-		VMMHeadroomMiB: 64, CPUWeight: 500, PIDsMax: 512, SwapMaxBytes: 4096,
+	item.CgroupLimits, err = model.NewVMCgroupLimits(4, 1024, model.VMCgroupPolicy{
+		VMMHeadroomMiB: 64, CPUWeight: 500, PIDsMax: 512, SwapMaxBytes: int64(os.Getpagesize()),
 	})
+	require.NoError(t, err)
 	require.NoError(t, repo.Upsert(ctx, item))
 	updated, err := repo.Get(ctx, item.ID)
 	require.NoError(t, err)

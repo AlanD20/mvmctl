@@ -4,9 +4,16 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"math"
+	"os"
+
+	"mvmctl/pkg/errs"
 )
 
-const cgroupCPUPeriodMicros int64 = 100000
+const (
+	cgroupCPUPeriodMicros int64 = 100000
+	cgroupMiBBytes        int64 = 1 << 20
+)
 
 // VMCgroupPolicyVersion identifies pressure-only VM memory control.
 const VMCgroupPolicyVersion = 2
@@ -34,20 +41,100 @@ type VMCgroupLimits struct {
 	PIDsMax            int64 `json:"pids_max"          db:"pids_max"`
 }
 
+// VMCgroupMemoryHighBytes computes the pressure threshold without overflowing its signed byte field.
+func VMCgroupMemoryHighBytes(memoryMiB int, headroomMiB int64) (int64, error) {
+	if headroomMiB < 0 {
+		return 0, errs.New(errs.CodeValidationFailed, "cgroup_vmm_headroom_mib must be non-negative")
+	}
+	const maxMiB = math.MaxInt64 / cgroupMiBBytes
+	guestMiB := int64(memoryMiB)
+	if guestMiB <= 0 || guestMiB > maxMiB || headroomMiB > maxMiB-guestMiB {
+		return 0, errs.New(errs.CodeValidationFailed,
+			"guest RAM plus cgroup_vmm_headroom_mib exceeds the supported memory.high byte range")
+	}
+	return (guestMiB + headroomMiB) * cgroupMiBBytes, nil
+}
+
+// ValidateVMCgroupSwapMax checks that Linux can read back the exact requested swap limit.
+func ValidateVMCgroupSwapMax(bytes int64) error {
+	return validateVMCgroupSwapMax(bytes, int64(os.Getpagesize()))
+}
+
+func validateVMCgroupSwapMax(bytes, pageSize int64) error {
+	if bytes < 0 {
+		return errs.New(errs.CodeValidationFailed, "cgroup_swap_max_bytes must be non-negative")
+	}
+	return validateVMCgroupMemoryPages(bytes, pageSize, "cgroup_swap_max_bytes")
+}
+
+func validateVMCgroupMemoryPages(bytes, pageSize int64, setting string) error {
+	if bytes%pageSize != 0 {
+		return errs.New(errs.CodeValidationFailed,
+			fmt.Sprintf("%s must be a multiple of the host page size (%d bytes)", setting, pageSize))
+	}
+	// On the supported 64-bit Linux hosts the top page counter value is rendered as "max".
+	maxFinite := (math.MaxInt64/pageSize - 1) * pageSize
+	if bytes > maxFinite {
+		return errs.New(errs.CodeValidationFailed,
+			fmt.Sprintf("%s exceeds the largest finite host limit (%d bytes)", setting, maxFinite))
+	}
+	return nil
+}
+
+// Validate admits persisted or requested cgroup limits on the current host.
+func (limits VMCgroupLimits) Validate() error {
+	return limits.validate(int64(os.Getpagesize()))
+}
+
+func (limits VMCgroupLimits) validate(pageSize int64) error {
+	if limits.PolicyVersion != VMCgroupPolicyVersion {
+		return errs.New(errs.CodeValidationFailed,
+			"managed VM cgroup policy requires a clean pressure-only policy-v2 VM")
+	}
+	if limits.CPUQuotaMicros <= 0 || limits.CPUPeriodMicros <= 0 {
+		return errs.New(errs.CodeValidationFailed, "managed VM CPU cgroup limit is invalid")
+	}
+	if limits.CPUWeight < 1 || limits.CPUWeight > 10000 {
+		return errs.New(errs.CodeValidationFailed, "cgroup_cpu_weight must be between 1 and 10000")
+	}
+	if limits.PIDsMax <= 0 {
+		return errs.New(errs.CodeValidationFailed, "cgroup_pids_max must be positive")
+	}
+	if !limits.MemoryMaxUnlimited || limits.MemoryMaxBytes != 0 {
+		return errs.New(errs.CodeValidationFailed, "managed VM cgroup policy requires unlimited memory.max")
+	}
+	if limits.MemoryHighBytes <= 0 {
+		return errs.New(errs.CodeValidationFailed, "memory.high must be positive")
+	}
+	if err := validateVMCgroupMemoryPages(limits.MemoryHighBytes, pageSize, "memory.high"); err != nil {
+		return err
+	}
+	return validateVMCgroupSwapMax(limits.SwapMaxBytes, pageSize)
+}
+
 // NewVMCgroupLimits derives one deterministic envelope from guest machine settings and policy.
-func NewVMCgroupLimits(vcpuCount, memoryMiB int, policy VMCgroupPolicy) VMCgroupLimits {
-	memoryHighBytes := (int64(memoryMiB) + policy.VMMHeadroomMiB) * 1024 * 1024
-	return VMCgroupLimits{
+func NewVMCgroupLimits(vcpuCount, memoryMiB int, policy VMCgroupPolicy) (VMCgroupLimits, error) {
+	memoryHighBytes, err := VMCgroupMemoryHighBytes(memoryMiB, policy.VMMHeadroomMiB)
+	if err != nil {
+		return VMCgroupLimits{}, err
+	}
+	if vcpuCount <= 0 || int64(vcpuCount) > math.MaxInt64/cgroupCPUPeriodMicros {
+		return VMCgroupLimits{}, errs.New(errs.CodeValidationFailed, "managed VM CPU cgroup limit is invalid")
+	}
+	limits := VMCgroupLimits{
 		PolicyVersion:      VMCgroupPolicyVersion,
 		CPUQuotaMicros:     int64(vcpuCount) * cgroupCPUPeriodMicros,
 		CPUPeriodMicros:    cgroupCPUPeriodMicros,
 		CPUWeight:          policy.CPUWeight,
 		MemoryHighBytes:    memoryHighBytes,
-		MemoryMaxBytes:     0,
 		MemoryMaxUnlimited: true,
 		SwapMaxBytes:       policy.SwapMaxBytes,
 		PIDsMax:            policy.PIDsMax,
 	}
+	if err := limits.Validate(); err != nil {
+		return VMCgroupLimits{}, err
+	}
+	return limits, nil
 }
 
 // Scan implements sql.Scanner for reading persisted cgroup limits.

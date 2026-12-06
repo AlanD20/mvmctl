@@ -13,6 +13,7 @@ import (
 	"mvmctl/internal/infra/event"
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/model"
+	"mvmctl/internal/lib/validators"
 	jailersvc "mvmctl/internal/service/jailer"
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
@@ -50,6 +51,12 @@ func (op *Operation) SnapshotCreate(
 	sourceVsock, err := op.Repos.Vsock.GetByVMID(ctx, vmItem.ID)
 	if err != nil {
 		return nil, err
+	}
+	if sourceVsock != nil {
+		if err := validators.VMExecVsockPort(sourceVsock.Port); err != nil {
+			return nil, errs.Wrap(errs.CodeSnapshotCreateFailed,
+				fmt.Errorf("snapshot source ordinary exec port: %w", err))
+		}
 	}
 	createdAt := infra.Now()
 	snapshotID := crypto.SnapshotID(vmItem.ID, createdAt)
@@ -137,10 +144,18 @@ func (op *Operation) SnapshotRestore(
 	if err != nil {
 		return nil, err
 	}
+	if snapshot.ExtraConfig != nil {
+		if err := validators.VMExecVsockPort(snapshot.ExtraConfig.VsockPort); err != nil {
+			return nil, errs.Wrap(errs.CodeSnapshotRestoreFailed, fmt.Errorf("captured ordinary exec port: %w", err))
+		}
+	}
 	projection, err := jailersvc.NewVMSnapshotClient().
 		InspectForRestore(ctx, jailersvc.VMSnapshotRequest{CacheRoot: op.CacheDir, SnapshotID: snapshot.ID})
 	if err != nil {
 		return nil, err
+	}
+	if err := projection.CgroupLimits.Validate(); err != nil {
+		return nil, errs.Wrap(errs.CodeSnapshotRestoreFailed, err)
 	}
 	if input.Network != nil && *input.Network != "" {
 		if projection.NetworkPlacement != model.VMNetworkPlacementManaged {

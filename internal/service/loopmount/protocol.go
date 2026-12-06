@@ -263,8 +263,11 @@ func (setup SSHSetup) Validate() error {
 
 // Validate enforces the bounded guest-agent configuration.
 func (setup AgentSetup) Validate() error {
-	if setup.Port < 1 || setup.Port > 65535 {
+	if setup.Port == 0 {
 		return validationError("managed VM agent port is outside the supported range")
+	}
+	if err := validators.VMExecVsockPort(setup.Port); err != nil {
+		return validationError("managed VM agent port: " + err.Error())
 	}
 	if !validUUIDV4(setup.Token) {
 		return validationError("managed VM agent token must be a canonical UUIDv4")

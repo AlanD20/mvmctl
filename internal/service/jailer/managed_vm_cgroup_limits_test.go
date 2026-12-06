@@ -33,12 +33,14 @@ func TestPrepareManagedVMCgroupForLaunchRejectsInvalidLimitsBeforeEffects(t *tes
 		"memory high negative": func(limits *model.VMCgroupLimits) {
 			limits.MemoryHighBytes = -1
 		},
-		"memory high zero":  func(limits *model.VMCgroupLimits) { limits.MemoryHighBytes = 0 },
-		"finite memory max": func(limits *model.VMCgroupLimits) { limits.MemoryMaxBytes = 1 },
+		"memory high unaligned": func(limits *model.VMCgroupLimits) { limits.MemoryHighBytes++ },
+		"memory high zero":      func(limits *model.VMCgroupLimits) { limits.MemoryHighBytes = 0 },
+		"finite memory max":     func(limits *model.VMCgroupLimits) { limits.MemoryMaxBytes = 1 },
 		"memory max not unlimited": func(limits *model.VMCgroupLimits) {
 			limits.MemoryMaxUnlimited = false
 		},
-		"negative swap": func(limits *model.VMCgroupLimits) { limits.SwapMaxBytes = -1 },
+		"negative swap":  func(limits *model.VMCgroupLimits) { limits.SwapMaxBytes = -1 },
+		"unaligned swap": func(limits *model.VMCgroupLimits) { limits.SwapMaxBytes = 1 },
 		"process limit negative": func(limits *model.VMCgroupLimits) {
 			limits.PIDsMax = -1
 		},
@@ -68,6 +70,7 @@ func TestManagedVMCgroupLimitIntentIsCopiedTransferredAndReadBeforeMembership(t 
 
 	fixture := newManagedVMCgroupTestFixture(t)
 	limits := testManagedVMCgroupLimits()
+	limits.SwapMaxBytes = int64(os.Getpagesize())
 	wantLimits := limits
 	prepared, err := prepareManagedVMCgroupForLaunch(t.Context(), fixture.launchDeps(), testVMID, limits)
 	require.NoError(t, err)

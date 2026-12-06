@@ -27,6 +27,7 @@ import (
 	libnet "mvmctl/internal/lib/network"
 	"mvmctl/internal/lib/provisioner"
 	"mvmctl/internal/lib/system"
+	"mvmctl/internal/lib/validators"
 	"mvmctl/internal/service/jailer"
 	networkservice "mvmctl/internal/service/network"
 	nocloudnetsvc "mvmctl/internal/service/nocloudnet"
@@ -1012,6 +1013,9 @@ func (op *Operation) loadVMRelaunchState(ctx context.Context, vmItem *model.VMIt
 	if !model.IsValidVsockGuestCID(row.GuestCID) {
 		return nil, errs.New(errs.CodeDatabaseError, "persisted vsock configuration has an invalid guest CID")
 	}
+	if err := validators.VMExecVsockPort(row.Port); err != nil {
+		return nil, errs.Wrap(errs.CodeValidationFailed, fmt.Errorf("persisted ordinary exec port: %w", err))
+	}
 	cloned := *row
 	if row.UpgradeStartedAt != nil {
 		started := *row.UpgradeStartedAt
@@ -1033,7 +1037,7 @@ func (op *Operation) relaunchVM(
 	return op.vmRespawnFirecracker(ctx, state, snapshotMode, snapshotDir)
 }
 
-func validateVMRelaunchPlacement(v *model.VMItem) error {
+func validateVMRelaunch(v *model.VMItem) error {
 	switch v.NetworkPlacement {
 	case model.VMNetworkPlacementManaged:
 		if v.Network == nil {
@@ -1046,6 +1050,14 @@ func validateVMRelaunchPlacement(v *model.VMItem) error {
 		}
 	default:
 		return errs.New(errs.CodeValidationFailed, "VM respawn network placement is invalid")
+	}
+	if v.CgroupLimits.PolicyVersion != model.VMCgroupPolicyVersion {
+		return errs.New(errs.CodeVMCgroupVerificationFailed,
+			"VM cgroup policy requires a clean pressure-only policy-v2 VM; existing limits are not migrated",
+			errs.WithClass(errs.ClassConflict), errs.WithEntity(v.ID))
+	}
+	if err := v.CgroupLimits.Validate(); err != nil {
+		return errs.Wrap(errs.CodeVMCgroupVerificationFailed, err)
 	}
 	return nil
 }
@@ -1169,13 +1181,8 @@ func (op *Operation) vmRespawnFirecracker(
 			"snapshot restore requires root-owned capture and backing authority")
 	}
 	v := state.vm
-	if err := validateVMRelaunchPlacement(v); err != nil {
+	if err := validateVMRelaunch(v); err != nil {
 		return err
-	}
-	if v.CgroupLimits.PolicyVersion != model.VMCgroupPolicyVersion {
-		return errs.New(errs.CodeVMCgroupVerificationFailed,
-			"VM cgroup policy requires a clean pressure-only policy-v2 VM; existing limits are not migrated",
-			errs.WithClass(errs.ClassConflict), errs.WithEntity(v.ID))
 	}
 	vmDir := infra.GetVMDirByID(v.ID)
 	if v.Binary == nil || v.Binary.Path == "" {
@@ -1340,7 +1347,7 @@ func (op *Operation) VMReboot(ctx context.Context, input inputs.VMInput) *errs.B
 	for _, vmLocal := range vms {
 		state, err := op.loadVMRelaunchState(ctx, vmLocal)
 		if err == nil {
-			err = validateVMRelaunchPlacement(state.vm)
+			err = validateVMRelaunch(state.vm)
 		}
 		if err != nil {
 			results = append(results, errs.OperationResult{

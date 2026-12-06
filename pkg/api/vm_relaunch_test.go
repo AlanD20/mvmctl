@@ -330,3 +330,63 @@ func TestVMRebootRejectsNetworklessEndpointBeforeStop(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, model.VMStatusRunning, persisted.Status)
 }
+
+func TestVMRelaunchRejectsStoredResourceConflictsBeforeLifecycleEffects(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		port      int
+		swapBytes int64
+		want      string
+	}{
+		{name: "reserved stored port", port: 10790, want: "persisted ordinary exec port"},
+		{name: "unaligned stored memory control", port: 10791, swapBytes: 1, want: "host page size"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vmRepo := testutil.NewVMRepo()
+			vmItem := &model.VMItem{
+				ID: relaunchTestVMID, Name: "vm-stored-settings", Status: model.VMStatusStopped,
+				NetworkPlacement: model.VMNetworkPlacementNetworkless,
+				CgroupLimits: model.VMCgroupLimits{
+					PolicyVersion: 2, CPUQuotaMicros: 100000, CPUPeriodMicros: 100000, CPUWeight: 100,
+					MemoryHighBytes: 512 << 20, MemoryMaxUnlimited: true, SwapMaxBytes: tc.swapBytes, PIDsMax: 256,
+				},
+			}
+			require.NoError(t, vmRepo.Upsert(t.Context(), vmItem))
+			vsockRepo := testutil.NewVsockRepo()
+			require.NoError(t, vsockRepo.Upsert(t.Context(), &model.VsockConfigItem{
+				ID: "vsock-stored", VmID: vmItem.ID, GuestCID: 3, Port: tc.port,
+			}))
+			op := &Operation{Repos: Repos{VM: vmRepo, Vsock: vsockRepo}}
+			input := inputs.VMInput{Identifiers: []string{vmItem.ID}}
+			state, err := op.loadVMRelaunchState(t.Context(), vmItem)
+			if err == nil {
+				err = op.relaunchVM(t.Context(), state, false, "")
+			}
+			require.ErrorContains(t, err, tc.want)
+
+			vmItem.Status = model.VMStatusRunning
+			require.NoError(t, vmRepo.Upsert(t.Context(), vmItem))
+			rebooted := op.VMReboot(t.Context(), input)
+			require.Len(t, rebooted.Items, 1)
+			require.ErrorContains(t, rebooted.Items[0].Exception, tc.want)
+			persisted, err := vmRepo.Get(t.Context(), vmItem.ID)
+			require.NoError(t, err)
+			require.Equal(t, model.VMStatusRunning, persisted.Status)
+		})
+	}
+}
+
+func TestSnapshotRestoreRejectsCapturedGuestControlPortBeforeRootInspection(t *testing.T) {
+	snapshots := testutil.NewSnapshotRepo()
+	require.NoError(t, snapshots.Upsert(t.Context(), &model.SnapshotItem{
+		ID: relaunchTestVMID, Name: "reserved-port-capture",
+		ExtraConfig: &model.SnapshotExtraConfig{VsockCID: 3, VsockPort: 10790},
+	}))
+	op := &Operation{Repos: Repos{Snapshot: snapshots}}
+	items, err := op.SnapshotRestore(t.Context(), inputs.SnapshotRestoreInput{
+		SnapshotID: "reserved-port-capture", Name: "restored-vm", Count: 1,
+	})
+	require.ErrorContains(t, err, "captured ordinary exec port")
+	require.ErrorContains(t, err, "reserved for Guest Control")
+	require.Nil(t, items)
+}

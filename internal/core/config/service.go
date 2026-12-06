@@ -34,7 +34,7 @@ func (s *Service) Set(ctx context.Context, category, key string, value any) erro
 			"'"+category+"."+key+"' is not an overridable setting. Use 'mvm config ls' to see valid keys.")
 	}
 
-	coerced, err := infra.Coerce(value, expected)
+	coerced, err := coerceSetting(category, key, value, expected)
 	if err != nil {
 		return err
 	}
@@ -235,8 +235,8 @@ func (s *Service) GetValue(ctx context.Context, category, key string) (any, erro
 	}
 	if override != nil {
 		expected := GetExpectedType(category, key)
-		if expected != "" {
-			return infra.Coerce(override, expected)
+		if expected != "" || isVMResourceInteger(category, key) {
+			return coerceSetting(category, key, override, expected)
 		}
 		return override, nil
 	}
@@ -246,4 +246,15 @@ func (s *Service) GetValue(ctx context.Context, category, key string) (any, erro
 		return nil, gdErr
 	}
 	return def, nil
+}
+
+func coerceSetting(category, key string, value any, expected string) (any, error) {
+	if isVMResourceInteger(category, key) {
+		integer, err := vmResourceInt(value)
+		if err != nil {
+			return nil, errs.New(errs.CodeConfigError, fmt.Sprintf("%s.%s: %v", category, key, err))
+		}
+		return integer, nil
+	}
+	return infra.Coerce(value, expected)
 }
