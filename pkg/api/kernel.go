@@ -8,7 +8,6 @@ import (
 	"maps"
 	"mvmctl/internal/core/kernel"
 	"mvmctl/internal/infra/event"
-	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/system"
@@ -16,8 +15,6 @@ import (
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -222,34 +219,18 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 			fmt.Errorf("unsupported kernel type: %s", resolved.KernelType),
 		)
 	}
-	// Generate kernel ID in the API layer
 	timestamp := time.Now().Format(time.RFC3339)
-	kernelID, err := crypto.KernelID(fetchResult.Path, fetchResult.Version, resolved.Arch)
-	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, fmt.Sprintf("Failed to compute kernel ID: %v", err), err)
-	}
-	// Rename file to content-addressed kernel ID
-	kernelDir := filepath.Dir(fetchResult.Path)
-	kernelPath := filepath.Join(kernelDir, kernelID)
-	if err := os.Rename(fetchResult.Path, kernelPath); err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, fmt.Sprintf("Failed to rename kernel file: %v", err), err)
-	}
-	if err := op.Services.Kernel.ImportProtected(ctx, kernelID); err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, "import protected kernel", err)
-	}
 	// Preserve the established display metadata without allowing it to select a
 	// managed filename. The on-disk basename is always the content-derived ID.
 	displayName := fmt.Sprintf(kernel.KernelOutputPattern, spec.OutputName, fetchResult.Version, resolved.Arch)
 	parsed := kernel.ParseFilename(displayName)
 	// Create KernelItem
 	kernelItem := &model.KernelItem{
-		ID:        kernelID,
 		Name:      displayName,
 		BaseName:  parsed.BaseName,
 		Version:   fetchResult.Version,
 		Arch:      resolved.Arch,
 		Type:      resolved.KernelType,
-		Path:      kernelPath,
 		IsDefault: false,
 		IsPresent: true,
 		CreatedAt: timestamp,
@@ -260,20 +241,9 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 	if resolved.KernelType == "official" && len(resolved.Features) > 0 {
 		kernelItem.Features = db.StringSlice(resolved.Features)
 	}
-	if err := op.Repos.Kernel.Upsert(ctx, kernelItem); err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, fmt.Sprintf("Failed to persist kernel: %v", err), err)
-	}
-	if resolved.SetDefault {
-		if err := op.Repos.Kernel.SetDefault(ctx, kernelItem.ID); err != nil {
-			return nil, errs.WrapMsg(errs.CodeKernelPullFailed, "failed to set default kernel", err)
-		}
-		kernelItem, err = op.Repos.Kernel.Get(ctx, kernelItem.ID)
-		if err != nil {
-			return nil, errs.WrapMsg(errs.CodeKernelPullFailed, "failed to read default kernel", err)
-		}
-		if kernelItem == nil {
-			return nil, errs.New(errs.CodeKernelPullFailed, "pulled kernel is missing after setting default")
-		}
+	kernelItem, err = op.Services.Kernel.PublishPulledKernel(ctx, fetchResult.Path, kernelItem, resolved.SetDefault)
+	if err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, "publish pulled kernel", err)
 	}
 	op.AuditLog.LogOperation("kernel.pull", map[string]any{
 		"id": kernelItem.ID, "type": kernelItem.Type,

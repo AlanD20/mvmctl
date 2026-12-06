@@ -23,6 +23,7 @@ import (
 	"mvmctl/internal/lib/archive"
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/download"
+	"mvmctl/internal/lib/kernelprojection"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/system"
 	"mvmctl/internal/lib/version"
@@ -622,6 +623,11 @@ func (s *Service) Remove(ctx context.Context, kernel *model.KernelItem, force bo
 		)
 	}
 
+	lock, err := kernelprojection.Lock(ctx, filepath.Dir(s.kernelsDir), kernel.ID)
+	if err != nil {
+		return nil, errs.WrapMsg("kernel.remove_failed", "lock kernel projection", err)
+	}
+	defer lock.Close()
 	if hasVMs || hasSnapshots {
 		return kernel, s.repo.SoftDelete(ctx, kernel.ID)
 	}
@@ -1377,63 +1383,86 @@ func (s *Service) ImportKernel(
 		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "hash imported kernel", err)
 	}
 
-	// The identity is computed from the receiver-owned staged bytes, so a caller
-	// cannot change the source between hashing and copying to the managed store.
-	kernelID, err := crypto.KernelID(stagingPath, version, arch)
-	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "compute imported kernel ID", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "install imported kernel", err)
-	}
-	kernelPath := filepath.Join(s.kernelsDir, kernelID)
-	if err := os.Rename(stagingPath, kernelPath); err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "install imported kernel", err)
-	}
-	stagingOwned = false
-	if err := s.ImportProtected(ctx, kernelID); err != nil {
-		return nil, err
-	}
-
 	now := time.Now().Format(time.RFC3339)
-
 	kernelItem := &model.KernelItem{
-		ID:        kernelID,
 		Name:      fmt.Sprintf("%s %s", name, version),
 		BaseName:  name,
 		Version:   version,
 		Arch:      arch,
 		Type:      "custom",
-		Path:      kernelPath,
 		IsDefault: setDefault,
 		IsPresent: true,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-
-	if err := s.repo.Upsert(ctx, kernelItem); err != nil {
+	stagingOwned = false
+	if _, err := s.publishKernel(ctx, stagingPath, kernelItem, setDefault, false); err != nil {
 		return nil, err
 	}
-	if setDefault {
-		if err := s.repo.SetDefault(ctx, kernelItem.ID); err != nil {
-			return nil, err
-		}
-	}
-
-	shortID, _ := crypto.ShortenID(kernelID)
+	shortID, _ := crypto.ShortenID(kernelItem.ID)
 	slog.Info("Imported kernel", "name", kernelItem.Name, "version", version, "arch", arch, "id", shortID)
 	return kernelItem, nil
 }
 
-// ImportProtected explicitly authorizes the published ID leaf before caller database projection.
-func (s *Service) ImportProtected(ctx context.Context, kernelID string) error {
-	_, err := s.protectedKernels.Import(ctx, jailer.ProtectedKernelImportRequest{
-		CacheRoot: filepath.Dir(s.kernelsDir), KernelID: kernelID,
-	})
+// PublishPulledKernel consumes the completed pull's staging file and publishes its projection.
+func (s *Service) PublishPulledKernel(
+	ctx context.Context, stagingPath string, item *model.KernelItem, setDefault bool,
+) (*model.KernelItem, error) {
+	return s.publishKernel(ctx, stagingPath, item, setDefault, setDefault)
+}
+
+func (s *Service) publishKernel(
+	ctx context.Context, stagingPath string, item *model.KernelItem, setDefault, reloadDefault bool,
+) (_ *model.KernelItem, returnErr error) {
+	stagingOwned := true
+	defer func() {
+		if stagingOwned {
+			returnErr = appendKernelStagingCleanupError(returnErr, os.Remove(stagingPath))
+		}
+	}()
+
+	// Hash the completed private staging file before it enters the managed namespace.
+	id, err := crypto.KernelID(stagingPath, item.Version, item.Arch)
 	if err != nil {
-		slog.Error("failed to import protected kernel", "kernel_id", kernelID, "error", err)
+		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "compute kernel ID", err)
 	}
-	return err
+	cacheRoot := filepath.Dir(s.kernelsDir)
+	lock, err := kernelprojection.Lock(ctx, cacheRoot, id)
+	if err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "lock kernel projection", err)
+	}
+	defer lock.Close()
+	item.ID = id
+	item.Path = filepath.Join(s.kernelsDir, id)
+	if err := os.Rename(stagingPath, item.Path); err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "install managed kernel", err)
+	}
+	stagingOwned = false
+	if _, err := s.protectedKernels.Import(ctx, jailer.ProtectedKernelImportRequest{
+		CacheRoot: cacheRoot, KernelID: id,
+	}); err != nil {
+		slog.Error("failed to import protected kernel", "kernel_id", id, "error", err)
+		return nil, err
+	}
+	if err := s.repo.Upsert(ctx, item); err != nil {
+		return nil, err
+	}
+	if setDefault {
+		if err := s.repo.SetDefault(ctx, id); err != nil {
+			return nil, err
+		}
+	}
+	if !reloadDefault {
+		return item, nil
+	}
+	published, err := s.repo.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if published == nil {
+		return nil, errs.New(errs.CodeKernelPullFailed, "pulled kernel is missing after setting default")
+	}
+	return published, nil
 }
 
 // --- Version Resolution ---
