@@ -18,7 +18,7 @@ import sys
 sys.dont_write_bytecode = True
 
 from uninstall_files import (  # noqa: E402
-    Refusal, capture, directory, fingerprint, identity, inspect_tree, mount_id,
+    DIRECTORY_FLAGS, Refusal, capture, directory, fingerprint, identity, inspect_tree, mount_id,
     private_root, read_record, reject_mounts_beneath, remove_tree,
 )
 
@@ -28,6 +28,8 @@ BINARY = Path("/usr/local/bin/mvm")
 RUNTIME = Path("/run/mvmctl")
 CGROUP = Path("/sys/fs/cgroup/mvmctl")
 WARM_ROOT = Path("/tmp")
+PROTECTED_STORE = ".mvm-protected"
+RETIREMENT_QUARANTINE = ".mvm-protected-retirement"
 ROOT_CHILDREN = frozenset({
     "host", "instances", "networks", "firewall", "binaries", "jailer", "loopmount",
     "allocations", "execution-identities", "protected-backing", "launch-devices",
@@ -44,6 +46,71 @@ class Operator:
     home: Path
     caches: set[Path] = field(default_factory=set)
     configs: set[Path] = field(default_factory=set)
+    retired_caches: dict[Path, RetiredCache] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RetiredCache:
+    anchor: Path
+    cache: tuple[int, int, int]
+    quarantine: tuple[int, int]
+
+    def matches(self, path: Path, operator: Operator) -> bool:
+        """Check that the original cache still contains its recorded empty quarantine."""
+        try:
+            with directory(path.parent) as parent:
+                cache = os.open(path.name, DIRECTORY_FLAGS, dir_fd=parent)
+                try:
+                    info = os.fstat(cache)
+                    if ((os.major(info.st_dev), os.minor(info.st_dev), info.st_ino) != self.cache
+                            or (info.st_uid, info.st_gid) != (operator.uid, operator.gid)
+                            or info.st_mode & 0o7022 or mount_id(cache) != mount_id(parent)):
+                        return False
+                    try:
+                        os.stat(PROTECTED_STORE, dir_fd=cache, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        return False
+                    quarantine = os.open(RETIREMENT_QUARANTINE, DIRECTORY_FLAGS, dir_fd=cache)
+                    try:
+                        retained = os.fstat(quarantine)
+                        return (
+                            identity(retained) == self.quarantine
+                            and (retained.st_uid, retained.st_gid) == (0, 0)
+                            and stat.S_IMODE(retained.st_mode) == 0o700
+                            and mount_id(quarantine) == mount_id(cache)
+                            and not os.listdir(quarantine)
+                            and fingerprint(os.stat(RETIREMENT_QUARANTINE, dir_fd=cache, follow_symlinks=False))
+                            == fingerprint(retained)
+                            and fingerprint(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
+                            == fingerprint(info)
+                        )
+                    finally:
+                        os.close(quarantine)
+                finally:
+                    os.close(cache)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+
+
+def recorded_retired_cache(anchor: Path, record: dict, path: Path, operator: Operator) -> RetiredCache | None:
+    retirement = record.get("retirement")
+    if (record.get("version") != 2 or record.get("owner") != operator.uid or record.get("owner_gid") != operator.gid
+            or record.get("locator") != str(path) or not path.is_absolute() or ".." in path.parts
+            or not isinstance(retirement, dict) or retirement.get("phase") != "removed"):
+        return None
+    cache = record.get("cache")
+    quarantine = retirement.get("quarantine")
+    if not isinstance(cache, dict) or not isinstance(quarantine, dict):
+        return None
+    cache_node = (cache.get("major"), cache.get("minor"), cache.get("inode"))
+    quarantine_node = (quarantine.get("device"), quarantine.get("inode"))
+    if (any(type(value) is not int or value < 0 for value in cache_node + quarantine_node)
+            or cache_node[2] == 0 or quarantine_node[1] == 0
+            or anchor.name != "-".join(map(str, cache_node))):
+        return None
+    return RetiredCache(anchor, cache_node, quarantine_node)
 
 
 @dataclass
@@ -172,18 +239,20 @@ def make_plan(extra_caches: list[str], extra_configs: list[str] = ()) -> Plan:
     backing = state / "protected-backing"
     retired_locators: set[tuple[int, Path]] = set()
     active_locators: set[tuple[int, Path]] = set()
-    if backing.exists():
+    if os.path.lexists(backing):
         with directory(backing, trusted=True) as owners:
             private_root(owners)
             for owner in os.listdir(owners):
                 if not owner.isdecimal() or int(owner) not in operators:
                     raise Refusal(f"protected cache has an unenrolled owner: {owner}")
+                op = operators[int(owner)]
                 with directory(backing / owner, trusted=True) as caches:
                     private_root(caches)
                     for key in os.listdir(caches):
                         if not re.fullmatch(r"[0-9]+-[0-9]+-[0-9]+", key):
                             continue  # Logical resource records are checked by native cleanup/reset.
-                        with directory(backing / owner / key, trusted=True) as anchor:
+                        anchor_path = backing / owner / key
+                        with directory(anchor_path, trusted=True) as anchor:
                             private_root(anchor)
                             record = read_record(anchor, "store.json")
                             if record.get("version") != 2 or record.get("owner") != int(owner):
@@ -193,14 +262,20 @@ def make_plan(extra_caches: list[str], extra_configs: list[str] = ()) -> Plan:
                                 raise Refusal("invalid protected-cache retirement")
                             if retirement and retirement.get("phase") == "removed":
                                 if isinstance(record.get("locator"), str):
-                                    retired_locators.add((int(owner), Path(record["locator"])))
-                                continue  # A retired locator can now hold unrelated files.
+                                    locator = Path(record["locator"])
+                                    retired_locators.add((op.uid, locator))
+                                    retired = recorded_retired_cache(anchor_path, record, locator, op)
+                                    if retired is not None and retired.matches(locator, op):
+                                        if locator in op.retired_caches:
+                                            raise Refusal(f"ambiguous protected-cache retirement: {locator}")
+                                        op.retired_caches[locator] = retired
+                                        op.caches.add(locator)
+                                continue
                             if not isinstance(record.get("locator"), str):
                                 raise Refusal("invalid protected-cache locator")
                             locator = Path(record["locator"])
                             if not os.path.lexists(locator):
                                 continue
-                            op = operators[int(owner)]
                             check_cache(locator, op)
                             info = locator.lstat()
                             expected = record["cache"]
@@ -222,8 +297,10 @@ def make_plan(extra_caches: list[str], extra_configs: list[str] = ()) -> Plan:
     selected = []
     for op in operators.values():
         for path in op.caches | op.configs:
+            if path in op.retired_caches and (path in op.configs or (op.uid, path) in active_locators):
+                raise Refusal(f"ambiguous protected-cache retirement: {path}")
             if (os.path.lexists(path) and (op.uid, path) in retired_locators
-                    and (op.uid, path) not in active_locators):
+                    and (op.uid, path) not in active_locators and path not in op.retired_caches):
                 raise Refusal(f"selected path reuses a retired cache without current authority: {path}")
             check_cache(path, op)
             for prior in selected:
@@ -368,6 +445,13 @@ def uninstall(plan: Plan) -> None:
                 if plan.reset_started:
                     raise Refusal("host reset was interrupted while a selected cache still exists; recover host setup first")
                 check_cache(cache, op)
+                retired = op.retired_caches.get(cache)
+                if retired is not None:
+                    with directory(retired.anchor, trusted=True) as anchor:
+                        record = read_record(anchor, "store.json")
+                        current = recorded_retired_cache(retired.anchor, record, cache, op)
+                        if current != retired or not retired.matches(cache, op):
+                            raise Refusal(f"protected-cache retirement changed after preview: {cache}")
                 print(f"Cleaning {op.name}: {cache}", flush=True)
                 result = native(["cache", "clean", "--force"], op, cache)
                 if not isinstance(result, dict) or result.get("cache_dir_removed") is not True or os.path.lexists(cache):

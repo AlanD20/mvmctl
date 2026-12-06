@@ -173,6 +173,87 @@ def test_reused_retired_default_cache_refuses_before_deletion(installation):
     assert binary.exists()
 
 
+def retired_cache(state, cache):
+    cache.mkdir(parents=True)
+    os.chown(cache, 1000, 1000)
+    quarantine = cache / ".mvm-protected-retirement"
+    quarantine.mkdir(mode=0o700)
+    cache_info = cache.stat()
+    quarantine_info = quarantine.stat()
+    major, minor = os.major(cache_info.st_dev), os.minor(cache_info.st_dev)
+    anchor = state / "protected-backing/1000" / f"{major}-{minor}-{cache_info.st_ino}"
+    anchor.mkdir(parents=True)
+    record = anchor / "store.json"
+    record.write_text(json.dumps({
+        "version": 2, "owner": 1000, "owner_gid": 1000, "locator": str(cache),
+        "cache": {"major": major, "minor": minor, "inode": cache_info.st_ino},
+        "retirement": {"phase": "removed", "quarantine": {
+            "device": quarantine_info.st_dev, "inode": quarantine_info.st_ino,
+        }},
+    }))
+    return quarantine, record
+
+
+@pytest.mark.parametrize("relative", [".cache/mvmctl", "custom"])
+def test_original_retired_cache_retries_through_native_cleanup(installation, monkeypatch, relative):
+    state, home, _ = installation
+    cache = home / relative
+    quarantine, _ = retired_cache(state, cache)
+    plan = subject.make_plan([])
+    assert cache in plan.operators[1000].caches
+
+    def native(args, operator=None, path=None):
+        if args == ["host", "reset", "--operator", "operator", "--force"]:
+            assert not cache.exists()
+            raise files.Refusal("host reset reached after cache cleanup")
+        assert args == ["cache", "clean", "--force"]
+        assert operator.uid == 1000
+        assert path == cache
+        quarantine.rmdir()
+        cache.rmdir()
+        return {"cache_dir_removed": True}
+
+    monkeypatch.setattr(subject, "native", native)
+    with pytest.raises(files.Refusal, match="host reset reached after cache cleanup"):
+        subject.uninstall(plan)
+
+
+@pytest.mark.parametrize("change", ["cache", "quarantine", "missing", "symlink", "record", "nonempty", "store"])
+def test_original_retired_cache_is_rechecked_before_native_cleanup(installation, monkeypatch, change):
+    state, home, _ = installation
+    cache = home / ".cache/mvmctl"
+    quarantine, record = retired_cache(state, cache)
+    plan = subject.make_plan([])
+    if change == "cache":
+        cache.rename(cache.with_name("original"))
+        cache.mkdir()
+        os.chown(cache, 1000, 1000)
+        (cache.with_name("original") / quarantine.name).rename(quarantine)
+    elif change == "quarantine":
+        quarantine.rename(quarantine.with_name("original"))
+        quarantine.mkdir(mode=0o700)
+    elif change in {"missing", "symlink"}:
+        original = quarantine.with_name("original")
+        quarantine.rename(original)
+        if change == "symlink":
+            quarantine.symlink_to(original, target_is_directory=True)
+    elif change == "record":
+        metadata = json.loads(record.read_text())
+        del metadata["retirement"]["quarantine"]
+        record.write_text(json.dumps(metadata))
+    elif change == "nonempty":
+        (quarantine / "preserve").touch()
+    else:
+        (cache / ".mvm-protected").symlink_to(quarantine, target_is_directory=True)
+    monkeypatch.setattr(subject, "native", lambda *args: pytest.fail("unverified cache reached native cleanup"))
+    with pytest.raises(files.Refusal, match="retirement changed after preview"):
+        subject.uninstall(plan)
+    with pytest.raises(files.Refusal, match="reuses a retired cache"):
+        subject.make_plan([])
+    assert (quarantine.with_name("original") if change == "missing" else quarantine).is_dir()
+    assert record.is_file()
+
+
 @pytest.mark.parametrize("selection", ["mirror", "ancestor", "overlap"])
 def test_unsafe_explicit_selection_is_rejected(installation, selection):
     _, home, _ = installation
