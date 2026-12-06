@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
 	"mvmctl/internal/lib/model"
@@ -80,10 +81,19 @@ func (service *Service) RemoveFloatingIP(
 		return nil, err
 	}
 	if err := service.trafficRepo.InvalidateByFloatingIP(ctx, item.ID); err != nil {
+		slog.Error("failed to clean up retired floating-IP projections", "id", item.ID, "error", err)
 		return nil, errs.WrapMsg(
 			errs.CodeDatabaseError,
-			"floating IP retired but local policy projection cleanup failed; retry policy removal", err,
-			errs.WithDetails(map[string]any{"root_resource_retired": true, "projection_failed": true}))
+			fmt.Sprintf(
+				"floating IP retirement committed and local policy cleanup failed. Retry removal using full ID %s",
+				item.ID,
+			),
+			err,
+			errs.WithDetails(map[string]any{
+				"id": item.ID, "network_id": item.NetworkID, "generation": result.Generation,
+				"root_resource_retired": true, "projection_failed": true,
+			}),
+		)
 	}
 	return floatingIPProjection(result), nil
 }

@@ -18,6 +18,7 @@ import (
 
 type floatingIPIdentityAuthority struct {
 	resources      []*model.FloatingIPItem
+	retired        []*model.FloatingIPItem
 	inventoryCalls int
 	creates        []networkservice.FloatingIPCreateRequest
 	grants         []networkservice.FloatingIPDelegationGrantRequest

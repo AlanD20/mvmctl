@@ -45,6 +45,45 @@ func TestFloatingIPStoreRetirementSurvivesReopenAndRefusesResurrection(t *testin
 	}
 }
 
+func TestFloatingIPRetirementRetryReturnsTombstoneWithoutNetworkEffects(t *testing.T) {
+	fixture, store := floatingIPStoreFixture(t)
+	ctx := t.Context()
+	record := floatingIPContractRecord()
+	require.NoError(t, store.persist(ctx, record, nil))
+	retired := record
+	retired.Revision++
+	retired.Generation++
+	retired.Retired = true
+	require.NoError(t, store.persist(ctx, retired, &record))
+	replacement := record
+	replacement.ID = strings.Repeat("d", 32)
+	require.NoError(t, store.persist(ctx, replacement, nil))
+
+	// A committed retry needs neither a live bridge nor a firewall mutation lease.
+	tx := &managedNetworkTransaction{store: fixture.uid, found: true, removed: true}
+	request := FloatingIPRemoveRequest{
+		ID:                 record.ID,
+		NetworkID:          record.NetworkID,
+		ExpectedGeneration: retired.Generation,
+	}
+	sync := fixture.uid.deps.fsync
+	fixture.uid.deps.fsync = func(context.Context, int) error { return unix.EIO }
+	_, err := retireFloatingIP(ctx, tx, request)
+	require.ErrorIs(t, err, unix.EIO, "a visible retirement must be durable before acknowledging it")
+	fixture.uid.deps.fsync = sync
+	result, err := retireFloatingIP(ctx, tx, request)
+	require.NoError(t, err)
+	require.Equal(t, retired.result(), result)
+
+	request.ExpectedGeneration++
+	_, err = retireFloatingIP(ctx, tx, request)
+	require.Error(t, err)
+	got, _, _, found, err := store.read(ctx, replacement.ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, replacement, got)
+}
+
 func TestFloatingIPStoreRejectsStaleAndReboundReplacements(t *testing.T) {
 	cases := map[string]func(*floatingIPRecord){
 		"stale generation":   func(r *floatingIPRecord) { r.Generation = 1 },
