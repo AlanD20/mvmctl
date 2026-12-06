@@ -364,9 +364,12 @@ func (r *VMRepo) RecordLaunch(ctx context.Context, v *model.VMItem) error {
 	return nil
 }
 
-func (r *VMRepo) RecordSnapshotRestore(ctx context.Context, v *model.VMItem) error {
+func (r *VMRepo) RecordSnapshotRestore(ctx context.Context, v *model.VMItem, clones []model.VolumeItem) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if len(clones) != 0 {
+		return errs.New(errs.CodeDatabaseError, "VM-only test repository cannot insert restored volume clones")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

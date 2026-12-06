@@ -288,7 +288,8 @@ func (op *Operation) SnapshotRestore(
 		}
 	}
 	rootAttempted = true
-	restored, err := vm.NewController(item, op.Repos.VM).SnapshotRestore(ctx, model.SnapshotRestoreConfig{
+	completed := *item
+	restored, err := vm.NewController(&completed, op.Repos.VM).SnapshotRestore(ctx, model.SnapshotRestoreConfig{
 		CacheRoot: op.CacheDir, SnapshotID: snapshot.ID, Resume: input.Resume,
 	})
 	if err != nil {
@@ -306,30 +307,29 @@ func (op *Operation) SnapshotRestore(
 		return []*model.VMItem{item}, errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
 			"restore outcome requires inspection of VM "+vmID, err)
 	}
+	clones := make([]model.VolumeItem, 0, len(restored.Volumes))
 	for _, volume := range restored.Volumes {
-		if err := op.Repos.Volume.Create(
-			ctx,
-			&model.VolumeItem{
-				ID:   volume.ID,
-				Name: input.Name + "-" + volume.GuestDriveID,
-				SizeBytes: int64(
-					volume.Bytes,
-				),
-				Format:     model.VolumeFormatRaw,
-				Path:       filepath.Join(op.CacheDir, "volumes", volume.ID+".raw"),
-				Status:     model.VolumeStatusAttached,
-				VMID:       &item.ID,
-				IsReadOnly: volume.ReadOnly,
-				CacheType:  volume.CacheType,
-				CreatedAt:  created,
-				UpdatedAt:  created,
-			},
-		); err != nil {
-			return []*model.VMItem{item}, err
-		}
+		clones = append(clones, model.VolumeItem{
+			ID:         volume.ID,
+			Name:       input.Name + "-" + volume.GuestDriveID,
+			SizeBytes:  int64(volume.Bytes),
+			Format:     model.VolumeFormatRaw,
+			Path:       filepath.Join(op.CacheDir, "volumes", volume.ID+".raw"),
+			Status:     model.VolumeStatusAttached,
+			VMID:       &completed.ID,
+			IsReadOnly: volume.ReadOnly,
+			CacheType:  volume.CacheType,
+			CreatedAt:  created,
+			UpdatedAt:  created,
+		})
+	}
+	if err := op.Repos.VM.RecordSnapshotRestore(ctx, &completed, clones); err != nil {
+		return []*model.VMItem{item}, errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
+			"snapshot restored at root. Local projection failed for VM "+vmID+". Inspect the VM before recovery", err,
+			errs.WithEntity(vmID), errs.WithDetails(map[string]any{"root_restored": true, "projection_failed": true}))
 	}
 	op.AuditLog.LogOperation("snapshot.restore", map[string]any{"snapshot_id": snapshot.ID, "vm_id": vmID}, "")
-	return []*model.VMItem{item}, nil
+	return []*model.VMItem{&completed}, nil
 }
 
 // --- SnapshotList ---

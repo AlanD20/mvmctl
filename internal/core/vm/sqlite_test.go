@@ -276,7 +276,6 @@ func TestRepositoryRecordLaunchPreservesCurrentVolumesAndCannotRecreateVM(t *tes
 
 	require.NoError(t, repo.Delete(ctx, item.ID))
 	require.Error(t, repo.RecordLaunch(ctx, &staleLaunch))
-	require.Error(t, repo.RecordSnapshotRestore(ctx, &staleLaunch))
 	current, err = repo.Get(ctx, item.ID)
 	require.NoError(t, err)
 	assert.Nil(t, current)

@@ -156,13 +156,22 @@ func TestVolumeRemoveFencesAttachmentBeforeUncertainReceiverStarts(t *testing.T)
 		return 4096, nil
 	})
 	require.ErrorContains(t, err, "volume removal is pending")
-	staleRestore, err := peer.Repos.VM.Get(ctx, "vm-c")
+	stagedRestore, err := peer.Repos.VM.Get(ctx, "vm-c")
 	require.NoError(t, err)
-	staleRestore.VolumeIDs = db.StringSlice{vol.ID}
-	require.Error(t, peer.Repos.VM.RecordSnapshotRestore(ctx, staleRestore))
-	current, err := peer.Repos.VM.Get(ctx, "vm-c")
+	stagedRestore.ID, stagedRestore.Name = "restore-vm", "restored"
+	stagedRestore.Status, stagedRestore.VolumeIDs = model.VMStatusStarting, nil
+	// Seed the staged row through the fixture connection, whose image and kernel FKs are disabled.
+	require.NoError(t, op.Repos.VM.Create(ctx, stagedRestore))
+	completed := *stagedRestore
+	completed.PID, completed.Status, completed.VolumeIDs = 1234, model.VMStatusPaused, db.StringSlice{vol.ID}
+	clone := *vol
+	clone.VMID, clone.Status = &completed.ID, model.VolumeStatusAttached
+	require.Error(t, peer.Repos.VM.RecordSnapshotRestore(ctx, &completed, []model.VolumeItem{clone}))
+	current, err := peer.Repos.VM.Get(ctx, stagedRestore.ID)
 	require.NoError(t, err)
-	assert.Equal(t, db.StringSlice{strings.ToUpper(vol.ID), "prefix" + vol.ID}, current.VolumeIDs)
+	require.NotNil(t, current)
+	assert.Equal(t, model.VMStatusStarting, current.Status)
+	assert.Empty(t, current.VolumeIDs)
 	assertVolumeRemovalProjection(t, op, vol, true,
 		db.StringSlice{"before", vol.ID, "after", vol.ID}, db.StringSlice{vol.ID})
 

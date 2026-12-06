@@ -420,17 +420,70 @@ func (r *sqliteRepo) RecordLaunch(ctx context.Context, vm *model.VMItem) error {
 	return requireExistingVMUpdate(result, err, vm.ID)
 }
 
-func (r *sqliteRepo) RecordSnapshotRestore(ctx context.Context, vm *model.VMItem) error {
-	result, err := r.db.ExecContext(ctx, `UPDATE vm_instances SET pid = ?, process_start_time = ?, status = ?,
+func (r *sqliteRepo) RecordSnapshotRestore(
+	ctx context.Context, vm *model.VMItem, clones []model.VolumeItem,
+) (returnErr error) {
+	if len(vm.VolumeIDs) != len(clones) {
+		return errs.New(errs.CodeDatabaseError, "restored VM volume list differs from the clone rows")
+	}
+	for index, clone := range clones {
+		if clone.ID != vm.VolumeIDs[index] || clone.VMID == nil || *clone.VMID != vm.ID ||
+			clone.Status != model.VolumeStatusAttached {
+			return errs.New(
+				errs.CodeDatabaseError,
+				"restored volume clone identity or owner differs from the staged VM",
+			)
+		}
+	}
+
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "begin snapshot restore projection", err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			returnErr = errs.WrapMsg(errs.CodeDatabaseError, "roll back snapshot restore projection",
+				errors.Join(returnErr, err))
+		}
+	}()
+
+	// Runtime observation may mark the staged VM running before this acknowledgment is projected.
+	// A PID, configured volume list, or terminal status means the staged row has already changed.
+	result, err := tx.ExecContext(ctx, `UPDATE vm_instances SET pid = ?, process_start_time = ?, status = ?,
 		ipv4 = ?, mac = ?, network_id = ?, network_placement = ?, vcpu_count = ?, mem_size_mib = ?,
 		cgroup_limits = ?, kernel_id = ?, pci_enabled = ?, nested_virt = ?, cpu_config = ?, volume_ids = ?,
-		updated_at = CURRENT_TIMESTAMP WHERE id = ? AND NOT EXISTS (
-			SELECT 1 FROM volume_removals WHERE volume_id IN (SELECT value FROM json_each(?))
-		)`,
+		updated_at = CURRENT_TIMESTAMP WHERE id = ? AND name = ? AND created_at = ?
+		AND pid = 0 AND process_start_time IS NULL AND volume_ids IS NULL AND status IN (?, ?)
+		AND NOT EXISTS (SELECT 1 FROM volume_removals WHERE volume_id IN (SELECT value FROM json_each(?)))`,
 		vm.PID, vm.ProcessStartTime, vm.Status, vm.IPv4, vm.MAC, vm.NetworkID, vm.NetworkPlacement,
 		vm.VCPUCount, vm.MemSizeMiB, vm.CgroupLimits, vm.KernelID, vm.PCIEnabled, vm.NestedVirt,
-		vm.CPUConfig, vm.VolumeIDs, vm.ID, vm.VolumeIDs)
-	return requireExistingVMUpdate(result, err, vm.ID)
+		vm.CPUConfig, vm.VolumeIDs, vm.ID, vm.Name, vm.CreatedAt,
+		model.VMStatusStarting, model.VMStatusRunning, vm.VolumeIDs)
+	if err := requireExistingVMUpdate(result, err, vm.ID); err != nil {
+		return err
+	}
+	for _, clone := range clones {
+		// An existing ID or name belongs to an earlier projection and cannot be adopted.
+		inserted, err := tx.ExecContext(ctx, `INSERT INTO volumes (
+			id, name, size_bytes, format, is_read_only, cache_type, path, status, vm_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			clone.ID, clone.Name, clone.SizeBytes, clone.Format, clone.IsReadOnly,
+			clone.CacheType, clone.Path, clone.Status, vm.ID, clone.CreatedAt, clone.UpdatedAt)
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "insert restored volume clone", err, errs.WithEntity(clone.ID))
+		}
+		count, err := inserted.RowsAffected()
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "read restored volume clone insert count", err)
+		}
+		if count != 1 {
+			return errs.New(errs.CodeDatabaseError, "restored volume clone was not inserted", errs.WithEntity(clone.ID))
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "commit snapshot restore projection", err)
+	}
+	return nil
 }
 
 func requireExistingVMUpdate(result sql.Result, err error, id string) error {
