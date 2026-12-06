@@ -26,6 +26,8 @@ func (input VMLabelInput) Resolve(ctx context.Context, repo vm.Repository) (*mod
 
 type VMLabelUpdateInput struct {
 	VMLabelInput
+	// ExpectedVMID pins the resolved VM to the exact ID returned by inspection.
+	ExpectedVMID     string         `json:"expected_vm_id,omitempty"`
 	ExpectedRevision uint64         `json:"expected_revision"`
 	Labels           model.VMLabels `json:"labels"`
 }
