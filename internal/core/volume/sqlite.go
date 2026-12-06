@@ -302,7 +302,9 @@ func (r *sqliteRepo) AttachConfiguredVolumes(
 	})
 }
 
-func (r *sqliteRepo) DetachConfiguredVolume(ctx context.Context, vmID, volumeID string) error {
+func (r *sqliteRepo) DetachConfiguredVolume(
+	ctx context.Context, vmID, volumeID string, confirmAbsent func(context.Context) error,
+) error {
 	return r.writeConfiguredVolume(ctx, func(tx *sqlx.Tx) error {
 		if err := requireNoPendingRemoval(ctx, tx, volumeID); err != nil {
 			return err
@@ -321,6 +323,11 @@ func (r *sqliteRepo) DetachConfiguredVolume(ctx context.Context, vmID, volumeID 
 		volumeIDs, err := lockedVMVolumes(ctx, tx, vmID)
 		if err != nil {
 			return err
+		}
+		if confirmAbsent != nil {
+			if err := confirmAbsent(ctx); err != nil {
+				return err
+			}
 		}
 		if vol.VMID != nil {
 			updated, err := tx.ExecContext(

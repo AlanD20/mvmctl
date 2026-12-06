@@ -414,9 +414,20 @@ func (op *Operation) VolumeAttach(
 	return nil
 }
 
-type volumeAttachmentController interface {
-	AttachManagedVolume(context.Context, string, *model.VolumeItem) (jailersvc.VMVolumeResult, error)
+const liveVolumeProjectionTimeout = 5 * time.Second
+
+type volumeAttachmentObserver interface {
 	ObserveVolume(context.Context, string) (jailersvc.VMVolumeObservation, error)
+}
+
+type volumeAttachmentController interface {
+	volumeAttachmentObserver
+	AttachManagedVolume(context.Context, string, *model.VolumeItem) (jailersvc.VMVolumeResult, error)
+}
+
+type volumeDetachmentController interface {
+	volumeAttachmentObserver
+	DetachVolume(context.Context, jailersvc.VMVolumeObservation) error
 }
 
 type pciVolumeReadinessClient interface {
@@ -432,31 +443,57 @@ func (op *Operation) attachVolumeToVM(
 	if vmItem.Status != model.VMStatusRunning && vmItem.Status != model.VMStatusPaused {
 		return op.Repos.Volume.AttachConfiguredVolumes(ctx, vmItem.ID, []string{vol.ID}, admit)
 	}
-	result, attachErr := controller.AttachManagedVolume(ctx, op.CacheDir, vol)
-	if attachErr != nil {
-		observed, observeErr := controller.ObserveVolume(ctx, vol.ID)
-		if observeErr != nil || observed.Validate(vmItem.ID, vol.ID) != nil {
-			return errs.WrapMsg(errs.CodeVolumeGuestNotReady,
-				"VMM attachment outcome is unconfirmed; retry the same attach", errors.Join(attachErr, observeErr),
-				errs.WithClass(errs.ClassRetryable), errs.WithEntity(vol.ID), errs.WithDetails(map[string]any{
-					"vm_id": vmItem.ID, "vmm_outcome_unknown": true, "guest_ready": false,
-				}))
-		}
-		if !observed.Attached {
-			return attachErr
-		}
-	} else if err := result.Validate(vmItem.ID, vol.ID, true); err != nil {
-		return errs.WrapMsg(errs.CodeVolumeGuestNotReady,
-			"VMM attachment response is unconfirmed; retry the same attach", err,
-			errs.WithClass(errs.ClassRetryable), errs.WithEntity(vol.ID), errs.WithDetails(map[string]any{
-				"vm_id": vmItem.ID, "vmm_outcome_unknown": true, "guest_ready": false,
-			}))
+	// A read before dispatch provides a generation anchor if the acknowledgment is lost.
+	// An incomplete mounting journal may be unreadable until the exact attach retry repairs it.
+	before, beforeErr := controller.ObserveVolume(ctx, vol.ID)
+	if beforeErr == nil {
+		beforeErr = before.Validate(vmItem.ID, vol.ID)
 	}
-	// Root completion is retained even if projection, guest discovery, or the caller's context fails.
-	if err := op.Repos.Volume.AttachConfiguredVolumes(ctx, vmItem.ID, []string{vol.ID}, admit); err != nil {
+	result, attachErr := controller.AttachManagedVolume(ctx, op.CacheDir, vol)
+	if attachErr == nil {
+		attachErr = result.Validate(vmItem.ID, vol.ID, true)
+	}
+	generation := result.LaunchGeneration
+	if attachErr != nil {
+		if beforeErr != nil {
+			return volumeAttachUnconfirmed(vmItem.ID, vol.ID, errors.Join(attachErr, beforeErr))
+		}
+		generation = before.LaunchGeneration
+	}
+	var observed jailersvc.VMVolumeObservation
+	var confirmationErr error
+	projectionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveVolumeProjectionTimeout)
+	err := op.Repos.Volume.AttachConfiguredVolumes(projectionCtx, vmItem.ID, []string{vol.ID},
+		func(ctx context.Context, current *model.VolumeItem) error {
+			// Check current root state after the writer and removal fence have been acquired.
+			var err error
+			observed, err = observeVolumeGeneration(ctx, controller, vmItem.ID, vol.ID, generation)
+			switch {
+			case err != nil:
+				confirmationErr = volumeAttachUnconfirmed(vmItem.ID, vol.ID, errors.Join(attachErr, err))
+			case !observed.Attached && attachErr != nil:
+				confirmationErr = attachErr
+			case !observed.Attached:
+				confirmationErr = errs.New(errs.CodeVolumeGuestNotReady,
+					"VMM volume was detached before attachment could be recorded; retry the same attach",
+					errs.WithClass(errs.ClassRetryable), errs.WithEntity(vol.ID))
+			}
+			if confirmationErr != nil {
+				return confirmationErr
+			}
+			return admit(ctx, current)
+		})
+	cancel()
+	if confirmationErr != nil {
+		return err
+	}
+	if err != nil {
+		if attachErr != nil && !observed.Attached {
+			return volumeAttachUnconfirmed(vmItem.ID, vol.ID, errors.Join(attachErr, err))
+		}
 		return errs.WrapMsg(errs.CodeDatabaseError,
-			"VMM volume is attached but local projection failed; retry the same attach", errors.Join(attachErr, err),
-			errs.WithEntity(vol.ID), errs.WithDetails(map[string]any{
+			"VMM volume was attached but local projection failed; retry the same attach", errors.Join(attachErr, err),
+			errs.WithClass(errs.ClassRetryable), errs.WithEntity(vol.ID), errs.WithDetails(map[string]any{
 				"vm_id": vmItem.ID, "vmm_attached": true, "guest_ready": false, "projection_failed": true,
 			}))
 	}
@@ -467,16 +504,6 @@ func (op *Operation) attachVolumeToVM(
 	if vmItem.Status == model.VMStatusPaused {
 		return volumeAttachPending(vmItem.ID, vol.ID,
 			"volume staged on paused VM; resume it and retry the same attach to verify guest readiness", nil, true)
-	}
-	observed, err := controller.ObserveVolume(ctx, vol.ID)
-	if err != nil {
-		return volumeAttachPending(vmItem.ID, vol.ID,
-			"VMM volume was attached but its readiness identity is unavailable; retry the same attach", err, false)
-	}
-	if err := observed.Validate(vmItem.ID, vol.ID); err != nil || !observed.Attached ||
-		observed.LaunchGeneration != result.LaunchGeneration {
-		return volumeAttachPending(vmItem.ID, vol.ID,
-			"VMM attachment changed before guest readiness; retry the same attach", err, false)
 	}
 	if guestErr != nil || guest == nil {
 		return volumeAttachPending(vmItem.ID, vol.ID,
@@ -503,6 +530,32 @@ func (op *Operation) attachVolumeToVM(
 			"VMM volume is attached but completion was cancelled; retry the same attach", err, false)
 	}
 	return nil
+}
+
+func observeVolumeGeneration(
+	ctx context.Context, observer volumeAttachmentObserver, vmID, volumeID string, generation uint64,
+) (jailersvc.VMVolumeObservation, error) {
+	observed, err := observer.ObserveVolume(ctx, volumeID)
+	if err != nil {
+		return jailersvc.VMVolumeObservation{}, err
+	}
+	if err := observed.Validate(vmID, volumeID); err != nil {
+		return jailersvc.VMVolumeObservation{}, err
+	}
+	if observed.LaunchGeneration != generation {
+		return jailersvc.VMVolumeObservation{}, errs.New(errs.CodeVMStateInvalid,
+			"VM launch generation changed before the volume operation could be recorded",
+			errs.WithClass(errs.ClassRetryable), errs.WithEntity(vmID))
+	}
+	return observed, nil
+}
+
+func volumeAttachUnconfirmed(vmID, volumeID string, cause error) error {
+	return errs.WrapMsg(errs.CodeVolumeGuestNotReady,
+		"VMM attachment outcome is unconfirmed; retry the same attach", cause,
+		errs.WithClass(errs.ClassRetryable), errs.WithEntity(volumeID), errs.WithDetails(map[string]any{
+			"vm_id": vmID, "vmm_outcome_unknown": true, "guest_ready": false,
+		}))
 }
 
 func volumeAttachPending(vmID, volumeID, message string, cause error, deferred bool) error {
@@ -593,17 +646,50 @@ func (op *Operation) VolumeDetach(
 				)
 			}
 		}
-		if err := ctrl.DetachVolume(ctx, observed); err != nil {
-			slog.Warn("Hot-unplug failed for drive", "volume", vol.ID, "error", err)
-			return err
-		}
+		err = op.completeLiveVolumeDetach(ctx, ctrl, observed)
+	} else {
+		err = op.Repos.Volume.DetachConfiguredVolume(ctx, vmItem.ID, vol.ID, nil)
 	}
-	if err := op.Repos.Volume.DetachConfiguredVolume(ctx, vmItem.ID, vol.ID); err != nil {
+	if err != nil {
 		slog.Warn("failed to detach volume from VM", "vm", vmItem.Name, "volume", vol.Name, "error", err)
 		return err
 	}
 	op.AuditLog.LogOperation("vm.detach_volume", map[string]any{
 		"vm": vmItem.Name, "volume": vol.Name,
 	}, "")
+	return nil
+}
+
+func (op *Operation) completeLiveVolumeDetach(
+	ctx context.Context, controller volumeDetachmentController, observed jailersvc.VMVolumeObservation,
+) error {
+	detachErr := controller.DetachVolume(ctx, observed)
+	projectionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveVolumeProjectionTimeout)
+	defer cancel()
+	err := op.Repos.Volume.DetachConfiguredVolume(projectionCtx, observed.VMID, observed.VolumeID,
+		func(ctx context.Context) error {
+			fresh, err := observeVolumeGeneration(
+				ctx, controller, observed.VMID, observed.VolumeID, observed.LaunchGeneration,
+			)
+			if err != nil {
+				return errs.WrapMsg(errs.CodeVolumeError,
+					"VMM detach outcome is unconfirmed; retry the same detach", err,
+					errs.WithClass(errs.ClassRetryable), errs.WithEntity(observed.VolumeID))
+			}
+			if fresh.Attached {
+				return errs.New(errs.CodeVolumeError,
+					"VMM volume is attached; retry the same detach",
+					errs.WithClass(errs.ClassRetryable), errs.WithEntity(observed.VolumeID))
+			}
+			return nil
+		})
+	if err != nil {
+		return errors.Join(err, detachErr)
+	}
+	if detachErr != nil {
+		return errs.WrapMsg(errs.CodeVolumeError,
+			"VMM volume is detached but detach acknowledgment failed; retry the same detach", detachErr,
+			errs.WithClass(errs.ClassRetryable), errs.WithEntity(observed.VolumeID))
+	}
 	return nil
 }
