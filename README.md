@@ -162,6 +162,15 @@ default, run `mvm bin pull firecracker:1.17.0 --default` before creating a VM. W
 
 ## Documentation
 
+Start with the [website documentation](https://mvmctl.aland20.com/docs/). For AI assistants and other plain-text
+readers, use the [versioned documentation index](https://mvmctl.aland20.com/llms.txt) and choose the version that
+matches `mvm --version`.
+
+- [0.3 behavior guide](https://mvmctl.aland20.com/docs/0.3/behavior.txt) explains defaults, ownership, failure modes,
+  and lifecycle effects. Each topic links to the relevant repository docs.
+- [0.3 command and blueprint reference](https://mvmctl.aland20.com/docs/0.3/llm.txt) covers CLI syntax, flags,
+  and environment spec directives.
+
 | Document | What you'll find |
 |----------|-----------------|
 | [docs/REFERENCES.md](docs/REFERENCES.md) | Complete command reference, selectors, config, env vars, cloud-init |
