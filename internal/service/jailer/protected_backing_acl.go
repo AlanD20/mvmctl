@@ -277,25 +277,50 @@ func (lease *protectedBackingLease) Remove(ctx context.Context) error {
 			}
 			current := logical.Kernel.Current
 			if logical.Kernel.Pending != nil || current == nil || current.Generation != lease.record.Generation ||
-				current.Cache != lease.record.Cache || current.Digest != digest {
+				current.Cache != lease.record.Cache || current.Backing != lease.record.Backing ||
+				current.Digest != digest || current.Phase != "ready" {
 				return managedVMResourceValidationError("protected kernel bytes differ from committed lineage")
 			}
 		}
 		lease.record.KernelDigest = digest
 	}
-	lease.record.Phase = "removing"
-	if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", lease.record); err != nil {
+	intent := lease.record
+	intent.Phase = "removing"
+	if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", intent); err != nil {
 		return err
 	}
+	lease.record = intent
 	return lease.finishRemoval(ctx)
 }
 
 func (lease *protectedBackingLease) finishRemoval(ctx context.Context) error {
-	if lease.record.Kind == protectedBackingKernel && !isCanonicalManagedResourceID(lease.record.KernelDigest, 64) {
-		return managedVMResourceValidationError("protected kernel retirement has no retained root digest")
-	}
+	return lease.finishRemovalWithPublication(ctx, realProtectedKernelPublicationDeps())
+}
+
+func (lease *protectedBackingLease) finishRemovalWithPublication(
+	ctx context.Context, deps protectedKernelPublicationDeps,
+) error {
 	if len(lease.record.References) != 0 {
 		return managedVMResourceValidationError("protected removal record retains VM references")
+	}
+	if lease.record.Kind == protectedBackingKernel {
+		if lease.record.Phase != "removing" || !isCanonicalManagedResourceID(lease.record.KernelDigest, 64) ||
+			len(lease.record.NextReferences) != 0 {
+			return managedVMResourceValidationError("protected kernel retirement intent conflicts")
+		}
+		if lease.kernelGeneration != 0 {
+			logical, err := lease.readKernelRetirementLineage(ctx)
+			if err != nil {
+				return err
+			}
+			if logical.Kernel.Current.Phase != "ready" {
+				return managedVMResourceValidationError("protected kernel removal intent is no longer current")
+			}
+		}
+		// Replay may observe the intent's rename before its first directory sync succeeded.
+		if err := deps.syncBackingMetadata(ctx, lease.metadataFD); err != nil {
+			return err
+		}
 	}
 	var stat unix.Stat_t
 	err := unix.Fstatat(lease.directoryFD, "disk", &stat, unix.AT_SYMLINK_NOFOLLOW)
@@ -330,9 +355,11 @@ func (lease *protectedBackingLease) finishRemoval(ctx context.Context) error {
 	if err := unix.Fsync(lease.directoryFD); err != nil {
 		return managedVMResourceAtomicError("sync protected backing removal", err)
 	}
-	lease.record.Phase = "removed"
-	if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", lease.record); err != nil {
+	terminal := lease.record
+	terminal.Phase = "removed"
+	if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", terminal); err != nil {
 		return err
 	}
-	return lease.commitKernelRetirement(ctx)
+	lease.record = terminal
+	return lease.commitKernelRetirementWithPublication(ctx, deps)
 }

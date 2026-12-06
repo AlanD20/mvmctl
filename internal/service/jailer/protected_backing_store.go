@@ -248,6 +248,9 @@ func (admission *protectedBackingAdmission) protect(
 			if err != nil {
 				return nil, err
 			}
+			if err := requireProtectedKernelStore(storeFD, *kernelLogical.Kernel.Current); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if newObject {

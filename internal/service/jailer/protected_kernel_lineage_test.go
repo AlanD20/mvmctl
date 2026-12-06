@@ -522,27 +522,31 @@ func TestProtectedKernelSuccessorSameCacheRejectsStaleBinding(t *testing.T) {
 	f.assertCurrent(t, 0, 2)
 }
 
-func (f *kernelLineageFixture) publicationLease(t *testing.T) *protectedBackingLease {
+func (f *kernelLineageFixture) reopenBacking(t *testing.T, index int) *protectedBackingLease {
 	t.Helper()
 	logical := openProtectedBranchTestFD(t, f.logicalPath())
-	metadata := openProtectedBranchTestFD(t, filepath.Join(f.anchors[1], protectedBackingKernel, lineageTestKernelID))
-	directory := openProtectedBranchTestFD(t, filepath.Dir(f.disk(1, "disk")))
-	anchor := openProtectedBranchTestFD(t, f.anchors[1])
+	metadata := openProtectedBranchTestFD(t, filepath.Join(f.anchors[index], protectedBackingKernel, lineageTestKernelID))
+	directory := openProtectedBranchTestFD(t, filepath.Dir(f.disk(index, "disk")))
+	anchor := openProtectedBranchTestFD(t, f.anchors[index])
 	use, err := acquireProtectedStoreUse(t.Context(), anchor, false)
 	require.NoError(t, err)
 	logicalLock, err := acquireProtectedLock(t.Context(), logical)
 	require.NoError(t, err)
 	objectLock, err := acquireProtectedLock(t.Context(), metadata)
 	require.NoError(t, err)
+	retained := []int{logical, metadata, directory, anchor, use, logicalLock, objectLock}
 	fd, err := openProtectedFile(t.Context(), directory, "disk", unix.O_RDWR)
-	require.NoError(t, err)
-	data, err := os.ReadFile(filepath.Join(f.anchors[1], protectedBackingKernel, lineageTestKernelID, "record.json"))
-	require.NoError(t, err)
+	if errors.Is(err, unix.ENOENT) {
+		fd = -1
+	} else {
+		require.NoError(t, err)
+		retained = append(retained, fd)
+	}
 	var record protectedBackingRecord
-	require.NoError(t, json.Unmarshal(data, &record))
+	require.NoError(t, readProtectedRecord(t.Context(), metadata, "record.json", &record))
 	lease := &protectedBackingLease{fd: fd, logicalFD: logical, metadataFD: metadata, directoryFD: directory,
-		lockFD: objectLock, ownerUID: 1000, kernelGeneration: 2, record: record,
-		retained: []int{logical, metadata, directory, anchor, use, logicalLock, objectLock, fd}}
+		lockFD: objectLock, ownerUID: 1000, cacheIdentity: f.caches[index].identity,
+		kernelGeneration: record.Generation, record: record, retained: retained}
 	t.Cleanup(func() { require.NoError(t, lease.Release(context.Background())) })
 	return lease
 }
@@ -556,7 +560,7 @@ func TestProtectedKernelSuccessorVisiblePublicationRequiresDirectorySync(t *test
 			f.retireKernel(t)
 			f.retireCache(t)
 			f.crash(t, "published")
-			lease := f.publicationLease(t)
+			lease := f.reopenBacking(t, 1)
 			if target == "logical-current" {
 				require.NoError(t, lease.commitKernelGeneration(t.Context()))
 				current := f.logical(t)
@@ -598,6 +602,103 @@ func TestProtectedKernelSuccessorVisiblePublicationRequiresDirectorySync(t *test
 			f.assertCurrent(t, 1, 2)
 		})
 	}
+}
+
+func TestProtectedKernelRetirementSealsVisibleBackingBeforeEffects(t *testing.T) {
+	for _, phase := range []string{"removing", "removed"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newKernelLineageFixture(t)
+			lease, err := f.importKernel(t, t.Context(), 0, true)
+			require.NoError(t, err)
+			intent := lease.record
+			digest := sha256.Sum256([]byte(lineageTestBytes))
+			intent.KernelDigest = hex.EncodeToString(digest[:])
+			if phase == "removed" {
+				require.NoError(t, unix.Unlinkat(lease.directoryFD, "disk", 0))
+				require.NoError(t, unix.Fsync(lease.directoryFD))
+			}
+			intent.Phase = phase
+			// Publish only the visible rename, as if the writer's directory sync failed.
+			require.NoError(t, writeProtectedRecord(t.Context(), lease.metadataFD, "visible.json", intent))
+			require.NoError(t, unix.Renameat(lease.metadataFD, "visible.json", lease.metadataFD, "record.json"))
+			require.NoError(t, lease.Release(t.Context()))
+			before := protectedCacheTestTree(t, f.logicalPath())
+			lease = f.reopenBacking(t, 0)
+			fault := errors.New("retirement metadata directory fsync failed")
+			deps := realProtectedKernelPublicationDeps()
+			deps.syncBackingMetadata = func(context.Context, int) error { return fault }
+			if phase == "removing" {
+				assert.ErrorIs(t, lease.finishRemovalWithPublication(t.Context(), deps), fault)
+				content, err := os.ReadFile(f.disk(0, "disk"))
+				require.NoError(t, err)
+				assertKernelLineageDiff(t, []byte(lineageTestBytes), content)
+			} else {
+				assert.ErrorIs(t, lease.commitKernelRetirementWithPublication(t.Context(), deps), fault)
+			}
+			assertKernelLineageTree(t, before, f.logicalPath())
+			require.NoError(t, lease.Release(t.Context()))
+
+			lease = f.reopenBacking(t, 0)
+			if phase == "removing" {
+				require.NoError(t, lease.finishRemoval(t.Context()))
+			} else {
+				require.NoError(t, lease.Remove(t.Context()))
+			}
+			assert.NoFileExists(t, f.disk(0, "disk"))
+			current := f.logical(t).Kernel.Current
+			require.NotNil(t, current)
+			assert.Equal(t, "removed", current.Phase)
+			assert.Equal(t, uint64(1), current.Generation)
+			assert.Equal(t, hex.EncodeToString(digest[:]), current.Digest)
+			require.NoError(t, lease.Release(t.Context()))
+			f.retireCache(t)
+			successor, err := f.importKernel(t, t.Context(), 1, true)
+			require.NoError(t, err)
+			require.NoError(t, successor.Release(t.Context()))
+			f.assertCurrent(t, 1, 2)
+		})
+	}
+}
+
+func TestNeverProtectedKernelRetirementSealsTombstoneBeforeInitialization(t *testing.T) {
+	f := newKernelLineageFixture(t)
+	cache := f.caches[0]
+	owner := openProtectedBranchTestFD(t, f.owner)
+	anchor := openProtectedBranchTestFD(t, f.anchors[0])
+	logical, locks, _, err := tryLockProtectedLogicalInAnchor(t.Context(), cache.ownerUID, cache.identity,
+		protectedBackingKernel, lineageTestKernelID, true, owner, nil)
+	require.NoError(t, err)
+	kind, err := openProtectedDirectory(t.Context(), anchor, protectedBackingKernel, true, true)
+	require.NoError(t, err)
+	metadata, err := openProtectedDirectory(t.Context(), kind, lineageTestKernelID, true, true)
+	require.NoError(t, err)
+	lock, err := acquireProtectedLock(t.Context(), metadata)
+	require.NoError(t, err)
+	retained := append([]int{owner, anchor}, locks...)
+	t.Cleanup(func() { require.NoError(t, closeProtectedFDs(append(retained, kind, metadata, lock))) })
+	terminal := protectedBackingRecord{
+		Version: 1, Kind: protectedBackingKernel, ID: lineageTestKernelID, Owner: cache.ownerUID,
+		Cache: protectedCacheIdentity(cache.identity), Phase: "kernel-unprotected-removed",
+		References: []protectedBackingReference{},
+	}
+	require.NoError(t, writeProtectedRecord(t.Context(), metadata, "visible.json", terminal))
+	require.NoError(t, unix.Renameat(metadata, "visible.json", metadata, "record.json"))
+	lease := &protectedBackingLease{
+		ownerUID: cache.ownerUID, cacheIdentity: cache.identity, logicalFD: logical, metadataFD: metadata, lockFD: lock,
+	}
+	require.NoError(t, readProtectedRecord(t.Context(), metadata, "record.json", &lease.record))
+
+	fault := errors.New("tombstone directory fsync failed")
+	deps := realProtectedKernelPublicationDeps()
+	deps.syncBackingMetadata = func(context.Context, int) error { return fault }
+	assert.ErrorIs(t, lease.retireUnprotectedKernel(t.Context(), deps), fault)
+	assert.False(t, f.logical(t).Initialized)
+
+	require.NoError(t, lease.retireUnprotectedKernel(t.Context(), realProtectedKernelPublicationDeps()))
+	logicalRecord := f.logical(t)
+	assert.True(t, logicalRecord.Initialized)
+	assert.Nil(t, logicalRecord.Kernel.Current)
+	assert.Zero(t, logicalRecord.Kernel.LastGeneration)
 }
 
 func (f *kernelLineageFixture) abortSameCache(t *testing.T, cause string) {

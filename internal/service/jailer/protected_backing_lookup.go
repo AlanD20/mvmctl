@@ -94,6 +94,11 @@ func lookupProtectedBackingWithKernelPeer(
 	if store >= 0 {
 		retained = append(retained, store)
 	}
+	if kind == protectedBackingKernel && kernelLogical.Kernel.Current != nil {
+		if err := requireProtectedKernelStore(store, *kernelLogical.Kernel.Current); err != nil {
+			return nil, false, err
+		}
+	}
 	metadataKind, err := openProtectedDirectory(ctx, anchor, kind, true, true)
 	if err != nil {
 		return nil, false, err
@@ -162,7 +167,10 @@ func lookupProtectedBackingWithKernelPeer(
 			fd: -1, ownerUID: cache.ownerUID, cacheIdentity: cache.identity, metadataFD: metadata, logicalFD: logicalFD,
 			directoryFD: -1, lockFD: lock, record: record, retained: retained,
 		}
-		if kind == protectedBackingKernel && kernelLogical.Kernel.Current != nil {
+		if kind == protectedBackingKernel && record.Phase == "removed" {
+			if kernelLogical.Kernel.Current == nil {
+				return nil, true, managedVMResourceValidationError("removed kernel has no committed lineage")
+			}
 			lease.kernelGeneration = kernelLogical.Kernel.Current.Generation
 		}
 		return lease, true, nil

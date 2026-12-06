@@ -180,7 +180,7 @@ func requireProtectedKernelTerminal(ctx context.Context, logicalFD int, index pr
 		if index.Cache != backing.Cache || index.Kernel.Current != nil || index.Kernel.LastGeneration != 0 {
 			return managedVMResourceValidationError("unprotected kernel terminal authority conflicts")
 		}
-		return nil
+		return syncProtectedCacheDirectory(ctx, logicalFD)
 	}
 	var receipt protectedKernelReceipt
 	if err := readProtectedRecord(ctx, logicalFD, protectedKernelReceiptLeaf(backing.Generation), &receipt); err != nil {

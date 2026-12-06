@@ -438,6 +438,9 @@ func (plan *protectedCacheCleanupPlan) preflightKind(ctx context.Context, owner 
 			if terminalErr != nil {
 				return terminalErr
 			}
+			if err := syncProtectedCacheDirectory(ctx, metadata); err != nil {
+				return err
+			}
 		}
 		if kind == protectedBackingVolume {
 			if !record.SnapshotSource && record.InitialRemoval == nil {

@@ -90,23 +90,51 @@ func (server *ProtectedKernelServer) Remove(
 	if err := requireKernelSnapshotReferencesAbsent(ctx, cache, request.KernelID); err != nil {
 		return ProtectedKernelRemoveResult{}, err
 	}
-	if lease.record.Phase == "absent" {
-		// There are no historical protected bytes to hash. Only explicit import may leave this state.
-		lease.record.Phase = "kernel-unprotected-removed"
-		if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", lease.record); err != nil {
+	if lease.record.Phase == "absent" || lease.record.Phase == "kernel-unprotected-removed" {
+		if err := lease.retireUnprotectedKernel(ctx, realProtectedKernelPublicationDeps()); err != nil {
 			return ProtectedKernelRemoveResult{}, err
 		}
-	} else if lease.record.Phase != "kernel-unprotected-removed" {
-		if err := lease.Remove(ctx); err != nil {
-			return ProtectedKernelRemoveResult{}, err
-		}
-	}
-	if lease.record.Phase == "kernel-unprotected-removed" {
-		if err := markProtectedLogicalInitialized(ctx, lease.logicalFD); err != nil {
-			return ProtectedKernelRemoveResult{}, err
-		}
+	} else if err := lease.Remove(ctx); err != nil {
+		return ProtectedKernelRemoveResult{}, err
 	}
 	return ProtectedKernelRemoveResult{KernelID: request.KernelID, Removed: true}, nil
+}
+
+// CALLER MUST HOLD: the kernel logical and backing object locks.
+func (lease *protectedBackingLease) retireUnprotectedKernel(
+	ctx context.Context, deps protectedKernelPublicationDeps,
+) error {
+	backing := lease.record
+	logical, err := readProtectedKernelLogical(ctx, lease.logicalFD, lease.ownerUID, backing.ID)
+	if err != nil {
+		return err
+	}
+	if backing.Version != 1 || backing.Kind != protectedBackingKernel || backing.Owner != lease.ownerUID ||
+		backing.Cache != protectedCacheIdentity(lease.cacheIdentity) || logical.Cache != backing.Cache ||
+		logical.Kernel.Current != nil || logical.Kernel.Pending != nil || logical.Kernel.LastGeneration != 0 ||
+		backing.Backing != (protectedBackingIdentity{}) || backing.Directory != (protectedBackingIdentity{}) ||
+		backing.Generation != 0 || backing.KernelDigest != "" ||
+		len(backing.References) != 0 || len(backing.NextReferences) != 0 {
+		return managedVMResourceValidationError("never-protected kernel retirement authority conflicts")
+	}
+	if backing.Phase == "absent" && !logical.Initialized {
+		// There are no historical protected bytes to hash. Only explicit import may leave this state.
+		backing.Phase = "kernel-unprotected-removed"
+		if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", backing); err != nil {
+			return err
+		}
+		lease.record = backing
+	} else if backing.Phase != "kernel-unprotected-removed" {
+		return managedVMResourceValidationError("never-protected kernel retirement phase conflicts")
+	}
+	if err := deps.syncBackingMetadata(ctx, lease.metadataFD); err != nil {
+		return err
+	}
+	if logical.Initialized {
+		return deps.syncLogicalAuthority(ctx, lease.logicalFD)
+	}
+	logical.Initialized = true
+	return writeProtectedRecord(ctx, lease.logicalFD, "logical.json", logical)
 }
 
 // CALLER MUST HOLD: the kernel logical-object lock. Capture retains that lock until publication,
