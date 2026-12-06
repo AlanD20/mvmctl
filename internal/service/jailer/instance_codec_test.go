@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/instancerecord"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
 )
@@ -76,6 +77,37 @@ func TestInstanceRecordCodecRoundTripsEverySchemaSevenShape(t *testing.T) {
 			assert.NotContains(t, string(raw), "password")
 			assert.NotContains(t, string(raw), "token")
 			assert.NotContains(t, string(raw), "cgroup")
+		})
+	}
+}
+
+// A prior-boot proof reads the original launch binding after Jailer durably enters cleaning.
+func TestInstanceWriterAdmitsPriorBootCleaning(t *testing.T) {
+	t.Parallel()
+
+	for name, previous := range map[string]instanceRecord{
+		"launching":                 testLaunchingInstanceRecord(),
+		"active_pending_retirement": testActiveInstanceRecord(true),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cleaning, err := beginInstanceCleanup(testInstanceCaller(), previous)
+			require.NoError(t, err)
+			if previous.lifecycle == instanceLifecycleActive {
+				cleaning.retirement = instanceRetirementPending
+			} else {
+				cleaning.networkPlacement = model.VMNetworkPlacementNetworkless
+				cleaning.launch.networkPlacement = model.VMNetworkPlacementNetworkless
+			}
+			raw, err := encodeInstanceRecord(cleaning)
+			require.NoError(t, err)
+
+			got, err := instancerecord.DecodeCleaning(raw, testAuthorityUID, previous.vmID)
+			require.NoError(t, err)
+			assert.Equal(t, previous.launch.hostBootID, got.Launch.HostBootID)
+			assert.Equal(t, previous.launchGeneration, got.LaunchGeneration)
+			assert.Equal(t, previous.launchGeneration, got.CleanupGeneration)
+			assert.Equal(t, previous.active != nil, got.Active != nil)
+			assert.Equal(t, cleaning.retirement, got.Retirement)
 		})
 	}
 }

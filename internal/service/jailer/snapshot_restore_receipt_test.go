@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/lib/crypto"
+	"mvmctl/internal/lib/instancerecord"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
 )
@@ -49,6 +50,15 @@ func TestSnapshotRestoreReceiptRequiresConfirmedExactResult(t *testing.T) {
 	got, err := readSnapshotRestoreReceipt(reopened, request)
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
+
+	cleaning, err := beginInstanceCleanup(testInstanceCaller(), reopened)
+	require.NoError(t, err)
+	raw, err = encodeInstanceRecord(cleaning)
+	require.NoError(t, err)
+	admitted, err := instancerecord.DecodeCleaning(raw, testAuthorityUID, record.vmID)
+	require.NoError(t, err)
+	assert.Equal(t, snapshotID, admitted.Launch.SnapshotID)
+	assert.Equal(t, record.launch.snapshotRestoreReceipt, admitted.Launch.SnapshotRestoreReceipt)
 
 	request.Resume = true
 	_, err = readSnapshotRestoreReceipt(reopened, request)

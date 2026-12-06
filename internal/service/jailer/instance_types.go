@@ -9,16 +9,17 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"mvmctl/internal/lib/instancerecord"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
 )
 
 const (
-	instanceRecordSchemaVersion = uint32(7)
-	maxInstanceRecordBytes      = 16 * 1024
+	instanceRecordSchemaVersion = instancerecord.SchemaVersion
+	maxInstanceRecordBytes      = instancerecord.MaxRecordBytes
 )
 
-const maxSnapshotInstanceRecordBytes = maxInstanceRecordBytes + (4*snapshotRestoreReceiptMaxBytes+2)/3
+const maxSnapshotInstanceRecordBytes = instancerecord.MaxSnapshotRecordBytes
 
 var (
 	authorityHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -27,28 +28,36 @@ var (
 	)
 )
 
-type instanceLifecycle string
+type instanceLifecycle = instancerecord.Lifecycle
 
 const (
-	instanceLifecycleLaunching instanceLifecycle = "launching"
-	instanceLifecycleActive    instanceLifecycle = "active"
-	instanceLifecycleCleaning  instanceLifecycle = "cleaning"
-	instanceLifecycleCleaned   instanceLifecycle = "cleaned"
+	instanceLifecycleLaunching = instancerecord.Launching
+	instanceLifecycleActive    = instancerecord.Active
+	instanceLifecycleCleaning  = instancerecord.Cleaning
+	instanceLifecycleCleaned   = instancerecord.Cleaned
 )
 
-type instanceRetirement string
+type instanceRetirement = instancerecord.Retirement
 
 const (
-	instanceRetirementNone     instanceRetirement = "none"
-	instanceRetirementPending  instanceRetirement = "pending"
-	instanceRetirementComplete instanceRetirement = "complete"
+	instanceRetirementNone     = instancerecord.RetirementNone
+	instanceRetirementPending  = instancerecord.RetirementPending
+	instanceRetirementComplete = instancerecord.RetirementComplete
 )
 
-type instanceRelayKind string
+type instanceRelayKind = instancerecord.RelayKind
 
 const (
-	instanceRelayAbsent  instanceRelayKind = "absent"
-	instanceRelayPresent instanceRelayKind = "present"
+	instanceRelayAbsent  = instancerecord.RelayAbsent
+	instanceRelayPresent = instancerecord.RelayPresent
+)
+
+type instanceRelayLifecycle = instancerecord.RelayLifecycle
+
+const (
+	instanceRelayRunning  = instancerecord.RelayRunning
+	instanceRelayStopping = instancerecord.RelayStopping
+	instanceRelayStopped  = instancerecord.RelayStopped
 )
 
 type instanceCaller struct {

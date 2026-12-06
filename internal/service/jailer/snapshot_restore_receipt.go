@@ -8,11 +8,10 @@ import (
 	"errors"
 	"io"
 
+	"mvmctl/internal/lib/instancerecord"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/privilegedwire"
 )
-
-const snapshotRestoreReceiptMaxBytes = 1 << 16
 
 func encodeSnapshotRestoreReceipt(ctx context.Context, result model.SnapshotRestoreResult) (string, error) {
 	// Admit the exact response before asking Firecracker to change guest state.
@@ -55,7 +54,7 @@ func readSnapshotRestoreReceipt(record instanceRecord, request VMSnapshotRestore
 		return result, instanceStateError(record.vmID, "snapshot restore has no matching confirmed active result")
 	}
 	encoded := record.launch.snapshotRestoreReceipt
-	if len(encoded) > base64.RawStdEncoding.EncodedLen(snapshotRestoreReceiptMaxBytes) {
+	if len(encoded) > base64.RawStdEncoding.EncodedLen(instancerecord.SnapshotRestoreReceiptMaxBytes) {
 		return result, instanceValidationError("snapshot restore completion exceeds its bound")
 	}
 	raw, err := base64.RawStdEncoding.Strict().DecodeString(encoded)

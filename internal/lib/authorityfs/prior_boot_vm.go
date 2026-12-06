@@ -1,19 +1,14 @@
 package authorityfs
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"regexp"
-	"strings"
 
 	"golang.org/x/sys/unix"
-)
 
-var priorBootIDPattern = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
+	"mvmctl/internal/lib/instancerecord"
+)
 
 // PriorBootVMAbsence binds a real held VM lock to a prior-boot cleaning record
 // and an absent fixed cgroup. It has no caller-evidence constructor or mutable
@@ -27,33 +22,6 @@ type PriorBootVMAbsence struct {
 	cleanupGeneration uint64
 	oldBootID         string
 	currentBootID     string
-}
-
-type priorBootRecord struct {
-	SchemaVersion     uint32          `json:"schema_version"`
-	OwnerUID          uint32          `json:"owner_uid"`
-	VMID              string          `json:"vm_id"`
-	NetworkPlacement  string          `json:"network_placement"`
-	Lifecycle         string          `json:"lifecycle"`
-	LaunchGeneration  uint64          `json:"launch_generation"`
-	CleanupGeneration uint64          `json:"cleanup_generation"`
-	Launch            priorBootLaunch `json:"launch"`
-	Active            json.RawMessage `json:"active,omitempty"`
-}
-
-type priorBootLaunch struct {
-	OwnerGID          uint32          `json:"owner_gid"`
-	NetworkPlacement  string          `json:"network_placement"`
-	ExecutionIdentity json.RawMessage `json:"execution_identity"`
-	SnapshotID        string          `json:"snapshot_id"`
-	CacheLocator      string          `json:"cache_locator"`
-	OutputIdentity    json.RawMessage `json:"output_identity,omitempty"`
-	HostBootID        string          `json:"host_boot_id"`
-	PID               int             `json:"pid"`
-	StartTimeTicks    uint64          `json:"start_time_ticks"`
-	Relay             json.RawMessage `json:"relay"`
-	ManagedCache      json.RawMessage `json:"managed_cache"`
-	Release           json.RawMessage `json:"release"`
 }
 
 // ProvePriorBootVMAbsence derives all evidence from fixed receiver-owned paths
@@ -182,118 +150,51 @@ func (proof *PriorBootVMAbsence) verifyEvidence(ctx context.Context) error {
 	return nil
 }
 
-func readPriorBootRecord(ctx context.Context, owner uint32, key VMKey) (_ priorBootRecord, returnErr error) {
+func readPriorBootRecord(ctx context.Context, owner uint32, key VMKey) (_ instancerecord.Record, returnErr error) {
 	// The shared state base may be safely traversable; only instances and its
 	// owner directories are private. Mount crossing stays forbidden below mvmctl.
 	dir, err := openPriorBootDirectory(ctx, []string{"var", "lib", "mvmctl", "instances", formatUID(owner)}, 2, 3, 0700)
 	if err != nil {
-		return priorBootRecord{}, err
+		return instancerecord.Record{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(dir)) }()
 	fd, err := unix.Openat2(dir, key.value+".json", &unix.OpenHow{
 		Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK, Resolve: resolveManaged,
 	})
 	if err != nil {
-		return priorBootRecord{}, err
+		return instancerecord.Record{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
-		return priorBootRecord{}, err
+		return instancerecord.Record{}, err
 	}
 	if stat.Mode != unix.S_IFREG|0600 || stat.Uid != 0 || stat.Gid != 0 || stat.Nlink != 1 || stat.Size <= 0 ||
-		stat.Size > 16*1024 {
-		return priorBootRecord{}, fmt.Errorf("authorityfs: prior-boot root record metadata is not admitted")
+		stat.Size > instancerecord.MaxSnapshotRecordBytes {
+		return instancerecord.Record{}, fmt.Errorf("authorityfs: prior-boot root record metadata is not admitted")
 	}
-	raw, err := readPriorBootBytes(ctx, fd, 16*1024)
+	raw, err := readPriorBootBytes(ctx, fd, instancerecord.MaxSnapshotRecordBytes)
 	if err != nil {
-		return priorBootRecord{}, err
+		return instancerecord.Record{}, err
 	}
-	record, err := decodePriorBootRecord(raw, owner, key)
+	record, err := instancerecord.DecodeCleaning(raw, owner, key.value)
 	if err != nil {
-		return priorBootRecord{}, err
+		return instancerecord.Record{}, err
 	}
 	var after, entry unix.Stat_t
 	if err := unix.Fstat(fd, &after); err != nil {
-		return priorBootRecord{}, err
+		return instancerecord.Record{}, err
 	}
 	if err := unix.Fstatat(dir, key.value+".json", &entry, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT); err != nil {
-		return priorBootRecord{}, err
+		return instancerecord.Record{}, err
 	}
 	if after.Dev != stat.Dev || after.Ino != stat.Ino || after.Mode != stat.Mode || after.Size != stat.Size ||
 		after.Uid != stat.Uid || after.Gid != stat.Gid || after.Nlink != stat.Nlink || after.Mtim != stat.Mtim ||
 		after.Ctim != stat.Ctim || entry.Dev != stat.Dev || entry.Ino != stat.Ino || entry.Mode != stat.Mode ||
 		entry.Uid != stat.Uid || entry.Gid != stat.Gid || entry.Nlink != stat.Nlink {
-		return priorBootRecord{}, fmt.Errorf("authorityfs: prior-boot root record changed during admission")
+		return instancerecord.Record{}, fmt.Errorf("authorityfs: prior-boot root record changed during admission")
 	}
 	return record, nil
-}
-
-// decodePriorBootRecord projects the schema-6 fields needed by prior-boot absence.
-func decodePriorBootRecord(raw []byte, owner uint32, key VMKey) (priorBootRecord, error) {
-	if err := scanPriorBootJSON(json.NewDecoder(bytes.NewReader(raw)), 0); err != nil {
-		return priorBootRecord{}, err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	var record priorBootRecord
-	if err := decoder.Decode(&record); err != nil {
-		return priorBootRecord{}, err
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return priorBootRecord{}, fmt.Errorf("authorityfs: prior-boot record contains trailing data")
-	}
-	if record.SchemaVersion != 6 || record.OwnerUID != owner || record.VMID != key.value ||
-		(record.NetworkPlacement != "managed" && record.NetworkPlacement != "networkless") ||
-		record.Lifecycle != "cleaning" ||
-		record.LaunchGeneration == 0 || record.CleanupGeneration != record.LaunchGeneration ||
-		record.Launch.OwnerGID == 0 || record.Launch.NetworkPlacement != record.NetworkPlacement ||
-		len(record.Launch.ExecutionIdentity) == 0 || record.Launch.CacheLocator == "" ||
-		record.Launch.PID <= 0 || record.Launch.StartTimeTicks == 0 ||
-		!priorBootIDPattern.MatchString(record.Launch.HostBootID) ||
-		len(record.Launch.Relay) == 0 || len(record.Launch.ManagedCache) == 0 ||
-		len(record.Launch.Release) == 0 {
-		return priorBootRecord{}, fmt.Errorf("authorityfs: prior-boot root record binding is invalid")
-	}
-	return record, nil
-}
-
-// This scanner rejects duplicate/case-folded fields at every depth before the
-// narrow boot/generation projection is decoded; it is not a record migration.
-func scanPriorBootJSON(decoder *json.Decoder, depth int) error {
-	if depth > 8 {
-		return fmt.Errorf("authorityfs: prior-boot record nesting is excessive")
-	}
-	token, err := decoder.Token()
-	if err != nil {
-		return err
-	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return nil
-	}
-	if delim != '{' && delim != '[' {
-		return fmt.Errorf("authorityfs: prior-boot JSON delimiter is invalid")
-	}
-	seen := make(map[string]bool)
-	for decoder.More() {
-		if delim == '{' {
-			key, err := decoder.Token()
-			if err != nil {
-				return err
-			}
-			name, ok := key.(string)
-			if !ok || seen[strings.ToLower(name)] || name != strings.ToLower(name) {
-				return fmt.Errorf("authorityfs: prior-boot JSON field is duplicated or noncanonical")
-			}
-			seen[name] = true
-		}
-		if err := scanPriorBootJSON(decoder, depth+1); err != nil {
-			return err
-		}
-	}
-	_, err = decoder.Token()
-	return err
 }
 
 func readPriorBootCurrentBoot(ctx context.Context) (_ string, returnErr error) {
@@ -306,7 +207,7 @@ func readPriorBootCurrentBoot(ctx context.Context) (_ string, returnErr error) {
 	if err != nil {
 		return "", err
 	}
-	if len(raw) != 37 || raw[36] != '\n' || !priorBootIDPattern.MatchString(string(raw[:36])) {
+	if len(raw) != 37 || raw[36] != '\n' || !instancerecord.ValidHostBootID(string(raw[:36])) {
 		return "", fmt.Errorf("authorityfs: host boot ID is not canonical")
 	}
 	return string(raw[:36]), nil
