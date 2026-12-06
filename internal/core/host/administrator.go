@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"os"
 	"os/user"
@@ -37,14 +38,15 @@ func AdministratorInit(
 	if err := verifyCanonicalSystemBinaryForSudoers(); err != nil {
 		return nil, err
 	}
-	if err := guardAdministratorSudo(ctx); err != nil {
-		return nil, err
-	}
 	admission, err := hostadmission.AcquireAdministrator(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { returnErr = administratorCloseError(returnErr, admission.Release(context.WithoutCancel(ctx))) }()
+	policyPresent, err := guardAdministratorSudo(ctx)
+	if err != nil {
+		return nil, err
+	}
 	dir, err := openAdministratorDirectory(ctx, []string{"var", "lib", "mvmctl", "host"}, -1)
 	if err != nil {
 		return nil, administratorFailure("open root-owned administrator state", err)
@@ -53,6 +55,9 @@ func AdministratorInit(
 	journal, err := loadAdministratorJournal(dir)
 	if err != nil {
 		return nil, administratorFailure("read administrator journal", err)
+	}
+	if err := recoverAdministratorStages(ctx, dir); err != nil {
+		return nil, administratorFailure("recover unpublished administrator state", err)
 	}
 	if journal != nil && journal.ResetState == "restoring" {
 		return nil, errs.New(errs.CodeHostInitFailed, "complete the interrupted host reset before initializing")
@@ -73,74 +78,85 @@ func AdministratorInit(
 		}
 	}
 	result = &AdministratorInitResult{Changes: []*model.HostStateChangeItem{}}
-	if journal.Initialized {
-		group, err := user.LookupGroup(infra.MVMUnixGroup)
-		if err != nil || journal.GroupGID == nil || group.Gid != *journal.GroupGID {
-			return result, administratorFailure("initialized operator group identity changed", err)
+	initial := AdministratorOperator{name: journal.Operator, uid: journal.UID, gid: journal.GID}
+	if !sameAdministratorOperator(initial, operator) {
+		if !journal.Initialized {
+			return nil, incompleteInitialEnrollment()
 		}
-		result, err = enrollAdministratorOperator(ctx, dir, operator, journal, result)
+		record, err := loadAdministratorEnrollment(dir, initial)
 		if err != nil {
-			return result, err
+			return result, administratorFailure("read initial operator enrollment", err)
 		}
-		if err := ensureAdministratorJailerTree(ctx); err != nil {
-			return result, administratorFailure("prepare fixed Jailer host tree", err)
+		if !record.activeFor(journal) || !record.Completed || record.MemberExisted != journal.MemberExisted {
+			return result, incompleteInitialEnrollment()
 		}
-		return result, admission.Enable(ctx)
+		member, err := requireAdministratorMembership(initial, journal)
+		if err != nil || !member {
+			return result, errors.Join(incompleteInitialEnrollment(), err)
+		}
 	}
-	if journal.Operator != operator.name || journal.UID != operator.uid || journal.GID != operator.gid {
-		return nil, errs.New(
-			errs.CodeHostInitFailed,
-			"complete the interrupted global host initialization with its original operator before enrolling another account",
-		)
+	if !policyPresent {
+		// Republishing the grant must not expose an older enabled gate before
+		// the current host state and first enrollment have been verified.
+		if err := admission.Disable(ctx); err != nil {
+			return result, administratorFailure("disable admission before recovering sudoers", err)
+		}
 	}
-	// A durable pending step survives command failure and interruption. Retrying
-	// converges through idempotent operations without replacing the original snapshot.
 	for journal.Completed < 6 {
-		if journal.Completed == 0 && journal.Pending && journal.GroupGID == nil {
-			if _, err := user.LookupGroup(infra.MVMUnixGroup); err == nil {
-				return result, errs.New(errs.CodeHostInitFailed,
-					"interrupted group creation has no committed identity; refusing to adopt an existing group")
+		// A legacy pending intent can have no GID. Existing group state cannot supply
+		// its identity. An independently restored absence can safely start again.
+		if journal.Completed == 0 && journal.GroupGID == nil {
+			gid, err := reserveAdministratorGroup(ctx)
+			if err != nil {
+				return result, administratorFailure("prepare exact operator group creation", err)
 			}
+			journal.GroupGID = &gid
 		}
 		journal.Pending = true
 		if err := saveAdministratorJournal(ctx, dir, journal); err != nil {
 			return result, administratorFailure("persist administrator mutation intent", err)
 		}
-		changes, err := applyAdministratorStep(ctx, operator, journal.Completed)
+		changes, err := applyAdministratorStep(ctx, operator, journal)
 		result.Changes = append(result.Changes, changes...)
 		if err != nil {
 			return result, administratorFailure("apply administrator mutation", err)
 		}
-		if journal.Completed == 0 {
-			group, err := user.LookupGroup(infra.MVMUnixGroup)
-			if err != nil {
-				return result, administratorFailure("record initialized group identity", err)
-			}
-			if journal.GroupGID != nil && *journal.GroupGID != group.Gid {
-				return result, errs.New(
-					errs.CodeHostInitFailed,
-					"operator group identity changed during initialization",
-				)
-			}
-			gid := group.Gid
-			journal.GroupGID = &gid
-		}
 		journal.Completed++
 		journal.Pending = false
-		journal.Initialized = journal.Completed == 6
 		if err := saveAdministratorJournal(context.WithoutCancel(ctx), dir, journal); err != nil {
 			return result, administratorFailure("persist administrator mutation outcome", err)
 		}
 	}
-	result.UserAddedToGroup = !journal.MemberExisted
-	result, err = enrollAdministratorOperator(ctx, dir, operator, journal, result)
-	if err != nil {
-		return result, err
+	if err := verifyAdministratorGroupAuthority(ctx, journal); err != nil {
+		return result, administratorFailure("verify recorded operator group", err)
+	}
+	if err := ensureAdministratorEffects(ctx, journal, result); err != nil {
+		return result, administratorFailure("verify current administrator host setup", err)
 	}
 	if err := ensureAdministratorJailerTree(ctx); err != nil {
 		return result, administratorFailure("prepare fixed Jailer host tree", err)
 	}
+	result.UserAddedToGroup = !journal.Initialized && !journal.MemberExisted
+	result, err = enrollAdministratorOperator(ctx, dir, operator, journal, result)
+	if err != nil {
+		return result, err
+	}
+	if !journal.Initialized {
+		journal.Initialized = true
+		if err := saveAdministratorJournal(context.WithoutCancel(ctx), dir, journal); err != nil {
+			return result, administratorFailure("persist completed administrator enrollment", err)
+		}
+	}
 	return result, admission.Enable(ctx)
+}
+
+func sameAdministratorOperator(a, b AdministratorOperator) bool {
+	return a.name == b.name && a.uid == b.uid && a.gid == b.gid
+}
+
+func incompleteInitialEnrollment() error {
+	return errs.New(errs.CodeHostInitFailed,
+		"complete the original operator's host initialization before enrolling another account")
 }
 
 func prepareAdministratorJournal(ctx context.Context, operator AdministratorOperator) (*administratorJournal, error) {
@@ -185,7 +201,7 @@ func prepareAdministratorJournal(ctx context.Context, operator AdministratorOper
 		value := string(sudoersData)
 		originalSudoers = &value
 	}
-	groupExisted, memberExisted, err := administratorMembership(operator)
+	groupExisted, memberExisted, err := administratorMembership(operator, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -199,14 +215,14 @@ func prepareAdministratorJournal(ctx context.Context, operator AdministratorOper
 		groupGID = &gid
 	}
 	return &administratorJournal{
-		Version: 2, Operator: operator.name, UID: operator.uid, GID: operator.gid,
+		Version: 2, Operator: operator.name, UID: operator.uid, GID: operator.gid, EnrollmentID: rand.Text(),
 		OriginalForward: forward, OriginalSysctl: original, OriginalSudoers: originalSudoers,
 		GroupExisted: groupExisted, MemberExisted: memberExisted, GroupGID: groupGID,
 		AppliedSudoers: GenerateSudoersContent(infra.MVMUnixGroup),
 	}, nil
 }
 
-func administratorMembership(operator AdministratorOperator) (bool, bool, error) {
+func administratorMembership(operator AdministratorOperator, expectedGID *string) (bool, bool, error) {
 	group, err := user.LookupGroup(infra.MVMUnixGroup)
 	if err != nil {
 		var unknown user.UnknownGroupError
@@ -214,6 +230,9 @@ func administratorMembership(operator AdministratorOperator) (bool, bool, error)
 			return false, false, nil
 		}
 		return false, false, err
+	}
+	if expectedGID != nil && group.Gid != *expectedGID {
+		return false, false, errors.New("operator group identity changed")
 	}
 	account, err := user.LookupId(operator.uid)
 	if err != nil {
@@ -232,82 +251,65 @@ func administratorMembership(operator AdministratorOperator) (bool, bool, error)
 func applyAdministratorStep(
 	ctx context.Context,
 	operator AdministratorOperator,
-	step int,
+	journal *administratorJournal,
 ) ([]*model.HostStateChangeItem, error) {
-	var changes []*model.HostStateChangeItem
-	switch step {
-	case 0, 1:
-		groupExists, memberExists, err := administratorMembership(operator)
-		if err != nil {
-			return nil, err
-		}
-		if step == 0 {
-			if groupExists {
-				return changes, nil
-			}
-			err = runAdministratorCommand(ctx, []string{"/usr/sbin/groupadd", "--system", infra.MVMUnixGroup})
-			if err == nil {
-				changes = append(changes, &model.HostStateChangeItem{
-					Setting: "group:" + infra.MVMUnixGroup, Mechanism: "groupadd", AppliedValue: infra.MVMUnixGroup,
-				})
-			}
-		} else {
-			if !groupExists {
-				return nil, errors.New("operator group disappeared")
-			}
-			if memberExists {
-				return changes, nil
-			}
-			err = runAdministratorCommand(ctx, []string{"/usr/sbin/usermod", "-aG", infra.MVMUnixGroup, operator.name})
-			if err == nil {
-				changes = append(changes, &model.HostStateChangeItem{
-					Setting: "group_member:" + operator.name, Mechanism: "usermod",
-					AppliedValue: operator.name + ":" + infra.MVMUnixGroup,
-				})
-			}
-		}
-		return changes, err
+	switch journal.Completed {
+	case 0:
+		return ensureAdministratorGroup(ctx, journal)
+	case 1:
+		return ensureAdministratorMembership(ctx, operator, journal)
 	case 2:
 		change, err := EnableIPForward(ctx)
-		if change != nil {
-			changes = append(changes, change)
-		}
-		return changes, err
+		return administratorChanges(change), err
 	case 3:
-		dir, err := openAdministratorDirectory(ctx, []string{"etc", "sysctl.d"}, -1)
-		if err != nil {
-			return nil, err
-		}
-		data, readErr := readAdministratorFile(dir, "mvmctl.conf", 0644)
-		if readErr != nil && !errors.Is(readErr, unix.ENOENT) {
-			return nil, errors.Join(readErr, dir.Close())
-		}
-		content := []byte("net.ipv4.ip_forward = 1\n")
-		if string(data) == string(content) {
-			return changes, dir.Close()
-		}
-		err = writeAdministratorFile(ctx, dir, "mvmctl.conf", content, 0644)
-		err = errors.Join(err, dir.Close())
-		if err == nil {
-			changes = append(changes, &model.HostStateChangeItem{
-				Setting: "sysctl_persist_file", Mechanism: "file_create", AppliedValue: infra.DefaultSysctlConfPath,
-			})
-		}
-		return changes, err
+		change, err := ensureAdministratorSysctl(ctx, journal, true)
+		return administratorChanges(change), err
 	case 4:
 		changes, _, err := NewService(nil).EnsureKVMModules(ctx, "", 0)
 		return changes, err
 	case 5:
-		changed, err := NewService(nil).ConfigureSudoers(ctx)
-		if changed {
-			changes = append(changes, &model.HostStateChangeItem{
-				Setting: "sudoers_dropin", Mechanism: "file_create", AppliedValue: infra.SudoersDropInPath(),
-			})
-		}
-		return changes, err
+		change, err := ensureAdministratorSudoers(ctx, journal)
+		return administratorChanges(change), err
 	default:
 		return nil, errors.New("unknown administrator mutation step")
 	}
+}
+
+func administratorChanges(change *model.HostStateChangeItem) []*model.HostStateChangeItem {
+	if change == nil {
+		return nil
+	}
+	return []*model.HostStateChangeItem{change}
+}
+
+func ensureAdministratorEffects(
+	ctx context.Context, journal *administratorJournal, result *AdministratorInitResult,
+) error {
+	change, err := ensureAdministratorSudoers(ctx, journal)
+	result.Changes = append(result.Changes, administratorChanges(change)...)
+	if err != nil {
+		return err
+	}
+	if _, err := ensureAdministratorSysctl(ctx, journal, false); err != nil {
+		return err
+	}
+	change, err = EnableIPForward(ctx)
+	result.Changes = append(result.Changes, administratorChanges(change)...)
+	if err != nil {
+		return err
+	}
+	forward, err := GetIPForwardStatus(ctx)
+	if err != nil || forward != "1" {
+		return errors.Join(err, errors.New("live IPv4 forwarding is disabled after setup"))
+	}
+	if !CheckKVMAccess() {
+		changes, _, err := NewService(nil).EnsureKVMModules(ctx, "", 0)
+		result.Changes = append(result.Changes, changes...)
+		if err != nil || !CheckKVMAccess() {
+			return errors.Join(err, errors.New("KVM is unavailable after setup"))
+		}
+	}
+	return nil
 }
 
 func runAdministratorCommand(ctx context.Context, argv []string) error {
@@ -325,25 +327,36 @@ func runAdministratorCommand(ctx context.Context, argv []string) error {
 	return nil
 }
 
-func guardAdministratorSudo(ctx context.Context) (returnErr error) {
+func guardAdministratorSudo(ctx context.Context) (present bool, returnErr error) {
 	dir, err := openAdministratorDirectory(ctx, []string{"etc", "sudoers.d"}, -1)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, dir.Close()) }()
 	data, err := readAdministratorFile(dir, "mvm", infra.SudoersPerm)
 	if errors.Is(err, unix.ENOENT) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	return validateSystemBinaryInstallSudoers(string(data))
+	if err := validateSystemBinaryInstallSudoers(string(data)); err != nil {
+		return false, err
+	}
+	if string(data) != GenerateSudoersContent(infra.MVMUnixGroup) {
+		return false, errs.New(errs.CodePrivilegeSudoers, "managed sudoers policy differs from the exact installed rule")
+	}
+	return true, nil
 }
 
 func administratorFailure(operation string, cause error) error {
-	return errs.WrapMsg(errs.CodeHostInitFailed, operation, cause,
-		errs.WithDetails(map[string]any{"journal_retained": true}))
+	details := map[string]any{"journal_retained": true}
+	if domain := errs.AsDomainError(cause); domain != nil {
+		for key, value := range domain.Details {
+			details[key] = value
+		}
+	}
+	return errs.WrapMsg(errs.CodeHostInitFailed, operation, cause, errs.WithDetails(details))
 }
 
 func administratorCloseError(primary, closeErr error) error {
