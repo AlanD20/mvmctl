@@ -73,30 +73,27 @@ or protected-storage layouts. Before replacing an older installation, stop/remov
 artifacts separately. Review the [administrator installation constraints](docs/REFERENCES.md#mvm-host) before
 cleanup: `host clean` and `host reset` are not a supported legacy-state removal procedure.
 
-### 1. Download a published v0.3.0 binary
+### 1. Install the v0.3.0 binary
 
-v0.3.0 is not released yet. Once published, obtain the `v0.3.0` artifact from [Releases](https://github.com/AlanD20/mvmctl/releases); do not use `releases/latest` while it may still point to an older installation contract. For current development, use the source-build path below in a disposable environment.
+The installer verifies the release checksum and installs the binary for your architecture.
 
 ```bash
-curl -fL -o ./mvm https://github.com/AlanD20/mvmctl/releases/download/v0.3.0/mvm
-chmod +x ./mvm
-sudo ./mvm host install-system
+curl -fsSL https://mvmctl.aland20.com/install.sh | bash -s -- --version 0.3.0
 sudo /usr/local/bin/mvm host init
-/usr/local/bin/mvm --help
+/usr/local/bin/mvm --version
 ```
 
-> `/usr/local/bin/mvm` is the single installed executable. It is root-owned; normal use is unprivileged. Keep a
-> downloaded candidate user-owned and use its `host install-system` command for future administrator-approved upgrades.
+> `/usr/local/bin/mvm` is root-owned. Run everyday commands from your operator account.
 
 ### 2. Build from source
 
 ```bash
-git clone --branch 0.3.0-release https://github.com/AlanD20/mvmctl
+git clone --branch v0.3.0 https://github.com/AlanD20/mvmctl
 cd mvmctl
-./scripts/build.sh release --version 0.3.0-rc.1
+./scripts/build.sh release --version 0.3.0 --output dist/mvm
 sudo ./dist/mvm host install-system
 sudo /usr/local/bin/mvm host init
-/usr/local/bin/mvm --help
+/usr/local/bin/mvm --version
 ```
 
 See [docs/REFERENCES.md](docs/REFERENCES.md) for the complete command reference with all flags, options, and selectors.
