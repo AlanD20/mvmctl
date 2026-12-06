@@ -237,7 +237,7 @@ func (op *Operation) HostStatusCheck(ctx context.Context) (*results.HostStatusCh
 	}, nil
 }
 
-// HostClean removes the caller's registered networks through the named API.
+// HostClean removes the caller's active network records through the named API.
 func (op *Operation) HostClean(ctx context.Context) ([]string, error) {
 	running, err := op.HostGetRunningVMs(ctx)
 	if err != nil {
@@ -252,7 +252,11 @@ func (op *Operation) HostClean(ctx context.Context) ([]string, error) {
 	}
 	summary := make([]string, 0, len(networks))
 	for _, network := range networks {
-		if err := op.NetworkRemove(ctx, inputs.NetworkInput{Identifiers: []string{network.ID}}, false); err != nil {
+		if network.DeletedAt != nil {
+			continue
+		}
+		selection := inputs.NetworkInput{ExactID: inputs.ExactResourceID(network.ID)}
+		if err := op.NetworkRemove(ctx, selection, false); err != nil {
 			return summary, errs.WrapMsg(errs.CodeHostCleanFailed, "remove registered network", err,
 				errs.WithDetails(map[string]any{"completed": summary, "network_id": network.ID}))
 		}
