@@ -124,6 +124,7 @@ func (op *Operation) relayVMExec(
 		defer cancel()
 		// CRITICAL: Audit failure cannot become a successful guest-visible terminal result.
 		if denial != nil {
+			// RecordDenial projects wire-admitted selectors into safe audit metadata before persisting.
 			denial.Duration = record.Duration
 			resultErr = errors.Join(resultErr, audit.RecordDenial(terminalCtx, *denial))
 		} else {

@@ -21,18 +21,18 @@ import (
 // The file handle is managed entirely by RotatingFileWriter; AuditLog only
 // writes formatted entries through the io.Writer interface.
 type AuditLog struct {
-	path   string
-	writer *rotating.RotatingFileWriter
+	path    string
+	writer  *rotating.RotatingFileWriter
+	openErr error
 }
 
 // NewAuditLog creates a new AuditLog writing to infra.GetAuditLogPath().
 // The underlying RotatingFileWriter is created at construction time (opening
-// the file immediately). If the file cannot be opened, the writer is nil and
-// Log/LogOperation silently succeed (no-op fallback).
+// the file immediately). Log and LogOperation return any initialization failure.
 func NewAuditLog(ctx context.Context) *AuditLog {
 	path := infra.GetAuditLogPath()
-	writer, _ := rotating.NewRotatingFileWriter(ctx, path)
-	return &AuditLog{path: path, writer: writer}
+	writer, err := rotating.NewRotatingFileWriter(ctx, path)
+	return &AuditLog{path: path, writer: writer, openErr: err}
 }
 
 // Path returns the audit log file path.
@@ -56,7 +56,7 @@ func detectUser() string {
 //	2024-01-15T10:30:00 UTC [2024-01-15T10:30:00Z] user=root op=...
 func (l *AuditLog) Log(entry string) error {
 	if l.writer == nil {
-		return nil // silent fallback if writer failed to open
+		return l.openErr
 	}
 	ts := time.Now().Format(time.RFC3339)
 	_, err := fmt.Fprintf(l.writer, "%s UTC [%s] %s\n", ts, ts, entry)
@@ -68,7 +68,7 @@ func (l *AuditLog) Log(entry string) error {
 // Format: {ts} UTC [{ts}] user={user} op={operation} [changes={k=v,...}] [context={...}]
 func (l *AuditLog) LogOperation(operation string, changes map[string]any, context string) error {
 	if l.writer == nil {
-		return nil // silent fallback if writer failed to open
+		return l.openErr
 	}
 	ts := time.Now().Format(time.RFC3339)
 	msg := fmt.Sprintf("%s UTC [%s] user=%s op=%s", ts, ts, detectUser(), operation)
