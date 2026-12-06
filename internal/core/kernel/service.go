@@ -374,7 +374,7 @@ func (s *Service) buildFromSource(ctx context.Context, cfg BuildConfig) (*Kernel
 	cacheMarker := filepath.Join(filepath.Dir(buildDir), fmt.Sprintf(KernelCacheMarker, cacheKey))
 	cachedKernelPath := filepath.Join(filepath.Dir(buildDir), fmt.Sprintf(KernelCachePath, cacheKey))
 
-	if tryCacheHit(cfg.OutputPath, cacheMarker, cachedKernelPath, cfg.UseCache) {
+	if cfg.UseCache && tryCacheHit(ctx, cfg.OutputPath, cacheMarker, cachedKernelPath, cacheKey) {
 		return &KernelPipelineResult{ConfigResult: nil, BuildResult: nil, Success: true}, nil
 	}
 
@@ -455,13 +455,10 @@ func (s *Service) buildFromSource(ctx context.Context, cfg BuildConfig) (*Kernel
 		}, err
 	}
 
-	// Cache output
 	if cfg.UseCache {
-		os.MkdirAll(filepath.Dir(cachedKernelPath), infra.DirPerm)
-		if err := infra.CopyPreservingMetadata(cfg.OutputPath, cachedKernelPath); err != nil {
+		if err := publishKernelBuildCache(ctx, cfg.OutputPath, cacheMarker, cachedKernelPath, cacheKey); err != nil {
 			slog.Debug("Failed to cache kernel build", "error", err)
 		}
-		os.WriteFile(cacheMarker, []byte(cacheKey), 0644)
 	}
 
 	// Cleanup build directory
@@ -1319,29 +1316,6 @@ func (s *Service) computeConfigHash(
 		}
 	}
 	return crypto.Truncate(hash, 16)
-}
-
-func tryCacheHit(outputPath, cacheMarker, cachedKernelPath string, useCache bool) bool {
-	if !useCache {
-		return false
-	}
-	if _, err := os.Stat(cacheMarker); err == nil {
-		if _, err := os.Stat(cachedKernelPath); err == nil {
-			infra.CopyPreservingMetadata(cachedKernelPath, outputPath)
-			os.Chmod(outputPath, 0755)
-			slog.Info("Using cached kernel build (config hash match)", "path", outputPath)
-			return true
-		}
-	}
-	if _, err := os.Stat(outputPath); err == nil {
-		if _, err := os.Stat(cacheMarker); err == nil {
-			slog.Debug("Using cached kernel (config hash match)", "path", outputPath)
-			return true
-		}
-		slog.Info("Kernel exists but config changed, rebuilding", "path", outputPath)
-		os.Remove(outputPath)
-	}
-	return false
 }
 
 // --- Import Kernel ---
