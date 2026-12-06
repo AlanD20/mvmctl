@@ -214,6 +214,31 @@ func TestNewConfigListCmd(t *testing.T) {
 // stale overrides in place or fail to revert misconfiguration.
 
 func TestNewConfigResetCmd(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"category_with_all", []string{"reset", "defaults.vm", "--all", "--force"}, "--all cannot be combined"},
+		{"key_with_all", []string{"reset", "defaults.vm", "vcpu_count", "-af"}, "--all cannot be combined"},
+		{"extra_operand", []string{"reset", "defaults.vm", "vcpu_count", "extra"}, "at most 2 arg"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetCalled := false
+			mock := &testutil.MockConfigAPI{
+				ConfigResetFunc: func(context.Context, string, string, bool) (int, error) {
+					resetCalled = true
+					return 0, nil
+				},
+			}
+			cmd := cli.NewConfigCmd(mock)
+			cmd.SetArgs(tt.args)
+			assert.ErrorContains(t, cmd.Execute(), tt.wantErr)
+			assert.False(t, resetCalled)
+		})
+	}
+
 	t.Run("reset_all_overrides_with_force", func(t *testing.T) {
 		mock := &testutil.MockConfigAPI{
 			ConfigResetFunc: func(_ context.Context, category, key string, allOverrides bool) (int, error) {
