@@ -345,9 +345,9 @@ Import an existing public key.
 Generate a new SSH keypair (ed25519, rsa, or ecdsa).
 .TP
 .BR key\ rm
-Remove an unused key registration and its cached public key.
-Private keys and original files outside the cache are preserved.
-VM references block removal even with \fB\-\-force\fR.
+Remove an unused key registration and its verified managed key files.
+Imported originals and explicitly selected output files are preserved.
+Changed files and VM references block removal even with \fB\-\-force\fR.
 .TP
 .BR key\ default
 Set one or more keys as defaults. Use \fB\-\-clear\fR without selectors to clear them.
