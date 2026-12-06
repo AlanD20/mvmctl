@@ -224,10 +224,7 @@ func (lease *GuestControlWorkerLease) StopVerified(ctx context.Context) (returnE
 	}
 	if !absent {
 		defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
-		if err := terminateProcessThroughPIDFD(ctx, fd); err != nil {
-			return err
-		}
-		if err := waitAndReapProcessThroughPIDFD(ctx, fd); err != nil {
+		if err := terminateAndReapProcessWithBudget(ctx, state.principal.VMID, "Guest Control worker", fd); err != nil {
 			return err
 		}
 	}

@@ -303,7 +303,7 @@ func TestLaunchAbortTransfersOriginalProcessAuthorityToCleanup(t *testing.T) {
 func TestCleanupWaitFailureRetainsLocksResourcesAndCleaningRecordForRetry(t *testing.T) {
 	t.Parallel()
 
-	authority, _ := newTestInstanceAuthority(t)
+	authority, root := newTestInstanceAuthority(t)
 	launch, err := registerTestLaunch(
 		t,
 		t.Context(),
@@ -317,9 +317,13 @@ func TestCleanupWaitFailureRetainsLocksResourcesAndCleaningRecordForRetry(t *tes
 	launch.state.processes.state.deps.pidfdAlive = func(context.Context, int) (bool, error) {
 		return !exited, nil
 	}
-	launch.state.processes.state.deps.waitReapPIDFD = func(context.Context, int) error {
+	launch.state.processes.state.deps.waitReapPIDFD = func(ctx context.Context, _ int) error {
 		waits++
 		if waits == 1 {
+			assert.NoError(t, ctx.Err())
+			deadline, bounded := ctx.Deadline()
+			assert.True(t, bounded)
+			assert.LessOrEqual(t, time.Until(deadline), processReapBudget)
 			return context.DeadlineExceeded
 		}
 		exited = true
@@ -328,11 +332,20 @@ func TestCleanupWaitFailureRetainsLocksResourcesAndCleaningRecordForRetry(t *tes
 
 	cleanup, err := launch.Abort(t.Context())
 	require.NoError(t, err)
-	first := cleanup.Complete(t.Context())
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	first := cleanup.removeLifecycleJailTree(canceled)
 	require.Error(t, first)
 	assert.ErrorIs(t, first, context.DeadlineExceeded)
 	assert.Equal(t, errs.ClassRetryable, errs.AsDomainError(first).Class)
-	assert.Equal(t, instanceLifecycleCleaning, cleanup.snapshot().lifecycle)
+	pending := cleanup.snapshot()
+	assert.Equal(t, instanceLifecycleCleaning, pending.lifecycle)
+	assert.Equal(t, launch.snapshot().record.launchGeneration, pending.launchGeneration)
+	raw, err := os.ReadFile(filepath.Join(root, "var/lib/mvmctl/instances/1000/"+testVMID+".json"))
+	require.NoError(t, err)
+	durable, err := decodeInstanceRecord(raw)
+	require.NoError(t, err)
+	assert.Empty(t, diffInstanceRecord(pending, durable))
 	assert.True(t, cleanup.state.vmLock.isActive())
 	assert.NotNil(t, cleanup.state.prepared)
 	assert.NotNil(t, cleanup.state.processes)

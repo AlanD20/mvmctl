@@ -25,15 +25,8 @@ func (lease *cleanupLease) removeLifecycleJailTree(ctx context.Context) error {
 	if err := verifyRecoveredNetworklessProcessNamespace(ctx, state); err != nil {
 		return err
 	}
-	if state.processes != nil {
-		if err := state.processes.terminateAndReap(ctx); err != nil {
-			return err
-		}
-	}
-	if state.recoveredProcesses != nil {
-		if err := state.recoveredProcesses.terminateAndReap(ctx); err != nil {
-			return err
-		}
+	if err := reapLifecycleProcesses(ctx, state); err != nil {
+		return err
 	}
 	// A failed absence admission must never authorize deleting a pre-existing tree.
 	// A retained handoff proves this operation passed the final fresh-tree check.
@@ -56,6 +49,22 @@ func (lease *cleanupLease) removeLifecycleJailTree(ctx context.Context) error {
 		}
 		state.topology = nil
 		state.networkNamespace = nil
+	}
+	return nil
+}
+
+// reapLifecycleProcesses bounds only termination and reaping, before any jail tree, topology, or runtime teardown.
+// CALLER MUST HOLD: state.mu and the VM cleanup lock.
+func reapLifecycleProcesses(ctx context.Context, state *cleanupLeaseState) error {
+	cleanupCtx, cancel := boundedProcessReapContext(ctx)
+	defer cancel()
+	if state.processes != nil {
+		if err := state.processes.terminateAndReap(cleanupCtx); err != nil {
+			return err
+		}
+	}
+	if state.recoveredProcesses != nil {
+		return state.recoveredProcesses.terminateAndReap(cleanupCtx)
 	}
 	return nil
 }

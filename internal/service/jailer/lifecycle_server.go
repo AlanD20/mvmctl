@@ -125,7 +125,10 @@ func (server *VMLifecycleServer) launch(
 			}
 			returnErr = appendInstanceOperationError(returnErr, message, cause)
 		}
-		appendCleanup("release unconsumed console source", releaseUnconsumedConsoleSource(cleanupCtx, consoleSource))
+		appendCleanup(
+			"release unconsumed console source",
+			releaseUnconsumedConsoleSource(cleanupCtx, request.VMID, consoleSource),
+		)
 		if console != nil {
 			appendCleanup("close parent console session", console.Release(cleanupCtx))
 		}
@@ -149,10 +152,12 @@ func (server *VMLifecycleServer) launch(
 			}
 			appendCleanup("enter failed launch cleanup", cleanupErr)
 			if cleanup != nil && cleanupErr == nil {
+				// Pending cleanup leaves the exact generation in cleaning. The short-lived root
+				// receiver drops its operation-local descriptors on exit so another call can recover it.
 				appendCleanup("clean failed launch", finishLifecycleCleanup(cleanupCtx, cleanup, false))
 			}
 			if launching == nil && active == nil && processes != nil {
-				reapErr := processes.terminateAndReap(cleanupCtx)
+				reapErr := processes.reapFailedLaunch(cleanupCtx)
 				appendCleanup("terminate unregistered launch child", reapErr)
 				unregisteredReaped = reapErr == nil
 			}

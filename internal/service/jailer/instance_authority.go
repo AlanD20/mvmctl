@@ -845,15 +845,8 @@ func releaseCleanupRuntimeResourcesLocked(ctx context.Context, state *cleanupLea
 	if state.topology != nil {
 		return instanceStateError(state.record.vmID, "retained network topology must complete lifecycle cleanup")
 	}
-	if state.processes != nil {
-		if err := state.processes.terminateAndReap(ctx); err != nil {
-			return err
-		}
-	}
-	if state.recoveredProcesses != nil {
-		if err := state.recoveredProcesses.terminateAndReap(ctx); err != nil {
-			return err
-		}
+	if err := reapLifecycleProcesses(ctx, state); err != nil {
+		return err
 	}
 	cleanupCtx := context.WithoutCancel(ctx)
 	if err := releaseCleanupManagedVMCgroupLocked(cleanupCtx, state); err != nil {

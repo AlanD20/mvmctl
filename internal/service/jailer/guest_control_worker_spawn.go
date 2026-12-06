@@ -40,7 +40,7 @@ func (lease *GuestControlWorkerLease) SpawnBlocked(
 	// A late descriptor/reinspection close failure still owns the child; never strand it.
 	defer func() {
 		if returnErr != nil && processOut != nil {
-			returnErr = errors.Join(returnErr, processOut.Release(context.WithoutCancel(ctx)))
+			returnErr = errors.Join(processOut.Release(context.WithoutCancel(ctx)), returnErr)
 			processOut = nil
 		}
 	}()
@@ -96,9 +96,8 @@ func (lease *GuestControlWorkerLease) SpawnBlocked(
 	defer func() {
 		if !accepted {
 			returnErr = errors.Join(
+				terminateAndReapProcessWithBudget(ctx, state.principal.VMID, "Guest Control worker", pidfd),
 				returnErr,
-				terminateProcessThroughPIDFD(context.WithoutCancel(ctx), pidfd),
-				waitAndReapProcessThroughPIDFD(context.WithoutCancel(ctx), pidfd),
 			)
 		}
 		returnErr = errors.Join(returnErr, unix.Close(pidfd))
@@ -164,9 +163,8 @@ func (process *GuestControlWorkerProcess) Start(ctx context.Context) (returnErr 
 		s.bootstrap = nil
 		if returnErr != nil {
 			returnErr = errors.Join(
+				terminateAndReapProcessWithBudget(ctx, s.principal.VMID, "Guest Control worker", s.pidfd),
 				returnErr,
-				terminateProcessThroughPIDFD(context.WithoutCancel(ctx), s.pidfd),
-				waitAndReapProcessThroughPIDFD(context.WithoutCancel(ctx), s.pidfd),
 			)
 		}
 	}()

@@ -213,11 +213,10 @@ func (process *GuestControlWorkerProcess) Release(ctx context.Context) error {
 	}
 	state.released = true
 	if state.bootstrap != nil {
+		closeErr := state.bootstrap.Close()
 		state.releaseErr = errors.Join(
-			state.releaseErr,
-			state.bootstrap.Close(),
-			terminateProcessThroughPIDFD(context.WithoutCancel(ctx), state.pidfd),
-			waitAndReapProcessThroughPIDFD(context.WithoutCancel(ctx), state.pidfd),
+			terminateAndReapProcessWithBudget(ctx, state.principal.VMID, "Guest Control worker", state.pidfd),
+			closeErr,
 		)
 		state.bootstrap = nil
 	}
