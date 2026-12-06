@@ -32,7 +32,7 @@ func GetWarmImagesDir(ctx context.Context) (string, error) {
 	if err := admitWarmTempRoot("/tmp", uid); err != nil {
 		return "", err
 	}
-	operatorDir := filepath.Join("/tmp", fmt.Sprintf("%s-%d", ProjectName, uid))
+	operatorDir := warmOperatorTempDir(uid)
 	if err := ensurePrivateWarmDirectory(ctx, operatorDir, uid, gid); err != nil {
 		return "", err
 	}
@@ -52,6 +52,25 @@ func ConfiguredWarmImagesDir(imagesDir string) (string, bool) {
 		return filepath.Join(override, "ready"), true
 	}
 	return "", false
+}
+
+// WarmImagesCleanupLocation locates the pool without creating any directories.
+// The caller may resolve mount boundaries while locating the anchor, then must
+// stay on its mount while opening the returned relative path.
+func WarmImagesCleanupLocation(cacheDir string, uid int) (anchor, relative string) {
+	imagesDir := filepath.Join(cacheDir, "images")
+	if path, configured := ConfiguredWarmImagesDir(imagesDir); configured {
+		if filepath.Dir(path) == imagesDir {
+			return cacheDir, filepath.Join("images", filepath.Base(path))
+		}
+		return filepath.Dir(path), filepath.Base(path)
+	}
+	operatorDir := warmOperatorTempDir(uid)
+	return filepath.Dir(operatorDir), filepath.Join(filepath.Base(operatorDir), "ready")
+}
+
+func warmOperatorTempDir(uid int) string {
+	return filepath.Join("/tmp", fmt.Sprintf("%s-%d", ProjectName, uid))
 }
 
 func admitWarmTempRoot(path string, uid int) error {
