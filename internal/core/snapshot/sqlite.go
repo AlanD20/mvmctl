@@ -7,6 +7,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 )
 
@@ -33,7 +34,13 @@ func (r *sqliteRepo) Get(ctx context.Context, id string) (*model.SnapshotItem, e
 
 func (r *sqliteRepo) FindByPrefix(ctx context.Context, prefix string) ([]*model.SnapshotItem, error) {
 	var rows []*model.SnapshotItem
-	if err := sqlx.SelectContext(ctx, r.db, &rows, snapshotBaseQuery+" WHERE id LIKE ?", prefix+"%"); err != nil {
+	if err := sqlx.SelectContext(
+		ctx,
+		r.db,
+		&rows,
+		snapshotBaseQuery+" WHERE id LIKE ? ESCAPE '!'",
+		db.LikePrefix(prefix),
+	); err != nil {
 		return nil, fmt.Errorf("find snapshot by prefix: %w", err)
 	}
 	return rows, nil
