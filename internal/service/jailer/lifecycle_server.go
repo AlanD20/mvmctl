@@ -508,7 +508,9 @@ func finishVMRetirement(ctx context.Context, locked *lockedInstance, caller inst
 	if err := firewall.ForgetVMLabels(ctx, caller.uid, locked.record.vmID); err != nil {
 		return err
 	}
-	record := locked.record
-	record.retirement = instanceRetirementComplete
+	record, err := completeInstanceRetirement(locked.record)
+	if err != nil {
+		return err
+	}
 	return locked.directories.writeRecord(ctx, record)
 }

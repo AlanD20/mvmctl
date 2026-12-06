@@ -125,6 +125,11 @@ func readStoppedVMDeviceRecord(
 			archive.Source.LaunchGeneration != archive.LaunchGeneration {
 			return nil, instanceStateError(record.vmID, "stopped device source differs from archive binding")
 		}
+		if archive.LaunchGeneration == record.launchGeneration {
+			if err := record.requireRelease(archive.Source.releaseIdentity()); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return &archive, nil
 }

@@ -135,7 +135,8 @@ func schemaSevenCanonicalJSON() map[string]string {
 			`","network_placement":"managed","lifecycle":"cleaning","retirement":"none","launch_generation":1,"cleanup_generation":1,"launch":` + launchPresent +
 			`,"active":` + active + `}`,
 		"cleaned": `{"schema_version":7,"owner_uid":1000,"vm_id":"` + testVMID +
-			`","network_placement":"managed","lifecycle":"cleaned","retirement":"none","launch_generation":1,"cleanup_generation":1}`,
+			`","network_placement":"managed","lifecycle":"cleaned","retirement":"none","launch_generation":1,"cleanup_generation":1,"stopped_release":{"version":"1.16.0","architecture":"x86_64",` +
+			`"firecracker_sha256":"` + testReleaseHash + `","jailer_sha256":"` + testJailerHash + `"}}`,
 	}
 }
 
@@ -170,7 +171,7 @@ func schemaSevenProofRecords() map[string]instanceRecord {
 		"cleaned": {
 			schemaVersion: 7, retirement: instanceRetirementNone, ownerUID: 1000, vmID: testVMID,
 			networkPlacement: model.VMNetworkPlacementManaged, lifecycle: instanceLifecycleCleaned,
-			launchGeneration: 1, cleanupGeneration: 1,
+			launchGeneration: 1, cleanupGeneration: 1, stoppedRelease: launchAbsent.release,
 		},
 	}
 }
