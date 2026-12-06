@@ -3,6 +3,7 @@ package image
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -45,28 +46,118 @@ func (s *Service) RemoveImageFiles(ctx context.Context, image *model.ImageItem) 
 	if err != nil {
 		return errs.WrapMsg(errs.CodeImageError, "resolve managed image directory", err)
 	}
-	warmDir, err := infra.GetWarmImagesDir(ctx)
+	imagesDir := filepath.Join(cacheDir, "images")
+	imagesFD, err := openImageRemovalDirectory(ctx, imagesDir)
 	if err != nil {
-		return errs.WrapMsg(errs.CodeImageError, "resolve warm-image pool", err)
+		return errs.WrapMsg(errs.CodeImageError, "open managed image directory", err)
 	}
-	warmPath := warmImagePath(warmDir, image.ID, image.FSType)
-	release, err := infra.AcquireExclusiveFileLock(warmPath + ".lock")
+	defer unix.Close(imagesFD)
+
+	warmDir, configured := infra.ConfiguredWarmImagesDir(imagesDir)
+	if !configured {
+		warmDir, err = infra.GetWarmImagesDir(ctx)
+		if err != nil {
+			return errs.WrapMsg(errs.CodeImageError, "resolve private warm-image pool", err)
+		}
+	}
+	var warmFD int
+	if filepath.Dir(warmDir) == imagesDir {
+		warmFD, err = openImageRemovalChild(ctx, imagesFD, filepath.Base(warmDir))
+	} else {
+		warmFD, err = openImageRemovalDirectory(ctx, warmDir)
+	}
 	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "open warm-image pool", err)
+	}
+	defer unix.Close(warmFD)
+
+	warmName := filepath.Base(warmImagePath(warmDir, image.ID, image.FSType))
+	lockName := warmName + ".lock"
+	const lockFlags = unix.O_RDWR | unix.O_CREAT | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+	lockFD, err := unix.Openat(warmFD, lockName, lockFlags, 0644)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "open warm-image lock", err)
+	}
+	// Closing releases the flock. Keep its file so waiters share the same inode.
+	defer unix.Close(lockFD)
+	var lockStat unix.Stat_t
+	if err := unix.Fstat(lockFD, &lockStat); err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "inspect warm-image lock", err)
+	}
+	if lockStat.Mode&unix.S_IFMT != unix.S_IFREG {
+		return errs.New(errs.CodeImageError, "Warm-image lock must be a regular file")
+	}
+	if err := unix.Flock(lockFD, unix.LOCK_EX); err != nil {
 		return errs.WrapMsg(errs.CodeImageError, "lock warm image for removal", err)
 	}
-	// Keep the lock file so all waiters continue to share the same inode.
-	defer release()
 
-	imagesDir := filepath.Join(cacheDir, "images")
-	paths := []string{warmPath + ".tmp", warmPath, filepath.Join(imagesDir, image.ID+"."+CompressionFormat)}
-	for _, ext := range infra.SupportedImageExtensions {
-		paths = append(paths, filepath.Join(imagesDir, image.ID+ext))
+	if err := removeImageLeaves(ctx, warmFD, warmDir, []string{warmName + ".tmp", warmName}); err != nil {
+		return err
 	}
-	for _, path := range paths {
+	names := []string{image.ID + "." + CompressionFormat}
+	for _, ext := range infra.SupportedImageExtensions {
+		names = append(names, image.ID+ext)
+	}
+	return removeImageLeaves(ctx, imagesFD, imagesDir, names)
+}
+
+// Walk from the filesystem root and resolve each component without following links.
+func openImageRemovalDirectory(ctx context.Context, path string) (int, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return -1, err
+	}
+	fd, err := unix.Open("/", imageDirectoryFlags, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, name := range strings.Split(strings.TrimPrefix(absolute, "/"), "/") {
+		next, err := openImageRemovalChild(ctx, fd, name)
+		unix.Close(fd)
+		if err != nil {
+			return -1, fmt.Errorf("open directory %q at %q: %w", name, absolute, err)
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+const imageDirectoryFlags = unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+
+func openImageRemovalChild(ctx context.Context, parent int, name string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	child, err := unix.Openat(parent, name, imageDirectoryFlags, 0)
+	if !errors.Is(err, unix.ENOENT) {
+		return child, err
+	}
+	err = unix.Mkdirat(parent, name, uint32(infra.CacheDirPerm))
+	created := err == nil
+	if !created && !errors.Is(err, unix.EEXIST) {
+		return -1, err
+	}
+	child, err = unix.Openat(parent, name, imageDirectoryFlags, 0)
+	if err != nil {
+		return -1, err
+	}
+	uid, gid, sudo := infra.GetRealUserIDs()
+	if created && sudo {
+		if err := unix.Fchownat(child, "", uid, gid, unix.AT_EMPTY_PATH); err != nil {
+			unix.Close(child)
+			return -1, err
+		}
+	}
+	return child, nil
+}
+
+func removeImageLeaves(ctx context.Context, fd int, directory string, names []string) error {
+	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := unix.Unlink(path); err != nil {
+		path := filepath.Join(directory, name)
+		if err := unix.Unlinkat(fd, name, 0); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}

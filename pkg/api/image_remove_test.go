@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -89,7 +90,7 @@ func TestImageRemoveRetainsSnapshotImageAndRetriesUnlinkFailure(t *testing.T) {
 	}
 	before, err := os.Stat(warmLock)
 	require.NoError(t, err)
-	checkFiles := func(paths []string) {
+	checkFiles := func(t *testing.T, paths []string) {
 		t.Helper()
 		for _, path := range paths {
 			data, err := os.ReadFile(path)
@@ -116,13 +117,13 @@ func TestImageRemoveRetainsSnapshotImageAndRetriesUnlinkFailure(t *testing.T) {
 		ID: "retained-snapshot", ImageID: id, SourceVMID: "removed-source",
 	}))
 	input := inputs.ImageInput{Identifiers: []string{id}}
-	remove := func(force bool) errs.OperationResult {
+	remove := func(t *testing.T, force bool) errs.OperationResult {
 		t.Helper()
 		result := op.ImageRemove(ctx, input, force)
 		require.Len(t, result.Items, 1)
 		return result.Items[0]
 	}
-	checkImage := func() {
+	checkImage := func(t *testing.T) {
 		t.Helper()
 		stored, err := imageRepo.Get(ctx, id)
 		require.NoError(t, err)
@@ -130,39 +131,74 @@ func TestImageRemoveRetainsSnapshotImageAndRetriesUnlinkFailure(t *testing.T) {
 	}
 
 	for _, force := range []bool{false, true} {
-		result := remove(force)
+		result := remove(t, force)
 		assert.Equal(t, "error", result.Status)
 		assert.Equal(t, "image.in_use", result.Code)
 		assert.Contains(t, result.Message, "1 snapshot(s)")
 	}
-	checkImage()
-	checkFiles(present)
+	checkImage(t)
+	checkFiles(t, present)
 
 	lookupErr := errors.New("snapshot lookup failed")
 	op.Repos.Snapshot = failedSnapshotImageLookup{err: lookupErr}
-	result := remove(true)
+	result := remove(t, true)
 	assert.Equal(t, "error", result.Status)
 	assert.Equal(t, string(errs.CodeDatabaseError), result.Code)
 	assert.ErrorIs(t, result.Exception, lookupErr)
-	checkImage()
-	checkFiles(present)
+	checkImage(t)
+	checkFiles(t, present)
 	op.Repos.Snapshot = snapshotRepo
 
 	require.NoError(t, snapshotRepo.Delete(ctx, "retained-snapshot"))
+	t.Run("symlinked cold directory", func(t *testing.T) {
+		redirected := filepath.Join(cache, "redirected-images")
+		require.NoError(t, os.Rename(imagesDir, redirected))
+		require.NoError(t, os.Symlink(redirected, imagesDir))
+		t.Cleanup(func() {
+			require.NoError(t, os.Remove(imagesDir))
+			require.NoError(t, os.Rename(redirected, imagesDir))
+		})
+
+		result := remove(t, true)
+		assert.Equal(t, "error", result.Status)
+		assert.Equal(t, string(errs.CodeImageError), result.Code)
+		assert.ErrorIs(t, result.Exception, syscall.ENOTDIR)
+		checkImage(t)
+		checkFiles(t, present)
+	})
+	t.Run("symlink ancestor of configured warm directory", func(t *testing.T) {
+		outside := t.TempDir()
+		redirect := filepath.Join(cache, "redirected-temp")
+		require.NoError(t, os.Symlink(outside, redirect))
+		t.Setenv("MVM_WARM_POOL", "")
+		t.Setenv("MVM_TEMP_DIR", filepath.Join(redirect, "nested"))
+		outsideWarm := filepath.Join(outside, "nested", "ready", id+".ext4")
+		require.NoError(t, os.MkdirAll(filepath.Dir(outsideWarm), 0700))
+		require.NoError(t, os.WriteFile(outsideWarm, []byte(outsideWarm), 0600))
+
+		result := remove(t, true)
+		assert.Equal(t, "error", result.Status)
+		assert.Equal(t, string(errs.CodeImageError), result.Code)
+		assert.ErrorIs(t, result.Exception, syscall.ENOTDIR)
+		checkImage(t)
+		checkFiles(t, append(present, outsideWarm))
+		_, err := os.Lstat(outsideWarm + ".lock")
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
 	require.NoError(t, os.Mkdir(warmTmp, 0700))
-	result = remove(true)
+	result = remove(t, true)
 	assert.Equal(t, "error", result.Status)
 	assert.Equal(t, string(errs.CodeImageError), result.Code)
 	var unlinkErr *os.PathError
 	require.ErrorAs(t, result.Exception, &unlinkErr)
 	assert.Equal(t, "unlink", unlinkErr.Op)
 	assert.Equal(t, warmTmp, unlinkErr.Path)
-	checkImage()
-	checkFiles(present)
+	checkImage(t)
+	checkFiles(t, present)
 
 	require.NoError(t, os.Remove(warmTmp))
 	require.NoError(t, os.WriteFile(warmTmp, []byte("interrupted warm copy"), 0600))
-	result = remove(true)
+	result = remove(t, true)
 	assert.Equal(t, "success", result.Status)
 	assert.Equal(t, "image.removed", result.Code)
 	stored, err := imageRepo.Get(ctx, id)
@@ -172,7 +208,7 @@ func TestImageRemoveRetainsSnapshotImageAndRetriesUnlinkFailure(t *testing.T) {
 		_, err := os.Lstat(path)
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	}
-	checkFiles(untouched)
+	checkFiles(t, untouched)
 	after, err := os.Stat(warmLock)
 	require.NoError(t, err)
 	assert.True(t, os.SameFile(before, after))
