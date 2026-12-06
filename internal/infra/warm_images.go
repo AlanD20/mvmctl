@@ -43,6 +43,17 @@ func GetWarmImagesDir(ctx context.Context) (string, error) {
 	return ready, nil
 }
 
+// ConfiguredWarmImagesDir returns the disk or temporary override path without creating it.
+func ConfiguredWarmImagesDir(imagesDir string) (string, bool) {
+	if pool, _ := EnvGet("WARM_POOL"); pool == "disk" {
+		return filepath.Join(imagesDir, "ready"), true
+	}
+	if override, _ := EnvGet("TEMP_DIR"); override != "" {
+		return filepath.Join(override, "ready"), true
+	}
+	return "", false
+}
+
 func admitWarmTempRoot(path string, uid int) error {
 	info, err := os.Lstat(path)
 	if err != nil {
