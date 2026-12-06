@@ -8,9 +8,22 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/api"
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
 )
+
+func TestLabelsAliasResolvesBothCommandGroups(t *testing.T) {
+	previous := opRef
+	t.Cleanup(func() { opRef = previous })
+	root := NewRootCmd(&api.Operation{})
+	for _, path := range [][]string{{"vm"}, {"policy", "traffic"}} {
+		cmd, args, err := root.Find(append(path, "lbs"))
+		require.NoError(t, err)
+		assert.Empty(t, args)
+		assert.Equal(t, "labels", cmd.Name())
+	}
+}
 
 type recordingVMLabelsAPI struct {
 	update *inputs.VMLabelUpdateInput
