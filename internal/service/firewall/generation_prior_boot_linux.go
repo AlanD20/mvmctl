@@ -27,11 +27,49 @@ func retirePriorBootGeneration(
 	ctx context.Context, kernel *kernelObservationNamespaceLease, store *generationRecordStore,
 	binding generationRecordBinding, previous generationRecord, previousEvidence generationRecordFileEvidence,
 ) (generationRecord, generationRecordFileEvidence, error) {
-	if err := validateGenerationRecord(previous); err != nil {
+	plan, err := inspectPriorBootRetirement(ctx, kernel, store, binding, previous)
+	if err != nil {
 		return generationRecord{}, generationRecordFileEvidence{}, err
 	}
+	if plan.publishIntent {
+		if _, _, err := store.writeIntent(ctx, plan.raw, plan.evidence, plan.reset); err != nil {
+			return generationRecord{}, generationRecordFileEvidence{}, err
+		}
+	}
+	// CRITICAL: Recheck both tables immediately before rebinding the durable record to this boot.
+	// A crash after the journal rename resumes only from its exact old-record transition evidence.
+	if err := verifyExactCommittedGeneration(ctx, kernel, plan.empty); err != nil {
+		return generationRecord{}, generationRecordFileEvidence{}, err
+	}
+	current, err := newCommittedGenerationRecord(binding, generationRecordIdentityFromCompiled(plan.empty))
+	if err != nil {
+		return generationRecord{}, generationRecordFileEvidence{}, err
+	}
+	proof, err := store.replace(ctx, previous, previousEvidence, current)
+	if err != nil {
+		return generationRecord{}, proof, err
+	}
+	return current, proof, nil
+}
+
+// Prior-boot admission can inspect the same dormant projection without rebinding anything.
+type priorBootRetirementPlan struct {
+	empty         compiledGeneration
+	reset         intentJournal
+	raw           []byte
+	evidence      generationRecordFileEvidence
+	publishIntent bool
+}
+
+func inspectPriorBootRetirement(
+	ctx context.Context, kernel *kernelObservationNamespaceLease, store *generationRecordStore,
+	binding generationRecordBinding, previous generationRecord,
+) (priorBootRetirementPlan, error) {
+	if err := validateGenerationRecord(previous); err != nil {
+		return priorBootRetirementPlan{}, err
+	}
 	if previous.binding.bootID == binding.bootID {
-		return generationRecord{}, generationRecordFileEvidence{}, generationAuthorityError(
+		return priorBootRetirementPlan{}, generationAuthorityError(
 			"same-boot firewall authority cannot be reset",
 			nil,
 			nil,
@@ -39,17 +77,17 @@ func retirePriorBootGeneration(
 	}
 	empty, err := compileGeneration(generationIntent{})
 	if err != nil {
-		return generationRecord{}, generationRecordFileEvidence{}, err
+		return priorBootRetirementPlan{}, err
 	}
 	if err := verifyExactCommittedGeneration(ctx, kernel, empty); err != nil {
-		return generationRecord{}, generationRecordFileEvidence{}, err
+		return priorBootRetirementPlan{}, err
 	}
 	journal, raw, evidence, found, err := store.readIntent(ctx)
 	if err != nil {
-		return generationRecord{}, generationRecordFileEvidence{}, err
+		return priorBootRetirementPlan{}, err
 	}
 	if !found {
-		return generationRecord{}, generationRecordFileEvidence{}, generationAuthorityError(
+		return priorBootRetirementPlan{}, generationAuthorityError(
 			"prior-boot firewall intent journal is missing",
 			nil,
 			nil,
@@ -69,14 +107,14 @@ func retirePriorBootGeneration(
 	case journal.PriorBoot != nil:
 		prior = *journal.PriorBoot
 		if !generationRecordsEqual(generationRecordFromWire(prior.Record), previous) {
-			return generationRecord{}, generationRecordFileEvidence{}, generationAuthorityError(
+			return priorBootRetirementPlan{}, generationAuthorityError(
 				"prior-boot firewall transition record differs",
 				nil,
 				nil,
 			)
 		}
 	default:
-		return generationRecord{}, generationRecordFileEvidence{}, generationAuthorityError(
+		return priorBootRetirementPlan{}, generationAuthorityError(
 			"prior-boot firewall intent binding differs",
 			nil,
 			nil,
@@ -84,17 +122,17 @@ func retirePriorBootGeneration(
 	}
 	logical, err := selectPriorBootIntent(previous, prior.Before, prior.Target)
 	if err != nil {
-		return generationRecord{}, generationRecordFileEvidence{}, err
+		return priorBootRetirementPlan{}, err
 	}
 	dormant := cloneIntent(logical)
 	dormant.Endpoints = nil
 	dormant.ActiveNetworks = nil
 	projection, err := dormant.compile()
 	if err != nil {
-		return generationRecord{}, generationRecordFileEvidence{}, err
+		return priorBootRetirementPlan{}, err
 	}
 	if generationRecordIdentityFromCompiled(projection) != generationRecordIdentityFromCompiled(empty) {
-		return generationRecord{}, generationRecordFileEvidence{}, generationAuthorityError(
+		return priorBootRetirementPlan{}, generationAuthorityError(
 			"prior-boot firewall intent retains active kernel projection",
 			nil,
 			nil,
@@ -109,39 +147,24 @@ func retirePriorBootGeneration(
 			device: journal.HostNamespace.Device, inode: journal.HostNamespace.Inode,
 		}}
 		if err := validateGenerationRecordBinding(journalBinding); err != nil {
-			return generationRecord{}, generationRecordFileEvidence{}, err
+			return priorBootRetirementPlan{}, err
 		}
 		expectedReset := reset
 		expectedReset.BootID = journal.BootID
 		expectedReset.HostNamespace = journal.HostNamespace
 		canonical, encodeErr := json.Marshal(expectedReset)
 		if encodeErr != nil || !bytes.Equal(raw, canonical) {
-			return generationRecord{}, generationRecordFileEvidence{}, generationAuthorityError(
+			return priorBootRetirementPlan{}, generationAuthorityError(
 				"prior-boot firewall transition intent differs",
 				encodeErr,
 				nil,
 			)
 		}
 	}
-	if journal.BootID != binding.bootID || journal.HostNamespace != currentNamespace {
-		if _, _, err := store.writeIntent(ctx, raw, evidence, reset); err != nil {
-			return generationRecord{}, generationRecordFileEvidence{}, err
-		}
-	}
-	// CRITICAL: Recheck both tables immediately before rebinding the durable record to this boot.
-	// A crash after the journal rename resumes only from its exact old-record transition evidence.
-	if err := verifyExactCommittedGeneration(ctx, kernel, empty); err != nil {
-		return generationRecord{}, generationRecordFileEvidence{}, err
-	}
-	current, err := newCommittedGenerationRecord(binding, generationRecordIdentityFromCompiled(empty))
-	if err != nil {
-		return generationRecord{}, generationRecordFileEvidence{}, err
-	}
-	proof, err := store.replace(ctx, previous, previousEvidence, current)
-	if err != nil {
-		return generationRecord{}, proof, err
-	}
-	return current, proof, nil
+	return priorBootRetirementPlan{
+		empty: empty, reset: reset, raw: raw, evidence: evidence,
+		publishIntent: journal.BootID != binding.bootID || journal.HostNamespace != currentNamespace,
+	}, nil
 }
 
 func selectPriorBootIntent(record generationRecord, beforeIntent, targetIntent Intent) (Intent, error) {

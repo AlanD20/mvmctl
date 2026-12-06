@@ -104,6 +104,46 @@ func TestPersistentGenerationAuthorityAdmitsExactApplyingRecord(t *testing.T) {
 	}
 }
 
+func TestNetworkRemovalFirewallAdmissionRequiresCommittedCurrentRecord(t *testing.T) {
+	binding := testGenerationRecordBinding()
+	committed := testCommittedGenerationRecord(t)
+	applying := testApplyingGenerationRecord(t, committed)
+	priorBoot := committed
+	priorBoot.binding.bootID = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+
+	tests := []struct {
+		name   string
+		record generationRecord
+		found  bool
+		admit  bool
+	}{
+		{name: "committed", record: committed, found: true, admit: true},
+		{name: "applying", record: applying, found: true},
+		{name: "prior boot", record: priorBoot, found: true},
+		{name: "missing"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			authority, _, store := testPersistentGenerationAuthority(tt.record, tt.found)
+			network := &fakeGenerationNetworkAuthority{identity: binding.namespace}
+			lease, err := authority.acquire(t.Context(), network, true)
+			if !tt.admit {
+				require.Error(t, err)
+				require.Nil(t, lease)
+				require.Zero(t, store.replaceCalls.Load())
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, lease.Release(context.Background())) })
+			got, err := lease.admittedRecord()
+			require.NoError(t, err)
+			if diff := cmp.Diff(committed, got, generationRecordCmpOptions...); diff != "" {
+				t.Fatalf("committed admission (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestPersistentGenerationLeaseReplacesFromExactAdmittedRecordAndEvidence(t *testing.T) {
 	t.Parallel()
 

@@ -68,6 +68,26 @@ func (service *Service) HasFloatingIPs(ctx context.Context, networkID string) (b
 	return len(page.Items) != 0, nil
 }
 
+// invalidateRetiredFloatingIPs uses only exact root-observed tombstones to repair local policy projection.
+func (service *Service) invalidateRetiredFloatingIPs(ctx context.Context, networkID string) error {
+	request := networkservice.FloatingIPListRequest{NetworkID: networkID, Retired: true}
+	for {
+		page, err := service.floating.ListFloatingIPs(ctx, request)
+		if err != nil {
+			return err
+		}
+		for _, record := range page.Items {
+			if err := service.trafficRepo.InvalidateByFloatingIP(ctx, record.ID); err != nil {
+				return err
+			}
+		}
+		if page.NextID == "" {
+			return nil
+		}
+		request.AfterID = page.NextID
+	}
+}
+
 // RemoveFloatingIP retires the exact generation the caller observed.
 func (service *Service) RemoveFloatingIP(
 	ctx context.Context,

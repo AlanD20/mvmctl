@@ -16,13 +16,45 @@ import (
 // Snapshot publication must hold that slot until its immutable capture record is durable.
 func requireReleaseSnapshotReferencesAbsent(
 	ctx context.Context, policy instanceAuthorityPolicy, release releaseIdentity,
-) (returnErr error) {
+) error {
 	if err := validateReleaseIdentityValue(release); err != nil {
 		return instanceValidationError(err.Error())
 	}
+	return requireProtectedSnapshotReferencesAbsent(ctx, policy, protectedSnapshotDependency{release: release})
+}
+
+// RequireNoNetworkSnapshotReferences proves absence of the authenticated owner's exact network
+// across protected snapshot stores. The caller retains network admission and has proved no VM
+// endpoint or reservation can serve as a source of a new capture.
+func (server *VMSnapshotServer) RequireNoNetworkSnapshotReferences(
+	ctx context.Context, ownerUID uint32, networkID string,
+) error {
+	return requireNetworkSnapshotReferencesAbsent(ctx, server.instances.policy, ownerUID, networkID)
+}
+
+func requireNetworkSnapshotReferencesAbsent(
+	ctx context.Context, policy instanceAuthorityPolicy, ownerUID uint32, networkID string,
+) error {
+	if ownerUID == 0 || ownerUID == math.MaxUint32 || !isCanonicalManagedResourceID(networkID, 64) {
+		return instanceValidationError("protected snapshot network dependency requires exact owner and network identity")
+	}
+	return requireProtectedSnapshotReferencesAbsent(ctx, policy, protectedSnapshotDependency{
+		ownerUID: ownerUID, networkID: networkID,
+	})
+}
+
+type protectedSnapshotDependency struct {
+	ownerUID  uint32
+	networkID string
+	release   releaseIdentity
+}
+
+func requireProtectedSnapshotReferencesAbsent(
+	ctx context.Context, policy instanceAuthorityPolicy, dependency protectedSnapshotDependency,
+) (returnErr error) {
 	root, err := unix.Open(policy.rootPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return managedVMResourceAtomicError("open release snapshot inventory root", err)
+		return managedVMResourceAtomicError("open protected snapshot inventory root", err)
 	}
 	retained := []int{root}
 	defer func() { returnErr = errors.Join(returnErr, closeProtectedFDs(retained)) }()
@@ -57,21 +89,29 @@ func requireReleaseSnapshotReferencesAbsent(
 		return err
 	}
 	retained = append(retained, inventory)
-	owners, err := protectedCleanupNames(ctx, inventory)
-	if err != nil {
-		return err
+	var owners []string
+	if dependency.ownerUID == 0 {
+		owners, err = protectedCleanupNames(ctx, inventory)
+		if err != nil {
+			return err
+		}
+	} else {
+		owners = []string{strconv.FormatUint(uint64(dependency.ownerUID), 10)}
 	}
 	cachePolicy := managedCachePolicy{rootPath: policy.rootPath, trustedUID: policy.expectedUID}
 	for _, name := range owners {
 		uid, err := strconv.ParseUint(name, 10, 32)
 		if err != nil || uid == 0 || uid == math.MaxUint32 || strconv.FormatUint(uid, 10) != name {
-			return managedVMResourceValidationError("release snapshot inventory contains an unknown owner")
+			return managedVMResourceValidationError("protected snapshot inventory contains an unknown owner")
 		}
 		owner, err := openProtectedDirectory(ctx, inventory, name, false, true)
+		if dependency.ownerUID != 0 && errors.Is(err, unix.ENOENT) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		inventoryErr := requireOwnerReleaseSnapshotReferencesAbsent(ctx, cachePolicy, owner, uint32(uid), release)
+		inventoryErr := requireOwnerProtectedSnapshotReferencesAbsent(ctx, cachePolicy, owner, uint32(uid), dependency)
 		if err := errors.Join(inventoryErr, unix.Close(owner)); err != nil {
 			return err
 		}
@@ -79,8 +119,8 @@ func requireReleaseSnapshotReferencesAbsent(
 	return nil
 }
 
-func requireOwnerReleaseSnapshotReferencesAbsent(
-	ctx context.Context, policy managedCachePolicy, owner int, ownerUID uint32, release releaseIdentity,
+func requireOwnerProtectedSnapshotReferencesAbsent(
+	ctx context.Context, policy managedCachePolicy, owner int, ownerUID uint32, dependency protectedSnapshotDependency,
 ) error {
 	names, err := protectedCleanupNames(ctx, owner)
 	if err != nil {
@@ -93,13 +133,13 @@ func requireOwnerReleaseSnapshotReferencesAbsent(
 		var cache managedCacheIdentity
 		_, err := fmt.Sscanf(name, "%d-%d-%d", &cache.deviceMajor, &cache.deviceMinor, &cache.inode)
 		if err != nil || cache.inode == 0 || protectedCacheKey(cache) != name {
-			return managedVMResourceValidationError("release snapshot inventory contains an unknown cache anchor")
+			return managedVMResourceValidationError("protected snapshot inventory contains an unknown cache anchor")
 		}
 		anchor, err := openProtectedDirectory(ctx, owner, name, false, true)
 		if err != nil {
 			return err
 		}
-		inventoryErr := requireCacheReleaseSnapshotReferencesAbsent(ctx, policy, anchor, ownerUID, cache, release)
+		inventoryErr := requireCacheProtectedSnapshotReferencesAbsent(ctx, policy, anchor, ownerUID, cache, dependency)
 		if err := errors.Join(inventoryErr, unix.Close(anchor)); err != nil {
 			return err
 		}
@@ -107,9 +147,9 @@ func requireOwnerReleaseSnapshotReferencesAbsent(
 	return nil
 }
 
-func requireCacheReleaseSnapshotReferencesAbsent(
+func requireCacheProtectedSnapshotReferencesAbsent(
 	ctx context.Context, policy managedCachePolicy, anchor int, ownerUID uint32, identity managedCacheIdentity,
-	release releaseIdentity,
+	dependency protectedSnapshotDependency,
 ) (returnErr error) {
 	var record protectedBackingAnchor
 	err := readProtectedRecord(ctx, anchor, "store.json", &record)
@@ -121,11 +161,11 @@ func requireCacheReleaseSnapshotReferencesAbsent(
 	}
 	if record.Owner != ownerUID || record.OwnerGID == 0 || record.OwnerGID == math.MaxUint32 ||
 		record.Cache != protectedCacheIdentity(identity) {
-		return managedVMResourceValidationError("release snapshot inventory anchor conflicts with recorded identity")
+		return managedVMResourceValidationError("protected snapshot inventory anchor conflicts with recorded identity")
 	}
 	if record.Retirement != nil {
 		if record.Retirement.Phase != "removed" {
-			return managedVMResourceValidationError("release snapshot inventory cache retirement is incomplete")
+			return managedVMResourceValidationError("protected snapshot inventory cache retirement is incomplete")
 		}
 		if _, err := parseManagedCacheLocator(record.Locator); err != nil {
 			return err
@@ -153,7 +193,7 @@ func requireCacheReleaseSnapshotReferencesAbsent(
 		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.Release(context.WithoutCancel(ctx))) }()
-	return requireReleaseSnapshotStoreReferencesAbsent(ctx, store, ownerUID, release)
+	return requireProtectedSnapshotStoreReferencesAbsent(ctx, store, ownerUID, dependency)
 }
 
 func requireUninitializedSnapshotAnchor(ctx context.Context, anchor int) error {
@@ -179,7 +219,7 @@ func requireUninitializedSnapshotAnchor(ctx context.Context, anchor int) error {
 			}
 		default:
 			// In particular, store.json.next and snapshot-locks may indicate interrupted publication.
-			return managedVMResourceValidationError("uninitialized release snapshot anchor retains authority state")
+			return managedVMResourceValidationError("uninitialized protected snapshot anchor retains authority state")
 		}
 	}
 	return nil
@@ -193,7 +233,7 @@ func requireUninitializedSnapshotBackingKind(ctx context.Context, kind, idLength
 	for _, id := range ids {
 		if !isCanonicalManagedResourceID(id, idLength) {
 			return managedVMResourceValidationError(
-				"uninitialized release snapshot anchor has unknown backing metadata",
+				"uninitialized protected snapshot anchor has unknown backing metadata",
 			)
 		}
 		metadata, err := openProtectedDirectory(ctx, kind, id, false, true)
@@ -206,7 +246,7 @@ func requireUninitializedSnapshotBackingKind(ctx context.Context, kind, idLength
 				readErr = validateUninitializedSnapshotLock(ctx, metadata, "lock")
 			} else {
 				readErr = managedVMResourceValidationError(
-					"uninitialized release snapshot anchor retains backing authority",
+					"uninitialized protected snapshot anchor retains backing authority",
 				)
 			}
 		}
@@ -227,13 +267,13 @@ func validateUninitializedSnapshotLock(ctx context.Context, directory int, name 
 		return err
 	}
 	if stat.Mode != unix.S_IFREG|0600 || stat.Size != 0 {
-		return managedVMResourceValidationError("uninitialized release snapshot anchor lock is invalid")
+		return managedVMResourceValidationError("uninitialized protected snapshot anchor lock is invalid")
 	}
 	return nil
 }
 
-func requireReleaseSnapshotStoreReferencesAbsent(
-	ctx context.Context, store *protectedSnapshotStoreLease, ownerUID uint32, release releaseIdentity,
+func requireProtectedSnapshotStoreReferencesAbsent(
+	ctx context.Context, store *protectedSnapshotStoreLease, ownerUID uint32, dependency protectedSnapshotDependency,
 ) error {
 	names, err := protectedCleanupNames(ctx, store.fd)
 	if err != nil {
@@ -241,7 +281,7 @@ func requireReleaseSnapshotStoreReferencesAbsent(
 	}
 	for _, name := range names {
 		if !isCanonicalManagedResourceID(name, 64) {
-			return managedVMResourceValidationError("release snapshot inventory contains an unknown entry")
+			return managedVMResourceValidationError("protected snapshot inventory contains an unknown entry")
 		}
 		entry, err := lockSnapshotStoreEntry(ctx, store, name, false)
 		if errors.Is(err, unix.ENOENT) {
@@ -254,7 +294,17 @@ func requireReleaseSnapshotStoreReferencesAbsent(
 		if err := errors.Join(recordErr, entry.Release(context.WithoutCancel(ctx))); err != nil {
 			return err
 		}
-		if record.Source.releaseIdentity() == release {
+		if dependency.networkID != "" {
+			if record.Source.NetworkID == dependency.networkID {
+				return errs.New(
+					errs.CodeNetworkRemoveFailed,
+					"network is referenced by root snapshot authority",
+					errs.WithClass(errs.ClassConflict),
+				)
+			}
+			continue
+		}
+		if record.Source.releaseIdentity() == dependency.release {
 			return errs.New(
 				errs.CodeVMStateInvalid,
 				"release is referenced by root snapshot authority",

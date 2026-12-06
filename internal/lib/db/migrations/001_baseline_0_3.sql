@@ -412,6 +412,10 @@ CREATE INDEX idx_network_host_traffic_source ON network_host_traffic_policies(so
 
 
 -- Root reservation identity; no local floating-IP ownership projection.
+CREATE TABLE retired_floating_ip_projections (
+    resource_id TEXT PRIMARY KEY NOT NULL CHECK(length(resource_id) = 32 AND resource_id NOT GLOB '*[^0-9a-f]*')
+);
+
 CREATE TABLE vm_floating_ip_traffic_policies (
     id TEXT PRIMARY KEY CHECK(length(id) = 64 AND id NOT GLOB '*[^0-9a-f]*'),
     source_vm_id TEXT NOT NULL,

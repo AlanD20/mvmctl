@@ -8,6 +8,16 @@ import (
 // RemoveFloatingIP removes only a freshly fenced exact root resource and its destination grants.
 // The network owner retains its immutable root retirement record; this method never authorizes timeout replay.
 func (lease *MutationLease) RemoveFloatingIP(ctx context.Context, binding FloatingIPBinding) error {
+	return lease.removeFloatingIP(ctx, binding, false)
+}
+
+// RemoveDormantNetworkFloatingIP removes admitted ownerless history during prior-boot network retirement.
+// The closed operation accepts already absent authority and refuses active networks.
+func (lease *MutationLease) RemoveDormantNetworkFloatingIP(ctx context.Context, binding FloatingIPBinding) error {
+	return lease.removeFloatingIP(ctx, binding, true)
+}
+
+func (lease *MutationLease) removeFloatingIP(ctx context.Context, binding FloatingIPBinding, dormant bool) error {
 	if lease == nil || lease.state == nil {
 		return generationAuthorityError("floating-IP removal authority is unavailable", nil, nil)
 	}
@@ -16,6 +26,17 @@ func (lease *MutationLease) RemoveFloatingIP(ctx context.Context, binding Floati
 	defer state.mu.Unlock()
 	if err := state.ready(ctx); err != nil {
 		return err
+	}
+	if dormant {
+		if binding.NetworkID != state.binding.NetworkID || binding.OwnerUID != state.binding.OwnerUID ||
+			slices.Contains(state.intent.ActiveNetworks, binding.NetworkID) {
+			return generationAuthorityError("dormant floating-IP retirement scope differs", nil, nil)
+		}
+		if !slices.ContainsFunc(state.intent.FloatingIPs, func(resource FloatingIPBinding) bool {
+			return resource.ID == binding.ID
+		}) {
+			return nil
+		}
 	}
 	observed, err := state.network.kernel.observeGeneration(ctx)
 	if err != nil {
@@ -39,9 +60,8 @@ func (state *mutationLeaseState) floatingIPRemovalIntent(
 	if _, err := state.floatingIPFlowAddress(binding.ID, binding.Generation, observed); err != nil {
 		return Intent{}, err
 	}
-	target := cloneIntent(state.intent)
 	found := false
-	for _, resource := range target.FloatingIPs {
+	for _, resource := range state.intent.FloatingIPs {
 		if resource.ID == binding.ID {
 			if resource != binding {
 				return Intent{}, generationAuthorityError("floating-IP removal binding changed", nil, nil)
@@ -52,18 +72,23 @@ func (state *mutationLeaseState) floatingIPRemovalIntent(
 	if !found {
 		return Intent{}, generationAuthorityError("floating-IP removal resource is missing", nil, nil)
 	}
+	return floatingIPRemovalTarget(state.intent, binding.ID), nil
+}
+
+func floatingIPRemovalTarget(intent Intent, id string) Intent {
+	target := cloneIntent(intent)
 	target.FloatingIPs = slices.DeleteFunc(target.FloatingIPs, func(resource FloatingIPBinding) bool {
-		return resource.ID == binding.ID
+		return resource.ID == id
 	})
 	target.VMFloatingIPGrants = slices.DeleteFunc(target.VMFloatingIPGrants, func(grant VMFloatingIPTrafficGrant) bool {
-		return grant.DestinationFloatingIPID == binding.ID
+		return grant.DestinationFloatingIPID == id
 	})
 	target.NetworkFloatingIPGrants = slices.DeleteFunc(
 		target.NetworkFloatingIPGrants, func(grant NetworkFloatingIPTrafficGrant) bool {
-			return grant.DestinationFloatingIPID == binding.ID
+			return grant.DestinationFloatingIPID == id
 		},
 	)
-	return target, nil
+	return target
 }
 
 func requireFloatingIPVMOwnerAbsent(intent Intent, vmID string) error {

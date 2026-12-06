@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"mvmctl/internal/lib/privilegedwire"
+	"mvmctl/internal/service/jailer"
 	"mvmctl/internal/service/network"
 )
 
@@ -57,7 +58,8 @@ func handleRemoveManagedNetwork(
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	result, err := network.NewManagedNetworkServer().RemoveManagedNetwork(ctx, caller.uid, request.Body)
+	server := network.NewManagedNetworkRemovalServer(jailer.NewVMSnapshotServer())
+	result, err := server.RemoveManagedNetwork(ctx, caller.uid, request.Body)
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}

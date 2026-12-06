@@ -11,6 +11,7 @@ import (
 type FloatingIPListRequest struct {
 	NetworkID string `json:"network_id"`
 	AfterID   string `json:"after_id"`
+	Retired   bool   `json:"retired"`
 }
 
 // FloatingIPPage fits the fixed privileged response bound without limiting resource count.
@@ -59,13 +60,13 @@ func (server *FloatingIPServer) ListFloatingIPs(
 	if err != nil {
 		return FloatingIPPage{}, err
 	}
-	return floatingIPRecordPage(records, request.AfterID), nil
+	return floatingIPRecordPage(records, request.AfterID, request.Retired), nil
 }
 
-func floatingIPRecordPage(records []floatingIPRecord, afterID string) FloatingIPPage {
+func floatingIPRecordPage(records []floatingIPRecord, afterID string, retired bool) FloatingIPPage {
 	page := FloatingIPPage{Items: make([]FloatingIPResult, 0, min(len(records), floatingIPPageSize))}
 	for _, record := range records {
-		if record.Retired || record.ID <= afterID {
+		if record.Retired != retired || record.ID <= afterID {
 			continue
 		}
 		if len(page.Items) == floatingIPPageSize {

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNetworkRemovalAdmissionRejectsDurableReferences(t *testing.T) {
@@ -41,4 +42,30 @@ func TestNetworkRemovalAdmissionRejectsDurableReferences(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
+}
+
+func TestNetworkRemovalRetryRejectsUnrelatedApplyingIntent(t *testing.T) {
+	before := secondaryDurableIntent()
+	before.Endpoints, before.Reservations = nil, nil
+	network := before.Networks[0]
+	before.FloatingIPs[0] = ownerlessFloatingLease(before.FloatingIPs[0])
+	binding := before.FloatingIPs[0]
+	target := cloneIntent(before)
+	target.FloatingIPs = nil
+	state := mutationLeaseState{
+		intent: before, binding: EndpointBinding{OwnerUID: network.OwnerUID, NetworkID: network.NetworkID},
+		pendingRemoval: &intentJournal{Before: before, Target: target},
+	}
+
+	require.NoError(t, state.verifyCascadeFloatingIPBindings(network, []FloatingIPBinding{binding}))
+	require.NoError(t, state.verifyPendingNetworkRemoval(network, []FloatingIPBinding{binding}))
+	require.Error(t, state.verifyCascadeFloatingIPBindings(network, nil))
+	require.Error(t, state.verifyPendingNetworkRemoval(network, nil))
+
+	rebound := binding
+	rebound.Generation++
+	require.Error(t, state.verifyCascadeFloatingIPBindings(network, []FloatingIPBinding{rebound}))
+	target.Networks[0].Masquerade = !target.Networks[0].Masquerade
+	state.pendingRemoval.Target = target
+	require.Error(t, state.verifyPendingNetworkRemoval(network, []FloatingIPBinding{binding}))
 }

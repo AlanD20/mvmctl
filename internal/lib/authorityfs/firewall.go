@@ -16,14 +16,15 @@ type Firewall struct {
 
 type firewallState struct {
 	// mu guards the authority descriptor and every lifecycle field below.
-	mu         sync.RWMutex
-	deps       dependencies
-	policy     policy
-	authority  int
-	retained   []int
-	active     bool
-	released   bool
-	releaseErr error
+	mu           sync.RWMutex
+	deps         dependencies
+	policy       policy
+	authority    int
+	retained     []int
+	active       bool
+	existingOnly bool
+	released     bool
+	releaseErr   error
 }
 
 // OpenFirewall opens or creates the fixed root-owned firewall authority tree.
@@ -31,15 +32,26 @@ func OpenFirewall(ctx context.Context) (*Firewall, error) {
 	return openFirewallWithPolicy(ctx, realDependencies(), productionPolicy())
 }
 
+// OpenExistingFirewall pins the firewall authority without creating or repairing the tree or lock.
+func OpenExistingFirewall(ctx context.Context) (*Firewall, error) {
+	return openFirewallWithPolicyMode(ctx, realDependencies(), productionPolicy(), false)
+}
+
 func openFirewallWithPolicy(
 	ctx context.Context,
 	deps dependencies,
 	policy policy,
+) (*Firewall, error) {
+	return openFirewallWithPolicyMode(ctx, deps, policy, true)
+}
+
+func openFirewallWithPolicyMode(
+	ctx context.Context, deps dependencies, policy policy, create bool,
 ) (_ *Firewall, returnErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("authorityfs: open firewall authority: %w", err)
 	}
-	root, err := openAuthorityRoot(ctx, deps, policy)
+	root, err := openAuthorityRootMode(ctx, deps, policy, create)
 	if err != nil {
 		return nil, fmt.Errorf("authorityfs: open firewall authority: %w", err)
 	}
@@ -54,7 +66,7 @@ func openFirewallWithPolicy(
 	}()
 
 	return &Firewall{state: &firewallState{
-		deps: deps, policy: policy, authority: root.authority, retained: retained, active: true,
+		deps: deps, policy: policy, authority: root.authority, retained: retained, active: true, existingOnly: !create,
 	}}, nil
 }
 
@@ -69,7 +81,9 @@ func (authority *Firewall) Acquire(ctx context.Context) (*Lock, error) {
 	if !state.active {
 		return nil, fmt.Errorf("authorityfs: firewall authority is released")
 	}
-	return acquireLock(ctx, state.deps, state.policy, state.authority, firewallLockName, "firewall")
+	return acquireLockMode(
+		ctx, state.deps, state.policy, state.authority, firewallLockName, "firewall", !state.existingOnly,
+	)
 }
 
 // Release closes the descriptors owned by the firewall capability. An acquired lock remains valid.

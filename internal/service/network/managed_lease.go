@@ -81,6 +81,15 @@ func (locker managedNetworkLocker) LockNetwork(ctx context.Context, key networkK
 	if record.schemaVersion != managedNetworkSchemaVersion || record.configuration == nil {
 		return nil, networkAuthorityCorruptError("network requires canonical schema-2 authority; recreate it", nil)
 	}
+	if !locker.cleanup {
+		retirement, err := readManagedNetworkRetirement(ctx, lease.store, record)
+		if err != nil {
+			return nil, err
+		}
+		if retirement != nil {
+			return nil, pendingManagedNetworkRetirement(key.networkID)
+		}
+	}
 	bootID, err := readCurrentBootID(ctx)
 	if err != nil {
 		return nil, err
