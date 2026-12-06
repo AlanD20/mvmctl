@@ -52,8 +52,11 @@ operations calls the compatible system installation and fails closed on a privil
 System installation is selected by the exact `host install-system` command before `app.Initialize()`, Cobra, signal
 setup, user configuration, the user database, cache resolution, logging configuration, or service construction. The
 bootstrap route clears the inherited environment, installs only fixed root-safe values, and then atomically copies the
-running image to `/usr/local/bin/mvm`. Flags and extra arguments are rejected inside the same reserved route and cannot
-fall through to the ordinary CLI.
+running image to `/usr/local/bin/mvm`. Installation takes no flags or extra arguments.
+
+A minimal Cobra command tree serves administrator help before `app.Initialize()`. It shares command definitions for
+`host init`, `host reset`, and `host install-system` with the ordinary command tree used for help and discovery.
+`mvm help host ACTION` and `mvm host ACTION --help` render the same usage for these actions and exit.
 
 The installer cannot prove whether an already-root process reached it through password-authenticated administrator sudo
 or an unintended passwordless rule. It therefore inspects the project-managed sudoers drop-in before touching the

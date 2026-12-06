@@ -50,6 +50,7 @@ func newKeyListCmd(keyAPI api.KeyAPI, configAPI api.ConfigAPI) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
+		Args:    cobra.NoArgs,
 		Short:   "List all SSH keys.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			keys, err := keyAPI.KeyListAll(cmd.Context())
@@ -81,7 +82,7 @@ func newKeyCreateCmd(keyAPI api.KeyAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:   "create [name]",
+		Use:   "create <name>",
 		Short: "Generate a new SSH keypair",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -144,7 +145,7 @@ func newKeyImportCmd(keyAPI api.KeyAPI) *cobra.Command {
 	var setDefault bool
 
 	cmd := &cobra.Command{
-		Use:   "import [name] [path]",
+		Use:   "import <name> <path>",
 		Short: "Import an existing public key to the cache",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -178,7 +179,7 @@ func newKeyRemoveCmd(keyAPI api.KeyAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "rm [selectors]...",
+		Use:               "rm <selector>...",
 		Aliases:           []string{"remove", "delete", "del"},
 		Short:             "Remove one or more SSH keys",
 		Args:              cobra.ArbitraryArgs,
@@ -219,7 +220,7 @@ func newKeyRemoveCmd(keyAPI api.KeyAPI) *cobra.Command {
 func newKeyInspectCmd(keyAPI api.KeyAPI) *cobra.Command {
 
 	cmd := &cobra.Command{
-		Use:               "inspect [selector]",
+		Use:               "inspect <selector>",
 		Short:             "Inspect an SSH key",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeKeyNames,
@@ -254,7 +255,7 @@ func newKeyExportCmd(keyAPI api.KeyAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "export [selector] [path]",
+		Use:               "export <selector> <path>",
 		Short:             "Export a keypair to a directory",
 		Args:              cobra.ExactArgs(2),
 		ValidArgsFunction: completeKeyThenDir,
@@ -294,9 +295,17 @@ func newKeyDefaultCmd(keyAPI api.KeyAPI) *cobra.Command {
 	var clear bool
 
 	cmd := &cobra.Command{
-		Use:               "default [selectors]...",
-		Short:             "Set default SSH keys, or clear with --clear",
-		Args:              cobra.ArbitraryArgs,
+		Use:   "default <selector>... | --clear",
+		Short: "Set default SSH keys, or clear with --clear",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if clear {
+				if len(args) > 0 {
+					return fmt.Errorf("--clear cannot be used with key selectors")
+				}
+				return nil
+			}
+			return cobra.MinimumNArgs(1)(cmd, args)
+		},
 		ValidArgsFunction: completeKeyNames,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if clear {
@@ -305,10 +314,6 @@ func newKeyDefaultCmd(keyAPI api.KeyAPI) *cobra.Command {
 				}
 				common.Cli.Success("Cleared: all default keys")
 				return nil
-			}
-
-			if len(args) == 0 {
-				return fmt.Errorf("usage error")
 			}
 
 			// Single API call with ALL names.

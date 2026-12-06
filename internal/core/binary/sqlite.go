@@ -10,6 +10,7 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 )
 
@@ -37,12 +38,12 @@ func (r *sqliteRepo) FindByPrefix(
 	architecture string,
 	includeDeleted ...bool,
 ) ([]*model.BinaryItem, error) {
-	query := `SELECT * FROM binaries WHERE id LIKE ? AND architecture = ?`
+	query := `SELECT * FROM binaries WHERE id LIKE ? ESCAPE '!' AND architecture = ?`
 	if len(includeDeleted) == 0 || !includeDeleted[0] {
 		query += ` AND deleted_at IS NULL`
 	}
 	var items []*model.BinaryItem
-	return items, r.db.SelectContext(ctx, &items, query, prefix+"%", architecture)
+	return items, r.db.SelectContext(ctx, &items, query, db.LikePrefix(prefix), architecture)
 }
 
 func (r *sqliteRepo) ListAll(ctx context.Context, architecture string) ([]*model.BinaryItem, error) {

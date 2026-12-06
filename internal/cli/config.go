@@ -106,9 +106,12 @@ func newConfigResetCmd(configAPI api.ConfigAPI) *cobra.Command {
 		Use:               "reset [category] [key]",
 		ValidArgsFunction: completeConfigGet,
 		Short:             "Reset a config value to its default.",
-		Args:              cobra.ArbitraryArgs,
+		Args:              cobra.MaximumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if allOverrides {
+				if len(args) != 0 {
+					return fmt.Errorf("--all cannot be combined with a category or key")
+				}
 				if !force {
 					confirmed, pErr := common.Cli.PromptConfirm(cmd.Context(), "Reset all overrides globally?", false)
 					if pErr != nil {

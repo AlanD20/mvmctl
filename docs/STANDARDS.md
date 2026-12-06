@@ -296,6 +296,31 @@ One file per domain: `internal/cli/vm.go` has all VM subcommands (create, start,
 - Every `remove` subcommand: `rm` (Use) + `remove, delete, del` (Aliases).
 - Domain aliases: `net` → `network`, `img` → `image`, `vol` → `volume`.
 
+### Command operands and flags
+
+- Put a command's fixed subject in a positional operand. A resource name or
+  selector occupies the same position in sibling commands. Use additional
+  positionals for fixed roles such as the source and destination of a copy.
+- Resolve each operand through its resource domain, including secondary
+  operands such as the VM selected by a volume command. Keep precedence local
+  to that domain. Fall through only on a missing match and report ambiguity.
+  Keep exact-ID requirements where authority or recovery depends on them.
+- Use flags for filters, scope, optional settings, and explicit modes. When
+  an operation needs alternative endpoint types, use named flags for those
+  roles consistently. Traffic rules, for example, distinguish a VM, network,
+  or label selector.
+- Give each input one canonical spelling. When a command accepts two forms,
+  reject conflicts before any effects and document which form to use.
+- Use `<operand>` for required values, `[operand]` for optional values, and
+  `...` for repeated operands. Name distinct roles in help, such as
+  `<vm> <volume>`. Set Cobra's argument validator to match the declared
+  arity and reject unused arguments, including on list commands.
+- Validate incompatible mode flags and operands before any API call. A
+  mistyped operand must never expand the scope of a mutation.
+- Use one Cobra definition for a command's arguments, flags, and help.
+  Administrator commands may use an early entry point to keep host effects
+  outside ordinary application initialization.
+
 ### Table output
 - Always render table headers, even when empty. No "No X found" early returns.
 - Empty table body is the correct output.

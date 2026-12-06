@@ -54,7 +54,7 @@ func newSnapshotCreateCmd(snapshotAPI api.SnapshotAPI) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:               "create [vm-selector]",
+		Use:               "create <vm-selector>",
 		Short:             "Snapshot a running VM.",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeVMNames,
@@ -109,6 +109,7 @@ func newSnapshotListCmd(snapshotAPI api.SnapshotAPI) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
+		Args:    cobra.NoArgs,
 		Short:   "List all snapshots.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return common.HandleErrors(func() error {
@@ -132,7 +133,7 @@ func newSnapshotListCmd(snapshotAPI api.SnapshotAPI) *cobra.Command {
 func newSnapshotInspectCmd(snapshotAPI api.SnapshotAPI) *cobra.Command {
 
 	cmd := &cobra.Command{
-		Use:               "inspect [selector]",
+		Use:               "inspect <selector>",
 		Short:             "Show details of a single snapshot.",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSnapshotIDs,
@@ -166,7 +167,7 @@ func newSnapshotRestoreCmd(snapshotAPI api.SnapshotAPI) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:               "restore [selector] [name]",
+		Use:               "restore <selector> <name>",
 		Short:             "Restore a VM from a snapshot.",
 		Args:              cobra.ExactArgs(2),
 		ValidArgsFunction: completeSnapshotThenName,
@@ -227,7 +228,7 @@ func newSnapshotRemoveCmd(snapshotAPI api.SnapshotAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "rm [selector ...]",
+		Use:               "rm <selector>...",
 		Aliases:           []string{"remove", "delete", "del"},
 		Short:             "Remove snapshots.",
 		Long:              "Remove one or more snapshots by name or ID prefix.",

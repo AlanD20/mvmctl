@@ -2,12 +2,10 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"os"
 
 	"mvmctl/internal/app"
-	"mvmctl/internal/cli/common"
 	"mvmctl/internal/service/jailer"
 	"mvmctl/internal/service/privileged"
 )
@@ -18,7 +16,7 @@ type entrypoints struct {
 	launchChild        func(context.Context, []string) error
 	privileged         func(context.Context, []string) error
 	systemInstall      func(context.Context, []string) error
-	hostAdministrator  func(context.Context, app.HostAdministratorOptions) (*app.HostAdministratorResult, error)
+	hostAdministrator  func(context.Context, string, string, bool) (*app.HostAdministratorResult, error)
 	normal             func() int
 }
 
@@ -67,6 +65,9 @@ func run(ctx context.Context, args []string, entries entrypoints) int {
 		}
 		return 0
 	}
+	if hostAdministratorHelp(args) {
+		return runHostAdministrator(ctx, args, entries.hostAdministrator, os.Stdout)
+	}
 	if app.IsHostInstallSystemBinaryInvocation(args) {
 		if err := entries.systemInstall(ctx, args); err != nil {
 			slog.Error("system binary installation failed", "error", err)
@@ -75,54 +76,7 @@ func run(ctx context.Context, args []string, entries entrypoints) int {
 		return 0
 	}
 	if app.IsHostAdministratorInvocation(args) {
-		return runHostAdministrator(ctx, args, entries.hostAdministrator)
+		return runHostAdministrator(ctx, args, entries.hostAdministrator, os.Stdout)
 	}
 	return entries.normal()
-}
-
-func runHostAdministrator(
-	ctx context.Context,
-	args []string,
-	entry func(context.Context, app.HostAdministratorOptions) (*app.HostAdministratorResult, error),
-) int {
-	options, err := app.ParseHostAdministrator(args)
-	common.BeginOutput(options.JSON)
-	if err == nil && options.Help {
-		if common.RecordResult(struct {
-			Text string `json:"text"`
-		}{Text: options.Usage}) {
-			if common.FinishOutput(os.Stdout, nil) != nil {
-				return 1
-			}
-		} else if _, err := fmt.Fprint(os.Stdout, options.Usage); err != nil {
-			return 1
-		}
-		return 0
-	}
-	var result *app.HostAdministratorResult
-	if err == nil {
-		result, err = entry(ctx, options)
-	}
-	if common.StructuredOutput() {
-		if result != nil && err != nil {
-			common.RecordPartialResult(result)
-		} else {
-			common.RecordResult(result)
-		}
-		if common.FinishOutput(os.Stdout, err) != nil {
-			return 1
-		}
-		return 0
-	}
-	if err != nil {
-		if common.HandleErrors(func() error { return err })() != nil {
-			return 1
-		}
-		return 0
-	}
-	common.Cli.Success("host administration completed")
-	if result != nil && result.UserAddedToGroup {
-		common.Cli.Info("log out and back in to activate mvm group membership")
-	}
-	return 0
 }

@@ -349,7 +349,8 @@ Default behavior prunes all items EXCEPT:
 - Default kernel and kernels used by VMs
 - Default Firecracker binary version
 
-Use --all to remove everything including protected items.
+With a resource, --all includes protected items of that type. Omit the
+resource with --all to prune all resource types.
 
 Examples:
   mvm cache prune vm                     # Prune non-running VMs
@@ -361,11 +362,16 @@ Examples:
   mvm cache prune --all --force          # Prune all without confirmation`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var resource string
-			if len(args) > 0 {
-				resource = args[0]
+			if len(args) == 0 {
+				if allResources {
+					return pruneAll(cacheAPI, cmd, dryRun, force)
+				}
+				common.Cli.Error("No resource specified. Use --all to prune all resource types.")
+				common.Cli.Info("Valid resources: vm, network, image, kernel, binary, misc")
+				return fmt.Errorf("no resource specified")
 			}
 
+			resource := args[0]
 			switch resource {
 			case "vm":
 				return pruneResource(cacheAPI, cmd, "vm", dryRun, allResources, force)
@@ -379,29 +385,16 @@ Examples:
 				return pruneResource(cacheAPI, cmd, "binary", dryRun, allResources, force)
 			case "misc":
 				return pruneMisc(cacheAPI, cmd, dryRun, force)
-			case "":
-				if allResources {
-					return pruneAll(cacheAPI, cmd, dryRun, force)
-				}
-				common.Cli.Error("No resource specified. Use --all to prune all resource types.")
-				common.Cli.Info("Valid resources: vm, network, image, kernel, binary, misc")
-				common.Cli.Info("Or use: mvm cache prune --all  # Prune all types")
-				return fmt.Errorf("no resource specified")
 			default:
-				// Unknown resource with --all should prune all resources.
-				if allResources {
-					return pruneAll(cacheAPI, cmd, dryRun, force)
-				}
-				common.Cli.Error(fmt.Sprintf("Unknown resource: %s", resource))
+				common.Cli.Error(fmt.Sprintf("Unknown resource: %q", resource))
 				common.Cli.Info("Valid resources: vm, network, image, kernel, binary, misc")
-				common.Cli.Info("Or use: mvm cache prune --all  # Prune all types including protected")
-				return fmt.Errorf("unknown resource: %s", resource)
+				return fmt.Errorf("unknown resource: %q", resource)
 			}
 		},
 	}
 
 	cmd.Flags().BoolVarP(&allResources, "all", "a", false,
-		"Remove ALL items including running VMs, default network, protected assets.")
+		"Include protected items (all resource types if no resource is supplied)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false,
 		"Show what would be removed without actually removing")
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Skip confirmation prompts")
