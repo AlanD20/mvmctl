@@ -24,6 +24,8 @@ func TestPublishVMLabelMetadataPreservesRevisionAndForgetsAfterRetirement(t *tes
 	record := mustCommittedGenerationRecord(t, binding, generationRecordIdentityFromCompiled(compiled))
 	recordEvidence, err := store.create(ctx, record)
 	require.NoError(t, err)
+	_, _, err = store.writeIntent(ctx, nil, generationRecordFileEvidence{}, initialIntentJournal(binding))
+	require.NoError(t, err)
 	vmID := strings.Repeat("a", 32)
 	labels, observedRevision, err := readCommittedVMLabels(ctx, store, 1000, vmID)
 	require.NoError(t, err)

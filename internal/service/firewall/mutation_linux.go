@@ -184,30 +184,8 @@ func (state *mutationLeaseState) loadIntent(ctx context.Context, committedOnly b
 	if err != nil {
 		return err
 	}
-	if committedOnly && !found {
-		return generationAuthorityError("network removal requires the committed firewall intent journal", nil, nil)
-	}
 	if !found {
-		empty, err := compileGeneration(generationIntent{})
-		if err != nil {
-			return err
-		}
-		if record.lifecycle != generationRecordCommitted ||
-			record.committed != generationRecordIdentityFromCompiled(empty) {
-			return generationAuthorityError("nonempty firewall generation has no root intent journal", nil, nil)
-		}
-		if err := verifyExactCommittedGeneration(ctx, state.network.kernel, empty); err != nil {
-			return err
-		}
-		journal = intentJournal{
-			SchemaVersion: intentJournalSchema,
-			BootID:        record.binding.bootID,
-			HostNamespace: state.binding.HostNamespace,
-		}
-		raw, evidence, err = state.store.writeIntent(ctx, nil, generationRecordFileEvidence{}, journal)
-		if err != nil {
-			return err
-		}
+		return generationAuthorityError("firewall generation has no root intent journal", nil, nil)
 	}
 	if journal.BootID != record.binding.bootID || journal.HostNamespace != state.binding.HostNamespace {
 		return generationAuthorityError("firewall intent journal boot or namespace differs", nil, nil)
@@ -222,6 +200,9 @@ func (state *mutationLeaseState) loadIntent(ctx context.Context, committedOnly b
 	}
 	switch record.lifecycle {
 	case generationRecordApplying:
+		if err := state.store.sealIntent(ctx, raw, evidence); err != nil {
+			return err
+		}
 		if err := state.persistent.applyCompiledGeneration(ctx, state.network.kernel, before, target); err != nil {
 			return err
 		}

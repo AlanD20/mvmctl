@@ -32,6 +32,7 @@ type generationPersistentLease interface {
 }
 
 type generationAuthorityStore interface {
+	sealGenerationRecord(context.Context, generationRecord, generationRecordFileEvidence) error
 	read(context.Context) (generationRecord, generationRecordFileEvidence, bool, error)
 	replace(
 		context.Context,
@@ -224,6 +225,17 @@ func (authority *persistentGenerationAuthority) acquireWithRetirement(
 	}
 	if err := admitGenerationRecord(record, binding); err != nil {
 		return nil, err
+	}
+	if !admitHistorical && record.lifecycle == generationRecordBootstrapping {
+		production, productionOK := network.(*productionGenerationNetworkAuthority)
+		productionStore, storeOK := store.(*generationRecordStore)
+		if !productionOK || !storeOK {
+			return nil, generationAuthorityError("firewall bootstrap requires qualified kernel inspection", nil, nil)
+		}
+		record, evidence, err = finishGenerationBootstrap(ctx, production.kernel, productionStore, record, evidence)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	lease := &persistentGenerationLease{state: &persistentGenerationLeaseState{

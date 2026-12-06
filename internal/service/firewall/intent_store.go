@@ -207,6 +207,34 @@ func (store *generationRecordStore) readIntent(
 	return journal, raw, evidence, found, err
 }
 
+func (store *generationRecordStore) sealIntent(
+	ctx context.Context, expected []byte, evidence generationRecordFileEvidence,
+) error {
+	state := store.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.active {
+		return generationAuthorityError("firewall intent store is released", nil, nil)
+	}
+	verify := func() error {
+		raw, proof, found, err := readIntentFile(ctx, state)
+		if err != nil {
+			return err
+		}
+		if !found || proof != evidence || !bytes.Equal(raw, expected) {
+			return generationAuthorityError("firewall intent changed while sealing", nil, nil)
+		}
+		return nil
+	}
+	if err := verify(); err != nil {
+		return err
+	}
+	if err := state.syncPublication(ctx); err != nil {
+		return err
+	}
+	return verify()
+}
+
 func (store *generationRecordStore) writeIntent(
 	ctx context.Context,
 	expected []byte,

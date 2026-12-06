@@ -84,11 +84,12 @@ func inspectPriorBootRetirement(
 		return priorBootRetirementPlan{}, err
 	}
 	if !found {
-		return priorBootRetirementPlan{}, generationAuthorityError(
-			"prior-boot firewall intent journal is missing",
-			nil,
-			nil,
-		)
+		if err := verifyBootstrapIntent(previous, empty, nil); err != nil {
+			return priorBootRetirementPlan{}, generationAuthorityError(
+				"prior-boot firewall intent journal is missing", err, nil,
+			)
+		}
+		journal = initialIntentJournal(previous.binding)
 	}
 	currentNamespace := NamespaceIdentity{Device: binding.namespace.device, Inode: binding.namespace.inode}
 	var prior priorBootIntent
@@ -96,6 +97,11 @@ func inspectPriorBootRetirement(
 	case journal.BootID == previous.binding.bootID && journal.HostNamespace == (NamespaceIdentity{
 		Device: previous.binding.namespace.device, Inode: previous.binding.namespace.inode,
 	}):
+		if previous.lifecycle == generationRecordBootstrapping {
+			if err := verifyBootstrapIntent(previous, empty, raw); err != nil {
+				return priorBootRetirementPlan{}, err
+			}
+		}
 		prior = priorBootIntent{
 			Record: generationRecordToWire(previous),
 			Before: journal.Before,
@@ -226,6 +232,21 @@ func selectGenerationIntent(
 		return Intent{}, err
 	}
 	switch record.lifecycle {
+	case generationRecordBootstrapping:
+		journal := initialIntentJournal(record.binding)
+		journal.Before, journal.Target = beforeIntent, targetIntent
+		raw, err := encodeIntentJournal(journal)
+		if err != nil {
+			return Intent{}, err
+		}
+		empty, err := compileGeneration(generationIntent{})
+		if err != nil {
+			return Intent{}, err
+		}
+		if err := verifyBootstrapIntent(record, empty, raw); err != nil {
+			return Intent{}, err
+		}
+		return Intent{}, nil
 	case generationRecordCommitted:
 		if record.committed == targetIdentity {
 			return targetIntent, nil
