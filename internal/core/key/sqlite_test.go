@@ -129,7 +129,7 @@ func TestKeyL1_Defaults(t *testing.T) {
 	var domainErr *errs.DomainError
 	require.ErrorAs(t, repo.SetDefault(ctx, removed.ID), &domainErr)
 	assert.Equal(t, errs.CodeKeyNotFound, domainErr.Code)
-	require.NoError(t, repo.Delete(ctx, removed.ID))
+	require.NoError(t, repo.Retire(ctx, removed, nil))
 	require.ErrorAs(t, repo.SetDefault(ctx, removed.ID), &domainErr)
 	assert.Equal(t, errs.CodeKeyNotFound, domainErr.Code)
 
@@ -170,7 +170,7 @@ func TestReplaceKeyGuardsCatalogOwnerAndRetainedVMReferences(t *testing.T) {
 			expectedID := previous.ID
 			expectedPath := previous.PublicKeyPath
 			if tc.stale {
-				require.NoError(t, repo.Delete(ctx, previous.ID))
+				require.NoError(t, repo.Retire(ctx, previous, nil))
 				intruder := *previous
 				intruder.ID, intruder.Fingerprint = "SHA256:current", "SHA256:current"
 				require.NoError(t, repo.Upsert(ctx, &intruder))

@@ -178,13 +178,14 @@ func resolveSSHKey(
 			errs.WithClass(errs.ClassValidation),
 		)
 	}
-	// 2. No key provided — check VM's stored ssh_keys
-	// SSHKeys stores key NAMES; use the key resolver which handles
-	// resolution by name, ID, or .pub file path.
+	// 2. Try the persisted fingerprints before falling back to defaults.
 	if vmEntity != nil {
-		for _, keyName := range vmEntity.SSHKeys {
-			keyItem, err := keyResolver.Resolve(ctx, keyName)
-			if err == nil && keyItem.PrivateKeyPath != nil && *keyItem.PrivateKeyPath != "" {
+		for _, keyID := range vmEntity.SSHKeys {
+			keyItem, err := keyRepo.Get(ctx, keyID)
+			if err != nil {
+				return nil, err
+			}
+			if keyItem != nil && keyItem.PrivateKeyPath != nil && *keyItem.PrivateKeyPath != "" {
 				if _, err := os.Stat(*keyItem.PrivateKeyPath); err == nil {
 					return keyItem.PrivateKeyPath, nil
 				}

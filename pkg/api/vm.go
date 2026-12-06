@@ -14,6 +14,7 @@ import (
 
 	"mvmctl/internal/core/cloudinit"
 	"mvmctl/internal/core/image"
+	"mvmctl/internal/core/key"
 	"mvmctl/internal/core/network"
 	"mvmctl/internal/core/vm"
 	"mvmctl/internal/core/volume"
@@ -283,6 +284,11 @@ func (op *Operation) vmBuilderExecute(
 	tl := timinglog.Start("vm_create", "vm_name", builder.name, "vm_id", builder.vmID)
 	defer tl.Complete()
 
+	pubkeys, err := key.ReadSelectedPublicKeys(ctx, resolved.SSHKeys)
+	if err != nil {
+		return fmt.Errorf("read selected SSH keys: %w", err)
+	}
+
 	// Only managed placement owns a guest endpoint and derived TAP identity.
 	if resolved.NetworkPlacement == model.VMNetworkPlacementManaged {
 		if resolved.RequestedGuestMAC != nil {
@@ -402,12 +408,6 @@ func (op *Operation) vmBuilderExecute(
 		if resizeErr := backend.Resize(ctx, resolved.DiskSizeBytes); resizeErr != nil {
 			provisionErr = fmt.Errorf("resize rootfs: %w", resizeErr)
 			return
-		}
-		// Read SSH pubkeys (errors logged but not fatal — SSH keys may be optional)
-		pubkeys, pubkeyErr := op.Services.Key.GetPubkeys(ctx, resolved.SSHKeys)
-		if pubkeyErr != nil {
-			slog.Warn("failed to read SSH pubkeys during VM creation",
-				"vm", resolved.Name, "error", pubkeyErr)
 		}
 		// Resolve user password from config defaults
 		userPassword, _ := op.Services.Config.GetString(ctx, "defaults.vm", "user_password")
@@ -1644,10 +1644,10 @@ func (c *VMCreateBuilder) toVMModel() *model.VMItem {
 	if c.resolved.Network != nil {
 		item.NetworkID = model.VMNetworkID(c.resolved.Network.ID)
 	}
-	// Extract key names for the VM record (model.SSHKeys is []string)
+	// Persist the exact keys whose public bytes were provisioned.
 	for _, k := range c.resolved.SSHKeys {
 		if k != nil {
-			item.SSHKeys = append(item.SSHKeys, k.Name)
+			item.SSHKeys = append(item.SSHKeys, k.ID)
 		}
 	}
 	if c.resolved.CPUConfig != nil {

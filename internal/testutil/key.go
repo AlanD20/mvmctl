@@ -106,10 +106,17 @@ func (r *KeyRepo) UpdateManyIsPresent(_ context.Context, ids []string, present b
 	return nil
 }
 
-func (r *KeyRepo) Delete(_ context.Context, id string) error {
+func (r *KeyRepo) Retire(
+	ctx context.Context, expected *model.SSHKeyItem, removeFiles func(context.Context) error,
+) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.keys, id)
+	if removeFiles != nil {
+		if err := removeFiles(ctx); err != nil {
+			return err
+		}
+	}
+	delete(r.keys, expected.ID)
 	return nil
 }
 

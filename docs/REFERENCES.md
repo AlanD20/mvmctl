@@ -736,6 +736,9 @@ The key resolver tries selectors in priority order:
 Removal preserves imported originals and explicitly selected output files. It deletes verified cache copies and
 default-cache generated pairs. A changed managed file or VM reference blocks removal even with `--force`.
 
+VM creation verifies the selected public keys before provisioning and records their full fingerprints in
+`ssh_keys`. The built-in SSH command uses those fingerprints when choosing the VM's saved key.
+
 ---
 
 ### `mvm config`

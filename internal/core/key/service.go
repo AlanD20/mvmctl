@@ -43,47 +43,6 @@ func (s *Service) GetPubkey(ctx context.Context, entity any) (string, error) {
 	}
 }
 
-// GetPubkeys returns public key contents for multiple keys.
-func (s *Service) GetPubkeys(ctx context.Context, keys any) ([]string, error) {
-	switch k := keys.(type) {
-	case []string:
-		// Use ResolveMany to handle names, ID prefixes, and .pub file paths.
-		resolver := NewResolver(s.repo)
-		result, err := resolver.ResolveMany(ctx, k)
-		if err != nil {
-			return nil, err
-		}
-		if len(result.Errors) > 0 && len(result.Items) == 0 {
-			return nil, errs.New(errs.CodeKeyError, result.Errors[0])
-		}
-		contents := make([]string, 0, len(result.Items))
-		for _, key := range result.Items {
-			content, err := readPubKeyFile(key.PublicKeyPath)
-			if err != nil {
-				return nil, err
-			}
-			contents = append(contents, content)
-		}
-		// If there were partial errors, log them but still return the content we have.
-		for _, errMsg := range result.Errors {
-			slog.Warn("SSH key resolution", "error", errMsg)
-		}
-		return contents, nil
-	case []*model.SSHKeyItem:
-		contents := make([]string, 0, len(k))
-		for _, key := range k {
-			content, err := readPubKeyFile(key.PublicKeyPath)
-			if err != nil {
-				return nil, err
-			}
-			contents = append(contents, content)
-		}
-		return contents, nil
-	default:
-		return nil, errs.New(errs.CodeKeyError, "invalid keys type: expected []string or []*SSHKeyItem")
-	}
-}
-
 // List returns all keys in the cache, optionally verifying filesystem presence.
 func (s *Service) List(ctx context.Context, verify bool) ([]*model.SSHKeyItem, error) {
 	if verify {

@@ -2,14 +2,17 @@ package key_test
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
 
 	"mvmctl/internal/core/key"
 	"mvmctl/internal/lib/model"
@@ -26,6 +29,36 @@ func setupPubKeyFile(t *testing.T, content string) string {
 	path := filepath.Join(dir, "key.pub")
 	require.NoError(t, os.WriteFile(path, []byte(content+"\n"), 0644))
 	return path
+}
+
+func TestReadSelectedPublicKeysChecksTheProvisionedFingerprint(t *testing.T) {
+	first, _, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	second, _, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	selected, err := ssh.NewPublicKey(first)
+	require.NoError(t, err)
+	replacement, err := ssh.NewPublicKey(second)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "selected.pub")
+	selection := []*model.SSHKeyItem{{ID: ssh.FingerprintSHA256(selected), PublicKeyPath: path}}
+	original := ssh.MarshalAuthorizedKey(selected)
+	require.NoError(t, os.WriteFile(path, original, 0600))
+	keys, err := key.ReadSelectedPublicKeys(t.Context(), selection)
+	require.NoError(t, err)
+	assert.Equal(t, []string{strings.TrimSpace(string(original))}, keys)
+
+	for name, content := range map[string][]byte{
+		"different key": ssh.MarshalAuthorizedKey(replacement),
+		"extra entry":   append(append([]byte(nil), original...), ssh.MarshalAuthorizedKey(replacement)...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, content, 0600))
+			keys, err := key.ReadSelectedPublicKeys(t.Context(), selection)
+			require.ErrorContains(t, err, "differs from its catalog fingerprint")
+			assert.Nil(t, keys)
+		})
+	}
 }
 
 // --- NewService ---
@@ -155,148 +188,6 @@ func TestService_GetPubkey(t *testing.T) {
 		require.NoError(t, err)
 		if diff := cmp.Diff(pubKeyContent, got); diff != "" {
 			t.Errorf("GetPubkey() mismatch (-want +got):\n%s", diff)
-		}
-	})
-}
-
-// --- GetPubkeys ---
-// Rationale: GetPubkeys dispatches by keys type. []string resolves via
-// ResolveMany. []*SSHKeyItem reads files directly. Partial resolution
-// errors must return partial content rather than failing entirely.
-
-func TestService_GetPubkeys(t *testing.T) {
-	ctx := context.Background()
-
-	key1Content := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM6vM6Z9PfT6dQ0PtTzL6z8vC0 test@host"
-	key1Path := setupPubKeyFile(t, key1Content)
-
-	key2Content := "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDA== other@host"
-	key2Path := setupPubKeyFile(t, key2Content)
-
-	missingFilePath := filepath.Join(t.TempDir(), "nonexistent.pub")
-
-	key1 := &model.SSHKeyItem{
-		ID:            "SHA256:abc",
-		Name:          "key-one",
-		Fingerprint:   "SHA256:abc",
-		PublicKeyPath: key1Path,
-		IsPresent:     true,
-	}
-	key2 := &model.SSHKeyItem{
-		ID:            "SHA256:def",
-		Name:          "key-two",
-		Fingerprint:   "SHA256:def",
-		PublicKeyPath: key2Path,
-		IsPresent:     true,
-	}
-
-	tests := map[string]struct {
-		keys     any
-		seedRepo func(context.Context, *testutil.KeyRepo)
-		want     []string
-		wantErr  string
-	}{
-		// Error paths FIRST — establish error contract
-		"invalid_type": {
-			keys:    "not a slice",
-			wantErr: "invalid keys type",
-		},
-		"all_resolution_errors": {
-			keys: []string{"nonexistent"},
-			seedRepo: func(_ context.Context, repo *testutil.KeyRepo) {
-				require.NoError(t, repo.Upsert(ctx, key1))
-				require.NoError(t, repo.Upsert(ctx, key2))
-			},
-			wantErr: "Key not found",
-		},
-		"missing_file": {
-			keys: []*model.SSHKeyItem{
-				{ID: "missing", PublicKeyPath: missingFilePath},
-			},
-			wantErr: "Public key file not found",
-		},
-
-		// Happy paths
-		"string_slice_all_resolved": {
-			keys: []string{"key-one", "key-two"},
-			seedRepo: func(_ context.Context, repo *testutil.KeyRepo) {
-				require.NoError(t, repo.Upsert(ctx, key1))
-				require.NoError(t, repo.Upsert(ctx, key2))
-			},
-			want: []string{key1Content, key2Content},
-		},
-		"sshkey_items": {
-			keys: []*model.SSHKeyItem{key1, key2},
-			want: []string{key1Content, key2Content},
-		},
-		"partial_errors": {
-			keys: []string{"key-one", "nonexistent"},
-			seedRepo: func(_ context.Context, repo *testutil.KeyRepo) {
-				require.NoError(t, repo.Upsert(ctx, key1))
-				require.NoError(t, repo.Upsert(ctx, key2))
-			},
-			want: []string{key1Content},
-		},
-	}
-
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			repo := testutil.NewKeyRepo()
-			svc := key.NewService(repo, filepath.Dir(key1Path))
-			if tc.seedRepo != nil {
-				tc.seedRepo(ctx, repo)
-			}
-
-			got, err := svc.GetPubkeys(ctx, tc.keys)
-
-			if tc.wantErr != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tc.wantErr)
-				var de *errs.DomainError
-				if ok := errors.As(err, &de); ok {
-					assert.NotEmpty(t, de.Code,
-						"error code must not be empty; got message: %s", de.Message)
-				}
-				return
-			}
-			require.NoError(t, err)
-			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("GetPubkeys() mismatch (-want +got):\n%s", diff)
-			}
-		})
-	}
-
-	// Context cancellation: the []*SSHKeyItem path does not use ctx (it
-	// reads files directly). Cancellation should not affect this path.
-	t.Run("context_cancelled_sshkey_items", func(t *testing.T) {
-		cctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		repo := testutil.NewKeyRepo()
-		svc := key.NewService(repo, filepath.Dir(key1Path))
-
-		got, err := svc.GetPubkeys(cctx, []*model.SSHKeyItem{key1, key2})
-		require.NoError(t, err)
-		if diff := cmp.Diff([]string{key1Content, key2Content}, got); diff != "" {
-			t.Errorf("GetPubkeys() mismatch (-want +got):\n%s", diff)
-		}
-	})
-
-	t.Run("context_cancelled_string_slice", func(t *testing.T) {
-		cctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		repo := testutil.NewKeyRepo()
-		require.NoError(t, repo.Upsert(ctx, key1))
-		require.NoError(t, repo.Upsert(ctx, key2))
-		svc := key.NewService(repo, filepath.Dir(key1Path))
-
-		got, err := svc.GetPubkeys(cctx, []string{"key-one", "key-two"})
-		// With in-memory repo the context is not checked, so this
-		// succeeds. With a real SQLite repo this would error.
-		require.NoError(t, err)
-		if diff := cmp.Diff([]string{key1Content, key2Content}, got); diff != "" {
-			t.Errorf("GetPubkeys() mismatch (-want +got):\n%s", diff)
 		}
 	})
 }

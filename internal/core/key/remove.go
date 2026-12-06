@@ -44,12 +44,18 @@ func (s *Service) removeKey(ctx context.Context, dir *os.File, selected *model.S
 		key.PublicKeyPath != selected.PublicKeyPath {
 		return fmt.Errorf("key catalog entry changed before removal")
 	}
-	if dir != nil {
-		if err := s.removeManagedEntries(ctx, dir, key); err != nil {
+	entries, err := s.managedEntries(key)
+	if err != nil {
+		return err
+	}
+	var removeFiles func(context.Context) error
+	if dir != nil && len(entries) != 0 {
+		if err := s.checkManagedFileReferences(ctx, key, nil, len(entries) == 2, false); err != nil {
 			return err
 		}
+		removeFiles = func(ctx context.Context) error { return removeManagedEntries(ctx, dir, entries) }
 	}
-	return s.repo.Delete(ctx, key.ID)
+	return s.repo.Retire(ctx, key, removeFiles)
 }
 
 type managedKeyEntry struct{ name, identity string }
@@ -95,14 +101,7 @@ func (s *Service) verifyManagedEntries(ctx context.Context, dir *os.File, key *m
 	return nil
 }
 
-func (s *Service) removeManagedEntries(ctx context.Context, dir *os.File, key *model.SSHKeyItem) error {
-	entries, err := s.managedEntries(key)
-	if err != nil || len(entries) == 0 {
-		return err
-	}
-	if err := s.checkManagedFileReferences(ctx, key, nil, len(entries) == 2, false); err != nil {
-		return err
-	}
+func removeManagedEntries(ctx context.Context, dir *os.File, entries []managedKeyEntry) error {
 	// Preflight both entries so an existing mismatch leaves the pair intact.
 	for _, entry := range entries {
 		if _, err := verifyKeyEntry(ctx, dir, entry.name, entry.identity); err != nil {

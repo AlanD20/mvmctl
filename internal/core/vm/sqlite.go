@@ -417,8 +417,28 @@ func (r *sqliteRepo) CreateLaunched(
 	ctx context.Context, vm *model.VMItem, verify func(context.Context) error,
 ) error {
 	return r.writeLaunchProjection(ctx, verify, func(tx *sqlx.Tx) error {
-		return writeVM(ctx, tx, insertVM, vm)
+		return insertLaunchedVM(ctx, tx, vm)
 	})
+}
+
+func insertLaunchedVM(ctx context.Context, tx *sqlx.Tx, item *model.VMItem) error {
+	if err := writeVM(ctx, tx, insertVM, item); err != nil {
+		return err
+	}
+	// Check under the same writer that publishes the references. Key removal
+	// and replacement cannot retire a key between this check and commit.
+	for _, id := range item.SSHKeys {
+		var present bool
+		err := tx.GetContext(ctx, &present, `SELECT is_present FROM ssh_keys WHERE id = ? AND fingerprint = ?`, id, id)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && !present {
+			return errs.New(errs.CodeVMSSHKeyNotFound, "selected SSH key was retired before VM registration",
+				errs.WithClass(errs.ClassConflict), errs.WithEntity(id))
+		}
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "check selected SSH key before VM registration", err)
+		}
+	}
+	return nil
 }
 
 func (r *sqliteRepo) CreateLaunchedWithVolumes(
@@ -468,7 +488,7 @@ func (r *sqliteRepo) CreateLaunchedWithVolumes(
 			return errs.New(errs.CodeDatabaseError, "launched VM differs from configured VM", errs.WithEntity(vmID))
 		}
 		item.VolumeIDs = volumeIDs
-		if err := writeVM(ctx, tx, insertVM, item); err != nil {
+		if err := insertLaunchedVM(ctx, tx, item); err != nil {
 			return err
 		}
 		for _, volume := range volumes {

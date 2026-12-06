@@ -179,9 +179,48 @@ func guardKeyReferences(ctx context.Context, tx *sqlx.Tx, key *model.SSHKeyItem)
 	return nil
 }
 
-func (r *sqliteRepo) Delete(ctx context.Context, id string) error {
-	_, err := r.db.ExecContext(ctx, `DELETE FROM ssh_keys WHERE id = ?`, id)
-	return err
+func (r *sqliteRepo) Retire(
+	ctx context.Context, expected *model.SSHKeyItem, removeFiles func(context.Context) error,
+) (returnErr error) {
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			returnErr = errors.Join(returnErr, err)
+		}
+	}()
+	if _, err := tx.ExecContext(ctx, `UPDATE ssh_keys SET is_default = is_default WHERE 0`); err != nil {
+		return err
+	}
+	var current model.SSHKeyItem
+	err = tx.GetContext(ctx, &current, `SELECT * FROM ssh_keys WHERE name = ?`, expected.Name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !sameCatalogKeyOwner(&current, expected) {
+		return errs.New(
+			errs.CodeKeyError,
+			"key catalog owner changed before removal",
+			errs.WithClass(errs.ClassConflict),
+		)
+	}
+	if err := guardKeyReferences(ctx, tx, &current); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ssh_keys WHERE id = ?`, current.ID); err != nil {
+		return err
+	}
+	if removeFiles != nil {
+		if err := removeFiles(ctx); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (r *sqliteRepo) SetDefault(ctx context.Context, id string) error {

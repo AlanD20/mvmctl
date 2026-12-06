@@ -12,10 +12,56 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"mvmctl/internal/core/key"
 	"mvmctl/internal/core/vm"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/testutil"
+	"mvmctl/pkg/errs"
 )
+
+func TestLaunchRegistrationAndKeyRetirementShareTheWriter(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	vms := vm.NewRepository(database)
+	keys := key.NewRepository(database)
+	const fingerprint = "SHA256:selected"
+	selected := &model.SSHKeyItem{
+		ID: fingerprint, Fingerprint: fingerprint, Name: "operator",
+		PublicKeyPath: "/keys/operator.pub", IsPresent: true,
+	}
+	item := &model.VMItem{
+		ID: "selected-vm", Name: "selected-vm", NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID: "image", KernelID: "kernel", BinaryID: "binary", Status: model.VMStatusRunning,
+		SSHKeys: []string{fingerprint},
+	}
+	require.NoError(t, keys.Upsert(ctx, selected))
+	require.NoError(t, keys.Retire(ctx, selected, nil))
+	replacement := *selected
+	replacement.ID, replacement.Fingerprint = "SHA256:replacement", "SHA256:replacement"
+	require.NoError(t, keys.Upsert(ctx, &replacement))
+	err = vms.CreateLaunched(ctx, item, acceptLaunchProjection)
+	require.Error(t, err)
+	assert.Equal(t, errs.CodeVMSSHKeyNotFound, errs.AsDomainError(err).Code)
+	got, err := vms.Get(ctx, item.ID)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	require.NoError(t, keys.Retire(ctx, &replacement, nil))
+	require.NoError(t, keys.Upsert(ctx, selected))
+	require.NoError(t, vms.CreateLaunched(ctx, item, acceptLaunchProjection))
+	removedFiles := false
+	err = keys.Retire(ctx, selected, func(context.Context) error {
+		removedFiles = true
+		return nil
+	})
+	require.ErrorContains(t, err, "key is used by VM(s): selected-vm")
+	assert.False(t, removedFiles, "a late VM reference must protect managed files")
+	current, err := keys.Get(ctx, fingerprint)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+}
 
 func TestRepository_PersistsJailerBinaryID(t *testing.T) {
 	ctx := context.Background()
