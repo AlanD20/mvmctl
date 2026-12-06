@@ -211,6 +211,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Volume removal checks every configured attachment, including shared read-only attachments. It clears VM disk lists
   only after root confirms backing removal. VM removal releases only volumes it still owns, and snapshot restore
   publishes the VM and its cloned-volume records together.
+- Live volume attach and detach confirm the current attachment before saving configuration, so a delayed result
+  cannot undo a newer change. Kernel removal and same-ID reimport serialize through file and database cleanup.
+- Host cleanup reports completed network removals when a later network cannot be removed.
 - Cache clean retires managed snapshots and volumes before removing dependent resources. It rejects mounted data and
   changed cache paths. The uninstaller can resume when the original cache and its retained quarantine still match.
 - Match resource ID prefixes literally while preserving selector precedence.
