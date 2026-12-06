@@ -5,10 +5,22 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/service/hostpolicy"
 	"mvmctl/pkg/errs"
 )
+
+func TestHostCheckReadinessReportsCancelledProbe(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	probe := (&Operation{}).HostCheckReadiness(ctx)
+	require.Len(t, probe.Critical, 1)
+	assert.Equal(t, "host_detection", probe.Critical[0].Name)
+	assert.Equal(t, context.Canceled.Error(), probe.Critical[0].Message)
+	assert.False(t, probe.Critical[0].Passed)
+}
 
 type unavailableHostPolicy struct{ err error }
 

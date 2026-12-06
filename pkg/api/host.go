@@ -307,9 +307,22 @@ func (op *Operation) HostGetRunningVMs(ctx context.Context) ([]*model.VMItem, er
 
 // HostCheckReadiness runs pre-flight checks.
 func (op *Operation) HostCheckReadiness(ctx context.Context) *model.ProbeResult {
-	hardware, _ := host.DetectHardware()
+	if err := ctx.Err(); err != nil {
+		return failedHostReadiness(err)
+	}
+	hardware, err := host.DetectHardware()
+	if err != nil {
+		return failedHostReadiness(err)
+	}
 	limits := host.DetectLimits()
-	resources, _ := host.DetectResources(ctx, hardware, limits, op.CacheDir)
+	resources, err := host.DetectResources(ctx, hardware, limits, op.CacheDir)
+	if err != nil {
+		return failedHostReadiness(err)
+	}
 	probe := &host.Probe{}
 	return probe.RunAll(ctx, hardware, limits, resources)
+}
+
+func failedHostReadiness(err error) *model.ProbeResult {
+	return &model.ProbeResult{Critical: []model.ProbeCheck{{Name: "host_detection", Message: err.Error()}}}
 }
