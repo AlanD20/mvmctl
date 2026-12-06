@@ -7,6 +7,7 @@ import (
 
 	"mvmctl/internal/core/volume"
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 // VolumeRepo is an in-memory volume repository for testing.
@@ -81,6 +82,13 @@ func (r *VolumeRepo) Delete(_ context.Context, id string) error {
 	defer r.mu.Unlock()
 	delete(r.volumes, id)
 	return nil
+}
+
+func (r *VolumeRepo) RemoveProjection(ctx context.Context, id string, _ *string, vmIDs []string) error {
+	if len(vmIDs) > 0 {
+		return errs.New(errs.CodeDatabaseError, "volume-only test repository cannot remove VM references")
+	}
+	return r.Delete(ctx, id)
 }
 
 func (r *VolumeRepo) FindByIDs(_ context.Context, ids []string) ([]*model.VolumeItem, error) {

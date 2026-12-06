@@ -221,8 +221,10 @@ func (r *sqliteRepo) GetByImageIDs(ctx context.Context, imageIDs []string) ([]*m
 
 func (r *sqliteRepo) FindByVolumeID(ctx context.Context, volumeID string) ([]*model.VMItem, error) {
 	var rows []*model.VMItem
-	like := `%"` + volumeID + `"%`
-	if err := sqlx.SelectContext(ctx, r.db, &rows, vmBaseQuery+" WHERE volume_ids LIKE ?", like); err != nil {
+	query := vmBaseQuery + ` WHERE EXISTS (
+		SELECT 1 FROM json_each(NULLIF(vm_instances.volume_ids, '')) WHERE type = 'text' AND value = ?
+	)`
+	if err := sqlx.SelectContext(ctx, r.db, &rows, query, volumeID); err != nil {
 		return nil, fmt.Errorf("find vms by volume id: %w", err)
 	}
 	return rows, nil
