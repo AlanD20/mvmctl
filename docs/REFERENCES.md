@@ -86,8 +86,9 @@ pattern is:
 | **snapshot** | Name → ID prefix |
 
 **Notes:**
-- **ID prefix** — Every resource is assigned a unique SHA-based ID at creation time.
-  Any unique prefix resolves to the resource (minimum length enforced by the DB).
+- **ID prefix** — The fallback matches literal ID characters. It must match
+  exactly one record within the selected resource domain. Commands that require
+  a full ID for authority or recovery say so explicitly.
 - **VM IP/MAC** — If the input contains `.`, it is treated as an IP lookup. If it
   contains `:`, it is treated as a MAC lookup. Both fail immediately on mismatch
   (no fallthrough to ID prefix).
@@ -130,13 +131,14 @@ Host configuration commands for one-time, machine-global setup.
 | `mvm host status` | `--json` | Show current host configuration state vs expected |
 | `mvm host info` | `--refresh`, `--json` | Show host hardware, limits, and VM capacity projection |
 | `mvm host clean` | `-f, --force` | Observe the caller's root VM inventory, then remove its locally registered networks through typed root authority. Refuses running VMs or incomplete observation; does not force-stop VMs or reset shared host settings. |
-| `mvm host reset` | `--force`, `--operator USER` (direct root only), `--json` | Early administrator rollback under retained global quiescence. Requires marker-only sudoers and compatible journals; refuses live or ambiguous state rather than force-stopping VMs. Admission remains disabled afterward. |
+| `mvm host reset` | `-f, --force` (required), `--operator USER` (direct root only), `--json` | Early administrator rollback under retained global quiescence. Requires marker-only sudoers and compatible journals; refuses live or ambiguous state rather than force-stopping VMs. Admission remains disabled afterward. |
 
 For full v0.3.0 removal, the separate [administrator uninstall script](UNINSTALL.md) cleans all enrolled
 operators' managed data, performs host reset, then removes installation files and authority.
 
-`host install-system` accepts only the exact command shown: no flags or extra arguments, including `--json`,
-`--debug`, or `--verbose`. It runs before ordinary CLI initialization.
+For `init`, `reset`, and `install-system`, `mvm help host ACTION` and `mvm host ACTION --help` print the same
+usage and exit before application initialization. Installation requires the exact invocation `mvm host install-system`
+with no flags or extra arguments and runs before Cobra.
 
 `host info` reads a caller-owned capacity cache, detecting and saving capacity on the first read and again with
 `--refresh`. It does not infer administrator setup from that cache. Structured `host info --json` omits `setup`;
@@ -170,9 +172,10 @@ older wildcard and raw-tool policies. No host policy activation or runtime quali
 Administrator reset is implemented for compatible recorded state: it refuses live or ambiguous ownership, restores
 recorded settings through retryable receipts, and leaves admission disabled afterward or after a restoration error.
 It does not force-stop VMs, erase authority history, or turn old unowned state into managed state.
+Reset follows the same operator selection rules as init.
 
-The early parser supports JSON boolean forms, help, and argument boundaries. Host clean/reset are not a supported
-legacy-state removal procedure in this development build.
+The early parser for `host init` and `host reset` supports JSON boolean forms and argument boundaries.
+Host clean/reset are not a supported legacy-state removal procedure in this development build.
 
 ---
 
@@ -193,7 +196,7 @@ The kernel resolver tries selectors in priority order:
 | Command | Flags | Description |
 |---------|-------|-------------|
 | `mvm kernel ls` | `--json`, `-r, --remote`, `--no-cache`, `--long` | List cached kernels (or available remote kernels with `--remote`) |
-| `mvm kernel pull` | `[type:version]`, `--type`, `--version`, `--default, -d`, `--jobs`, `--keep-build-dir`, `--clean-build`, `--config`, `--features` | Pull or build a kernel. Supports `type:version` shorthand (e.g. `official:6.19.9`) |
+| `mvm kernel pull` | `TYPE[:VERSION]` or `--type TYPE [--version VERSION]`, `--default, -d`, `--jobs`, `--keep-build-dir`, `--clean-build`, `--config`, `--features` | Pull or build a kernel |
 | `mvm kernel import` | `NAME`, `PATH`, `--version`, `--default, -d` | Register a vmlinux file as a kernel in the database |
 | `mvm kernel default` | `SELECTOR` | Set a kernel as the default |
 | `mvm kernel rm` | `[SELECTORS]...`, `-f, --force` | Remove one or more kernels |
@@ -203,7 +206,7 @@ The kernel resolver tries selectors in priority order:
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `[type:version]` | (positional) type:version shorthand e.g. `official:6.19.9` | — |
+| `TYPE[:VERSION]` | Positional type with an optional version, e.g. `official:6.19.9` | — |
 | `--type TYPE` | Kernel type: `firecracker` or `official` | — |
 | `--version VERSION` | Kernel version | (latest) |
 | `--default, -d` | Set as default after fetch | `false` |
@@ -243,7 +246,7 @@ The image resolver tries selectors in priority order:
 | Command | Flags | Description |
 |---------|-------|-------------|
 | `mvm image ls` | `--json`, `-r, --remote`, `--no-cache`, `--type`, `--long` | List cached images (or available remote images with `--remote`) |
-| `mvm image pull` | `[SELECTOR]`, `--type`, `--version`, `--force, -f`, `--no-cache`, `--default, -d`, `--skip-optimization`, `--disable-detector` | Download an image by selector |
+| `mvm image pull` | `TYPE[:VERSION]` or `--type TYPE [--version VERSION]`, `--force, -f`, `--no-cache`, `--default, -d`, `--skip-optimization`, `--disable-detector` | Download an image by selector |
 | `mvm image import` | `NAME`, `VM_SELECTOR` or `PATH`, `--format`, `--root-partition`, `--default, -d`, `--force, -f`, `--skip-optimization`, `--disable-detector` | Import a local image file or create a base image from a VM's rootfs |
 | `mvm image default` | `SELECTOR` | Set the default image for VM creation |
 | `mvm image rm` | `[SELECTORS]...`, `--force, -f` | Remove cached images by selector |
@@ -254,13 +257,16 @@ The image resolver tries selectors in priority order:
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `-t, --type TEXT` | Image type from images.yaml (e.g. `ubuntu`, `debian`, `firecracker`) | (first matching) |
-| `--version VERSION` | Version override | (latest) |
+| `--type TYPE` | Image type from images.yaml when the positional selector is omitted | — |
+| `--version VERSION` | Version for a type without one in the selector | (latest) |
 | `--force, -f` | Re-download even if cached | `false` |
 | `--default, -d` | Set as default after fetch | `false` |
 | `--no-cache` | Skip cached version listing and fetch live from upstream | `false` |
 | `--skip-optimization` | Skip filesystem optimization | `false` |
 | `--disable-detector NAME` | Comma-separated detectors to disable: `type`, `label`, `size`, `filesystem`, `all` | — |
+
+Prefer the positional `TYPE[:VERSION]` form for image and kernel pulls. Both commands reject conflicting
+type or version values when a selector and flags are supplied together.
 
 **`import` flags:**
 
@@ -653,7 +659,20 @@ mvm policy exec create --from-label role=worker --to-vm controller-1 --user work
 ```
 
 Set initial labels with repeated `mvm vm create --label KEY=VALUE` flags or the VM's `labels` workflow field.
-Use `mvm vm labels inspect VM` for the current revision and `mvm vm labels set VM --revision N KEY=VALUE` to replace the label map.
+`lbs` is an alias for `labels` under both `mvm vm` and `mvm policy traffic`.
+
+| Command | Behavior |
+|---------|----------|
+| `mvm vm lbs inspect VM` | Read the current label map and revision. |
+| `mvm vm lbs add VM KEY=VALUE...` | Add missing keys. Existing matching values are accepted. A different existing value rejects the whole request. |
+| `mvm vm lbs update VM KEY=VALUE...` | Change existing keys. A missing key rejects the whole request. |
+| `mvm vm lbs rm VM KEY...` | Remove the named keys. Missing keys already meet the requested state. Aliases: `remove`, `delete`, `del`. |
+| `mvm vm lbs set VM --revision N [KEY=VALUE...]` | Replace the whole map at an explicit revision. Omit the pairs to clear it. |
+
+Targeted edits retain all other keys. They read the resolved VM and its current
+revision before writing. If the VM selection or revision changes before the
+write, inspect the current state before retrying.
+
 Removing membership blocks existing VM traffic unless another policy still allows it. A remote command already
 admitted can finish. Each new command checks the current policy.
 
@@ -736,7 +755,7 @@ Cache management.
 
 | Flag | Description |
 |------|-------------|
-| `--all, -a` | Remove ALL items including running VMs, default network, protected assets |
+| `--all, -a` | Include protected items for the selected resource type. With no resource, prune all types. |
 | `--dry-run` | Show what would be removed without removing |
 | `--force, -f` | Skip confirmation prompts |
 

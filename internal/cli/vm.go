@@ -82,6 +82,7 @@ func newVMListCmd(vmAPI api.VMAPI, configAPI api.ConfigAPI) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
+		Args:    cobra.NoArgs,
 		Short:   "List all VMs.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runVMList(vmAPI, configAPI, cmd, common.StructuredOutput(), longOutput)
@@ -113,6 +114,7 @@ func newVMpsCmd(vmAPI api.VMAPI, configAPI api.ConfigAPI) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "ps",
+		Args:  cobra.NoArgs,
 		Short: "List running VMs (active processes).",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runVMps(vmAPI, configAPI, cmd, common.StructuredOutput())
@@ -183,7 +185,7 @@ func newVMCreateCmd(vmAPI api.VMAPI) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "create [name]",
+		Use:   "create <name>",
 		Short: "Create and start a new Firecracker VM.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -417,7 +419,7 @@ func newVMRemoveCmd(vmAPI api.VMAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "rm [selectors...]",
+		Use:               "rm <selector>...",
 		Aliases:           []string{"remove", "delete", "del"},
 		Short:             "Remove one or more VMs.",
 		Args:              cobra.MinimumNArgs(1),
@@ -484,7 +486,7 @@ func runVMRemove(vmAPI api.VMAPI, cmd *cobra.Command, identifiers []string, forc
 
 func newVMStartCmd(vmAPI api.VMAPI) *cobra.Command {
 	return &cobra.Command{
-		Use:               "start [selectors...]",
+		Use:               "start <selector>...",
 		Short:             "Start one or more stopped VMs.",
 		Args:              cobra.MinimumNArgs(1),
 		ValidArgsFunction: completeVMNames,
@@ -517,7 +519,7 @@ func newVMStopCmd(vmAPI api.VMAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "stop [selectors...]",
+		Use:               "stop <selector>...",
 		Short:             "Stop one or more running VMs.",
 		Args:              cobra.MinimumNArgs(1),
 		ValidArgsFunction: completeVMNames,
@@ -553,7 +555,7 @@ func newVMRebootCmd(vmAPI api.VMAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "reboot [selectors...]",
+		Use:               "reboot <selector>...",
 		Short:             "Reboot one or more VMs.",
 		Args:              cobra.MinimumNArgs(1),
 		ValidArgsFunction: completeVMNames,
@@ -587,7 +589,7 @@ func newVMRebootCmd(vmAPI api.VMAPI) *cobra.Command {
 
 func newVMPauseCmd(vmAPI api.VMAPI) *cobra.Command {
 	return &cobra.Command{
-		Use:               "pause [selectors...]",
+		Use:               "pause <selector>...",
 		Short:             "Pause one or more running VMs.",
 		Args:              cobra.MinimumNArgs(1),
 		ValidArgsFunction: completeVMNames,
@@ -618,7 +620,7 @@ func newVMPauseCmd(vmAPI api.VMAPI) *cobra.Command {
 
 func newVMResumeCmd(vmAPI api.VMAPI) *cobra.Command {
 	return &cobra.Command{
-		Use:               "resume [selectors...]",
+		Use:               "resume <selector>...",
 		Short:             "Resume one or more paused VMs.",
 		Args:              cobra.MinimumNArgs(1),
 		ValidArgsFunction: completeVMNames,
@@ -650,7 +652,7 @@ func newVMResumeCmd(vmAPI api.VMAPI) *cobra.Command {
 func newVMInspectCmd(vmAPI api.VMAPI) *cobra.Command {
 
 	cmd := &cobra.Command{
-		Use:               "inspect [selector]",
+		Use:               "inspect <selector>",
 		Short:             "Show detailed information about a VM.",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeVMNames,

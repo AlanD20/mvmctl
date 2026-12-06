@@ -16,7 +16,7 @@ import (
 )
 
 func newLabelTrafficPolicyCmd(policyAPI api.LabelTrafficPolicyAPI) *cobra.Command {
-	cmd := &cobra.Command{Use: "labels", Short: "Manage label-selected VM traffic policies"}
+	cmd := &cobra.Command{Use: "labels", Aliases: []string{"lbs"}, Short: "Manage label-selected VM traffic policies"}
 	cmd.AddCommand(newLabelTrafficPolicyCreateCmd(policyAPI), newLabelTrafficPolicyListCmd(policyAPI),
 		newLabelTrafficPolicyRemoveCmd(policyAPI))
 	return cmd
@@ -106,8 +106,10 @@ func formatPolicySelector(endpoint results.VMPolicySelector) string {
 func newLabelTrafficPolicyRemoveCmd(policyAPI api.LabelTrafficPolicyAPI) *cobra.Command {
 	var force bool
 	cmd := &cobra.Command{
-		Use: "rm [policies...]", Aliases: []string{"remove"}, Short: "Remove label-selected traffic policies",
-		Args: cobra.MinimumNArgs(1),
+		Use:     "rm <policy>...",
+		Aliases: []string{"remove", "delete", "del"},
+		Short:   "Remove label-selected traffic policies",
+		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !force {
 				confirmed, err := common.Cli.PromptConfirm(

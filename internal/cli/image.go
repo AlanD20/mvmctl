@@ -79,6 +79,7 @@ func newImageListCmd(imageAPI api.ImageAPI, configAPI api.ConfigAPI) *cobra.Comm
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
+		Args:    cobra.NoArgs,
 		Short:   "List cached images (or available remote images with --remote).",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if remote {
@@ -150,15 +151,21 @@ func newImagePullCmd(imageAPI api.ImageAPI) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "pull [selector]",
-		Short: "Download an image by its ID. Run 'mvm image ls -r' to list available image IDs.",
-		Long: `Download an image by its ID. Run 'mvm image ls -r' to list available image IDs.
+		Use:   "pull [TYPE[:VERSION]]",
+		Short: "Download an image by type and optional version.",
+		Long: `Download an image with TYPE[:VERSION] or --type TYPE [--version VERSION].
+Use 'mvm image ls -r' to list available images.
 
-The selector can be a type (e.g. "ubuntu") or type:version (e.g. "ubuntu:24.04").`,
-		Args:              cobra.ExactArgs(1),
+Examples:
+  mvm image pull ubuntu:24.04
+  mvm image pull ubuntu --version 24.04`,
+		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: completeRemoteImageIDs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			selector := args[0]
+			effectiveType, effectiveVersion, err := parsePullSelector(cmd, args, imageType, version)
+			if err != nil {
+				return err
+			}
 
 			var disabledDetectors []string
 			if disableDetector != "" {
@@ -168,23 +175,6 @@ The selector can be a type (e.g. "ubuntu") or type:version (e.g. "ubuntu:24.04")
 						disabledDetectors = append(disabledDetectors, s)
 					}
 				}
-			}
-
-			// If --type is not explicitly set, parse selector for type:version
-			typeFlag := cmd.Flags().Lookup("type")
-			typeExplicitlySet := typeFlag != nil && typeFlag.Changed
-
-			effectiveType := imageType
-			effectiveVersion := version
-
-			if !typeExplicitlySet && strings.Contains(selector, ":") {
-				parts := strings.SplitN(selector, ":", 2)
-				effectiveType = parts[0]
-				if len(parts) > 1 {
-					effectiveVersion = parts[1]
-				}
-			} else if !typeExplicitlySet {
-				effectiveType = selector
 			}
 
 			input := inputs.ImagePullInput{
@@ -217,7 +207,7 @@ The selector can be a type (e.g. "ubuntu") or type:version (e.g. "ubuntu:24.04")
 
 			common.Cli.Success(fmt.Sprintf("Pulled: %s (ID: %s)", img.Name, common.Cli.FormatID(img.ID)))
 			if setDefault {
-				common.Cli.Success(fmt.Sprintf("Default image set to: %s", selector))
+				common.Cli.Success(fmt.Sprintf("Default image set to: %s", img.Name))
 			}
 
 			return nil
@@ -243,7 +233,7 @@ func newImageRemoveCmd(imageAPI api.ImageAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:     "rm [selectors...]",
+		Use:     "rm <selector>...",
 		Aliases: []string{"remove", "delete", "del"},
 		Short:   "Remove cached images by selector.",
 		Long: `Remove cached images by selector.
@@ -299,7 +289,7 @@ Examples:
 func newImageInspectCmd(imageAPI api.ImageAPI) *cobra.Command {
 
 	cmd := &cobra.Command{
-		Use:   "inspect [selector]",
+		Use:   "inspect <selector>",
 		Short: "Show detailed information about an image.",
 		Long: `Show detailed information about an image.
 
@@ -340,7 +330,7 @@ Examples:
 
 func newImageDefaultCmd(imageAPI api.ImageAPI) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:               "default [selector]",
+		Use:               "default <selector>",
 		Short:             "Set the default image for VM creation.",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeImageIDs,
@@ -373,9 +363,10 @@ func newImageImportCmd(imageAPI api.ImageAPI) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "import [name] [path|vm-selector]",
-		Short: "Import a local image file (qcow2, raw, tar-rootfs). The first argument is a display name.",
-		Long: `Import a local image file. The first argument is a display name, the second is the file path.
+		Use:   "import <name[:version]> <path|vm-selector>",
+		Short: "Import a local image file or a VM root filesystem.",
+		Long: `Import an image from a local file (qcow2, raw, tar-rootfs) or a VM.
+The first argument sets the display name and optionally its version.
 
 Examples:
   mvm image import my-image /path/to/image.qcow2
@@ -392,11 +383,12 @@ Examples:
 			name := args[0]
 			source := args[1]
 
-			// Support name:version selector (--version overrides)
+			// Parse name:version even when --version supplies the effective version.
 			effectiveVersion := version
-			if !cmd.Flags().Changed("version") && strings.Contains(name, ":") {
-				idx := strings.LastIndex(name, ":")
-				effectiveVersion = name[idx+1:]
+			if idx := strings.LastIndex(name, ":"); idx >= 0 {
+				if !cmd.Flags().Changed("version") {
+					effectiveVersion = name[idx+1:]
+				}
 				name = name[:idx]
 			}
 
@@ -488,7 +480,12 @@ Examples:
 
   # Warm all cached images:
   mvm image warm --all`,
-		Args:              cobra.MaximumNArgs(1),
+		Args: func(cmd *cobra.Command, args []string) error {
+			if warmAll && len(args) > 0 {
+				return fmt.Errorf("--all cannot be used with an image selector")
+			}
+			return cobra.MaximumNArgs(1)(cmd, args)
+		},
 		ValidArgsFunction: completeImageIDs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			imageID := ""

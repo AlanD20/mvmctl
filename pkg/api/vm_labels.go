@@ -7,6 +7,7 @@ import (
 	"mvmctl/internal/service/jailer"
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
+	"mvmctl/pkg/errs"
 )
 
 type VMLabelsAPI interface {
@@ -33,6 +34,13 @@ func (op *Operation) VMLabelUpdate(ctx context.Context, input inputs.VMLabelUpda
 	vm, err := input.VMLabelInput.Resolve(ctx, op.Repos.VM)
 	if err != nil {
 		return results.VMLabels{}, err
+	}
+	if input.ExpectedVMID != "" && vm.ID != input.ExpectedVMID {
+		return results.VMLabels{}, errs.New(
+			errs.CodeVMStateInvalid,
+			"VM selector resolves to a different VM than the one inspected",
+			errs.WithClass(errs.ClassConflict),
+		)
 	}
 	labels := maps.Clone(input.Labels)
 	result, err := jailer.UpdateVMLabels(ctx, jailer.VMLabelUpdateRequest{

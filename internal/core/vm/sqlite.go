@@ -9,6 +9,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
 )
@@ -81,7 +82,13 @@ func (r *sqliteRepo) NamesExist(ctx context.Context, names []string) ([]string, 
 
 func (r *sqliteRepo) FindByPrefix(ctx context.Context, prefix string) ([]*model.VMItem, error) {
 	var rows []*model.VMItem
-	if err := sqlx.SelectContext(ctx, r.db, &rows, vmBaseQuery+" WHERE id LIKE ?", prefix+"%"); err != nil {
+	if err := sqlx.SelectContext(
+		ctx,
+		r.db,
+		&rows,
+		vmBaseQuery+" WHERE id LIKE ? ESCAPE '!'",
+		db.LikePrefix(prefix),
+	); err != nil {
 		return nil, fmt.Errorf("find vm by prefix: %w", err)
 	}
 	return rows, nil

@@ -9,6 +9,7 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 )
 
@@ -35,12 +36,12 @@ func (r *sqliteRepo) FindByPrefix(
 	prefix string,
 	includeDeleted ...bool,
 ) ([]*model.KernelItem, error) {
-	query := `SELECT * FROM kernels WHERE id LIKE ?`
+	query := `SELECT * FROM kernels WHERE id LIKE ? ESCAPE '!'`
 	if len(includeDeleted) == 0 || !includeDeleted[0] {
 		query += ` AND deleted_at IS NULL`
 	}
 	var items []*model.KernelItem
-	return items, r.db.SelectContext(ctx, &items, query, prefix+"%")
+	return items, r.db.SelectContext(ctx, &items, query, db.LikePrefix(prefix))
 }
 
 func (r *sqliteRepo) ListAll(ctx context.Context) ([]*model.KernelItem, error) {

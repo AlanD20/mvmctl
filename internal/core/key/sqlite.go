@@ -7,6 +7,7 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 )
 
@@ -97,7 +98,7 @@ func (r *sqliteRepo) List(ctx context.Context) ([]*model.SSHKeyItem, error) {
 func (r *sqliteRepo) FindByPrefix(ctx context.Context, prefix string) ([]*model.SSHKeyItem, error) {
 	var items []*model.SSHKeyItem
 	return items, r.db.SelectContext(ctx, &items,
-		`SELECT * FROM ssh_keys WHERE id LIKE ?`, prefix+"%")
+		`SELECT * FROM ssh_keys WHERE id LIKE ? ESCAPE '!'`, db.LikePrefix(prefix))
 }
 
 func (r *sqliteRepo) GetDefaults(ctx context.Context) ([]*model.SSHKeyItem, error) {
