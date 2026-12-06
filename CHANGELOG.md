@@ -195,6 +195,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Bind automatic launch readiness and cleanup to the exact VM launch, and recover interrupted workflow state and
+  managed SSH key publication using retained ownership records.
+- Validate cgroup limits and guest agent ports before provisioning. Foreground and daemon NoCloud server modes
+  now reject the same invalid configurations.
+- Keep firewall updates within readback limits, reject interrupted route dumps, and reserve only exact managed
+  link names when selecting a NAT uplink.
+- Recover verifiable interrupted log rotations and preserve the original extent after a failed append.
+- Require the recorded native exit, JSON, selected tests, and JUnit results to agree before QA reports a pass.
+  Interrupting host-direct QA stops later domains and retains evidence for reconciliation.
 - SSH key removal deletes verified managed copies and generated pairs. Imported originals, explicitly selected
   output files, and changed files are preserved. VMs that reference a key block removal.
 - Snapshot removal resolves each selector once and resumes incomplete directory cleanup before dropping its record.

@@ -469,7 +469,7 @@ independent protected disks. The qualification checkpoint records the bounded li
 | `--lsm-flags FLAGS` | Linux Security Module kernel cmdline flags | from config |
 | `--boot-args ARGS` | Kernel boot arguments | from config |
 | `--console` | Enable serial console relay | `false` |
-| `--vsock-port N` | Vsock port for the guest agent | `1024` |
+| `--vsock-port N` | Ordinary guest agent vsock port. Guest Control uses reserved port `10790`. | `1024` |
 | `--skip-cleanup` | Keep resources on failure for debugging | `false` |
 | `--force, -f` | Skip confirmation prompts | `false` |
 | `--count, -c N` | Create N VMs in batch | `1` |

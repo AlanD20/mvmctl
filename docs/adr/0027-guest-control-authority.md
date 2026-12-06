@@ -63,8 +63,8 @@ The registered worker implements grant-triggered startup, start/resume recovery 
 retirement. Its activation review and focused unit, vet and race checks pass. It must survive an ordinary CLI
 exit, reconnect only to the same admitted incarnation, stop on VMM exit and invalidate the old session on stop,
 restore or replacement. Ordinary bootstrap, stop/start, pause, memory restore, agent restart/reconnect,
-independent VMM exit, actual host-reboot recovery and deliberate worker-stall packet fencing pass. Failed setup
-grants no authority.
+actual host-reboot recovery and deliberate worker-stall packet fencing passed for the recorded candidates.
+Qualification of VMM-triggered worker exit remains open. Failed setup grants no authority.
 
 ### Delegation and privileged effects
 
@@ -164,7 +164,8 @@ using the paired host/agent candidate from production source `4f490ff0`. This in
 incarnation retirement, alias synchronization and environment ownership, with successful teardown and inventory
 cleanup. Incremental agent restart/reconnect passes. With the later paired host/agent candidate, both phases
 across a fresh host reboot pass, including delegation retirement, fencing and explicit recovery. An independent
-VMM-exit check observes the exact VMM and retained worker exit before lifecycle cleanup. Deliberate worker-stall
+VMM-exit check observed the exact VMM and retained worker exit before lifecycle cleanup. The observations
+establish both exits. Qualification of causality requires independent trigger or ordering evidence. Deliberate worker-stall
 qualification also passes, with every thread stopped, unchanged lease/traffic assertions and exact pidfd
 continuation. The prescribed Go CI, complete root Jailer suite and root agent alias/operator suite pass on
 the final implementation source. Release-branch integration and release sign-off remain separate.

@@ -4,11 +4,10 @@ A floating IP reserves one private IPv4 address in a managed network. A delegate
 for itself, renew its finite lease and release it. Clients keep the same destination when ownership moves.
 The VM's primary address stays separate.
 
-**Development feature:** delegated guest control and persistent host assignments are implemented. Runtime tests
-cover association, transfer, release, packet fencing, expiry, ordinary VM lifecycle changes and environment
-ownership. Agent restart/reconnect, independent VMM exit, actual host-reboot recovery and deliberate
-worker-stall packet fencing also pass. The prescribed Go CI and root lifecycle checks pass. The Kubernetes
-example has not been qualified end to end.
+Candidate-bound runtime tests cover association, transfer, release, packet fencing, expiry, agent reconnect,
+host-reboot recovery, and environment ownership. An independent exit test observed both the VMM and its worker
+exit before cleanup. Whether VMM exit caused the worker to exit remains unproven. The Kubernetes example has
+not been qualified end to end.
 A stored grant alone does not establish a working Guest Control session.
 
 ## Reserve an address

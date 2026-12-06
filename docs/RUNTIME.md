@@ -87,6 +87,9 @@ guarantee**. A host or ancestor limit, host-wide pressure, or guest OOM can stil
 exposes requested and observed cgroup values and usage through root-brokered observation. See
 [ADR-0019](adr/0019-pressure-only-vm-memory-control.md).
 
+Set `defaults.vm.cgroup_swap_max_bytes` to zero or a finite multiple of the host page size.
+Create, start, and restore check that the host can represent each memory limit exactly.
+
 ## Root filesystem provisioning and cloud-init
 
 LoopMount is the default rootfs provisioner. It queues named operations through
