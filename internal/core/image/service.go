@@ -195,6 +195,11 @@ func (s *Service) optimizeImage(
 			slog.Error("managed image inspection failed", "image_id", imageID, "error", inspectErr)
 			return nil, warnings, inspectErr
 		}
+		if detectedOS == "" {
+			// Imported image types can be arbitrary names. Keep the declared type on the image
+			// and select generic deblob behavior when inspection did not identify a distro.
+			detectedOS = "unknown"
+		}
 	} else {
 		osResult, osErr := p.DetectOS(ctx)
 		if osErr == nil {

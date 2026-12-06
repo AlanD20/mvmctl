@@ -47,6 +47,24 @@ func TestRootfsImageInspectAdapterUsesClosedReadOnlyNamespaceFlow(t *testing.T) 
 	)
 }
 
+func TestRootfsImageInspectAdapterAcceptsAbsentOSReleaseAfterMountAdmission(t *testing.T) {
+	t.Parallel()
+
+	fixture := newTestRootfsImageInspectFixture(t)
+	fixture.osReleaseAbsent = true
+	outcome, err := fixture.adapter().InspectImage(t.Context(), fixture.lease, FilesystemExt4)
+	require.NoError(t, err)
+	assert.Equal(t, imageInspectEffectStateUnchanged, outcome.state)
+	assert.Empty(t, outcome.osType)
+	assert.True(t, fixture.loop.state.released)
+
+	fixture = newTestRootfsImageInspectFixture(t)
+	fixture.osReleaseAbsent = true
+	fixture.etcOSReleaseUnavailable = true
+	_, err = fixture.adapter().InspectImage(t.Context(), fixture.lease, FilesystemExt4)
+	require.ErrorIs(t, err, unix.ELOOP)
+}
+
 func TestRootfsImageInspectAdapterUsesValidRawImageSource(t *testing.T) {
 	t.Parallel()
 
@@ -465,6 +483,7 @@ type testRootfsImageInspectFixture struct {
 	mountpointIdentityChanged bool
 	changeSecondSnapshot      bool
 	etcOSReleaseUnavailable   bool
+	osReleaseAbsent           bool
 	cancelDuringRead          context.CancelFunc
 	cancelAfterLock           context.CancelFunc
 	runtimeMode               uint32
@@ -621,6 +640,9 @@ func (fixture *testRootfsImageInspectFixture) openAt2(
 	}
 	if path == "etc/os-release" || path == "usr/lib/os-release" {
 		assert.Equal(fixture.t, 13, fd)
+		if fixture.osReleaseAbsent {
+			return -1, unix.ENOENT
+		}
 		return 14, nil
 	}
 	fixture.openAt2Count++

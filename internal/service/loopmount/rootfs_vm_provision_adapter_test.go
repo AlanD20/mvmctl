@@ -27,6 +27,7 @@ func TestRootfsVMProvisionAdapterConvergedReplayUsesClosedReadWriteFlow(t *testi
 	t.Parallel()
 
 	fixture := newTestRootfsVMProvisionFixture(t)
+	fixture.selectRawRootfs(FilesystemExt4)
 	fixture.reportedFilesystemOverhead = 8 << 20
 	outcome, err := fixture.adapter().ProvisionVM(t.Context(), fixture.base.lease, FilesystemExt4, VMProvisionPlan{
 		ResizeBytes: fixture.target,
@@ -39,12 +40,12 @@ func TestRootfsVMProvisionAdapterConvergedReplayUsesClosedReadWriteFlow(t *testi
 	assert.False(t, fixture.base.unlocked)
 	require.Len(t, fixture.base.mounts, 2)
 	if diff := cmp.Diff(testRootfsInspectMountCall{
-		source: "/dev/loop3p1", target: rootfsInspectMountPath, filesystem: "ext4", flags: rootfsProvisionMountFlags,
+		source: "/dev/loop3", target: rootfsInspectMountPath, filesystem: "ext4", flags: rootfsProvisionMountFlags,
 	}, fixture.base.mounts[1], cmp.AllowUnexported(testRootfsInspectMountCall{})); diff != "" {
 		t.Errorf("read-write mount mismatch (-want +got):\n%s", diff)
 	}
 	assertRootfsInspectEventOrder(t, fixture.base.events,
-		"syncfs", "close:13", "unmount", "partition-close:41", "loop-clear", "close:11", "close:10", "backing-fsync",
+		"syncfs", "close:13", "unmount", "loop-clear", "close:11", "close:10", "backing-fsync",
 	)
 }
 
@@ -56,6 +57,7 @@ func TestRootfsVMProvisionAdapterFirstGrowConvergesBackingAndExtFilesystem(t *te
 	oldBytes := minimumRootfsBytes
 	targetBytes := oldBytes * 2
 	fixture := newTestRootfsVMProvisionFixture(t)
+	fixture.selectRawRootfs(FilesystemExt4)
 	fixture.target = targetBytes
 	fixture.backingBytes = oldBytes
 	fixture.initialFilesystemBytes = oldBytes
@@ -85,11 +87,149 @@ func TestRootfsVMProvisionAdapterFirstGrowConvergesBackingAndExtFilesystem(t *te
 	assert.Zero(t, outcome.filesWritten)
 	assert.Equal(t, 1, fixture.truncateCalls)
 	wantCommands := [][]string{
-		{rootfsE2fsckPath, "-f", "-p", "/dev/loop3p1"},
-		{rootfsResize2fsPath, "/dev/loop3p1"},
+		{rootfsE2fsckPath, "-f", "-p", "/dev/loop3"},
+		{rootfsResize2fsPath, "/dev/loop3"},
 	}
 	if diff := cmp.Diff(wantCommands, commands); diff != "" {
 		t.Errorf("first-grow commands mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestRootfsVMProvisionAdapterUsesExtRootBesideEFI(t *testing.T) {
+	t.Parallel()
+
+	fixture := newTestRootfsVMProvisionFixture(t)
+	// Model a partition whose capacity is smaller than the whole image. Same-size
+	// provisioning is allowed and a growth request would need a new partition table.
+	const rootPartitionBytes = minimumRootfsBytes / 2
+	fixture.initialFilesystemBytes = rootPartitionBytes
+	fixture.base.partitions.state.devices = append(fixture.base.partitions.state.devices,
+		rootfsPartitionDevice{number: 2, fd: 42, identity: rootfsBlockIdentity{major: 259, minor: 2}})
+	probe := newTestRootfsFilesystemProbeFixture(3)
+	probe.identities[40] = fixture.base.loop.state.identity
+	probe.identities[41] = fixture.base.partitions.state.devices[0].identity
+	probe.identities[42] = fixture.base.partitions.state.devices[1].identity
+	probe.results = []*system.RunResult{
+		{ExitCode: rootfsBlkidNoSignatureExitCode},
+		{ExitCode: 0, Stdout: "ext4\n"},
+		{ExitCode: 0, Stdout: "vfat\n"},
+	}
+	adapter := fixture.adapter()
+	adapter.deps.deviceBytes = func(context.Context, int) (uint64, error) { return rootPartitionBytes, nil }
+	adapter.deps.probeFilesystem = func(
+		ctx context.Context, filesystem Filesystem, loop *rootfsLoopDevice, partitions *rootfsPartitionSet,
+	) (*rootfsSelectedSource, error) {
+		selected, err := probeRootfsMountSource(ctx, probe.dependencies(), filesystem, loop, partitions)
+		fixture.base.source = selected
+		return selected, err
+	}
+
+	outcome, err := adapter.ProvisionVM(t.Context(), fixture.base.lease, FilesystemExt4,
+		VMProvisionPlan{ResizeBytes: fixture.target})
+	require.NoError(t, err)
+	assert.Equal(t, vmProvisionEffectStateModified, outcome.state)
+	assert.Equal(t, fixture.target, outcome.rootfsBytes)
+	assert.Zero(t, outcome.commandsRun)
+	assert.Zero(t, fixture.truncateCalls)
+	require.Len(t, fixture.base.mounts, 2)
+	assert.Equal(t, "/dev/loop3p1", fixture.base.mounts[1].source)
+}
+
+func TestRootfsVMProvisionAdapterRefusesPartitionGrowthBeforeChangingBacking(t *testing.T) {
+	t.Parallel()
+
+	const originalBytes = minimumRootfsBytes
+	fixture := newTestRootfsVMProvisionFixture(t)
+	_, err := fixture.adapter().ProvisionVM(t.Context(), fixture.base.lease, FilesystemExt4,
+		VMProvisionPlan{ResizeBytes: originalBytes * 2})
+	require.ErrorContains(t, err, "without repartitioning")
+	assert.Equal(t, uint64(originalBytes), fixture.backingBytes)
+	assert.Zero(t, fixture.truncateCalls)
+	assert.Zero(t, fixture.rootfsMountCalls)
+}
+
+func TestRootfsVMProvisionAdapterAllowsOnlySameSizeXFS(t *testing.T) {
+	t.Parallel()
+
+	const existing = minimumRootfsBytes
+	request := VMProvisionRequest{
+		CacheLocator: "/srv/mvm-cache", VMID: testVMID,
+		ExpectedRootfsBytes: existing, Filesystem: FilesystemXFS, Plan: VMProvisionPlan{ResizeBytes: existing},
+	}
+	require.NoError(t, request.Validate())
+
+	fixture := newTestRootfsVMProvisionFixture(t)
+	fixture.selectRawRootfs(FilesystemXFS)
+	fixture.filesystemMagic = unix.XFS_SUPER_MAGIC
+	outcome, err := fixture.adapter().ProvisionVM(t.Context(), fixture.base.lease, request.Filesystem, request.Plan)
+	require.NoError(t, err)
+	assert.Equal(t, vmProvisionEffectStateModified, outcome.state)
+	assert.Equal(t, uint64(existing), outcome.rootfsBytes)
+	assert.Zero(t, outcome.commandsRun)
+	assert.Zero(t, fixture.truncateCalls)
+
+	request.Plan.ResizeBytes = existing * 2
+	require.ErrorContains(t, request.Validate(), "XFS resize is unsupported")
+	fixture = newTestRootfsVMProvisionFixture(t)
+	_, err = fixture.adapter().ProvisionVM(t.Context(), fixture.base.lease, request.Filesystem, request.Plan)
+	require.ErrorContains(t, err, "XFS resize is unsupported")
+	assert.Equal(t, uint64(existing), fixture.backingBytes)
+	assert.Zero(t, fixture.truncateCalls)
+	assert.Empty(t, fixture.base.mounts)
+}
+
+func TestRootfsVMProvisionAdapterBtrfsConvergesAndReplaysUsingDeviceExtent(t *testing.T) {
+	t.Parallel()
+
+	// Model a data profile reporting half the raw capacity in statfs. The mocked
+	// Btrfs device ioctl reports the raw extent independently of that accounting.
+	const original = uint64(256 << 20)
+	const target = original * 2
+	device := rootfsBtrfsDeviceInfo{id: 7, path: "/dev/loop3", bytes: original, sectorBytes: 4096}
+	backingBytes := original
+	for _, attempt := range []struct {
+		name      string
+		truncates int
+		growCalls uint32
+	}{
+		{name: "first grow", truncates: 1, growCalls: 1},
+		{name: "retry at target"},
+	} {
+		t.Run(attempt.name, func(t *testing.T) {
+			fixture := newTestRootfsVMProvisionFixture(t)
+			fixture.selectRawRootfs(FilesystemBtrfs)
+			fixture.filesystemMagic = unix.BTRFS_SUPER_MAGIC
+			fixture.target = target
+			fixture.initialFilesystemBytes = target
+			fixture.reportedFilesystemOverhead = target / 2
+			fixture.backingBytes = backingBytes
+			fixture.base.lease.admittedBytes = backingBytes
+			fixture.base.lease.metadata.size = backingBytes
+			fixture.base.lease.expectedBytes = original
+			fixture.runTool = func(_ context.Context, args []string, _ system.RunCmdOpts) (*system.RunResult, error) {
+				require.Equal(
+					t,
+					[]string{rootfsBtrfsPath, "filesystem", "resize", "7:max", rootfsInspectMountPath},
+					args,
+				)
+				device.bytes = target
+				return &system.RunResult{ExitCode: 0}, nil
+			}
+			adapter := fixture.adapter()
+			adapter.deps.btrfsDeviceInfo = func(_ context.Context, fd int) (rootfsBtrfsDeviceInfo, error) {
+				require.Equal(t, 13, fd)
+				return device, nil
+			}
+			outcome, err := adapter.ProvisionVM(t.Context(), fixture.base.lease, FilesystemBtrfs,
+				VMProvisionPlan{ResizeBytes: target})
+			require.NoError(t, err)
+			assert.Equal(t, vmProvisionEffectStateModified, outcome.state)
+			assert.Equal(t, target, outcome.rootfsBytes)
+			assert.Equal(t, attempt.growCalls, outcome.commandsRun)
+			assert.Equal(t, attempt.truncates, fixture.truncateCalls)
+			assert.Equal(t, target, device.bytes)
+			backingBytes = fixture.backingBytes
+		})
 	}
 }
 
@@ -115,6 +255,7 @@ func TestRootfsVMProvisionAdapterClassifiesBackingGrowFaults(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			oldBytes := minimumRootfsBytes
 			fixture := newTestRootfsVMProvisionFixture(t)
+			fixture.selectRawRootfs(FilesystemExt4)
 			fixture.target = oldBytes * 2
 			fixture.backingBytes = oldBytes
 			fixture.initialFilesystemBytes = oldBytes
@@ -131,7 +272,7 @@ func TestRootfsVMProvisionAdapterClassifiesBackingGrowFaults(t *testing.T) {
 			require.Error(t, err)
 			assert.Equal(t, tc.want, outcome.state)
 			assert.Equal(t, 1, fixture.truncateCalls)
-			assert.NotContains(t, fixture.base.events, "attach")
+			assert.Zero(t, fixture.rootfsMountCalls)
 		})
 	}
 }
@@ -186,6 +327,7 @@ func TestRootfsVMProvisionAdapterClassifiesGrowToolAndRemountFaults(t *testing.T
 		t.Run(name, func(t *testing.T) {
 			oldBytes := minimumRootfsBytes
 			fixture := newTestRootfsVMProvisionFixture(t)
+			fixture.selectRawRootfs(FilesystemExt4)
 			fixture.target = oldBytes * 2
 			fixture.backingBytes = oldBytes
 			fixture.initialFilesystemBytes = oldBytes
@@ -231,6 +373,7 @@ func TestRootfsVMProvisionAdapterClassifiesGrowRunnerContextErrorsAndCleansCapab
 			}
 			oldBytes := minimumRootfsBytes
 			fixture := newTestRootfsVMProvisionFixture(t)
+			fixture.selectRawRootfs(FilesystemExt4)
 			fixture.target = oldBytes * 2
 			fixture.backingBytes = oldBytes
 			fixture.initialFilesystemBytes = oldBytes
@@ -531,48 +674,11 @@ func TestConvergeRootfsProvisionGrowUsesOnlyFilesystemSpecificFixedTools(t *test
 	t.Parallel()
 
 	const target = uint64(256 << 20)
-	t.Run("btrfs_online", func(t *testing.T) {
-		var probes int
-		var gotCommand []string
-		tracker := &rootfsProvisionTracker{}
-		commandsRun := uint32(0)
-		deps := rootfsVMProvisionDeps{
-			fstatfs: func(_ context.Context, _ int, stat *unix.Statfs_t) error {
-				probes++
-				stat.Bsize = 4096
-				stat.Blocks = target / 4096
-				if probes == 1 {
-					stat.Blocks--
-				}
-				return nil
-			},
-			run: func(
-				_ context.Context,
-				args []string,
-				_ system.RunCmdOpts,
-			) (*system.RunResult, error) {
-				gotCommand = slices.Clone(args)
-				return &system.RunResult{ExitCode: 0}, nil
-			},
-		}
-		rootFD, mounted, err := convergeRootfsProvisionGrow(
-			t.Context(), deps, nil, nil, FilesystemBtrfs, "", target, 13, true, tracker, &commandsRun,
-		)
-		require.NoError(t, err)
-		assert.Equal(t, 13, rootFD)
-		assert.True(t, mounted)
-		assert.Equal(t, uint32(1), commandsRun)
-		if diff := cmp.Diff(
-			[]string{rootfsBtrfsPath, "filesystem", "resize", "max", rootfsInspectMountPath},
-			gotCommand,
-		); diff != "" {
-			t.Errorf("btrfs grow command mismatch (-want +got):\n%s", diff)
-		}
-	})
-
 	t.Run("ext_offline", func(t *testing.T) {
 		fixture := newTestRootfsVMProvisionFixture(t)
+		fixture.selectRawRootfs(FilesystemExt4)
 		fixture.target = target
+		fixture.backingBytes = target
 		fixture.initialFilesystemBytes = target - 4096
 		deps := fixture.adapter().deps
 		fixture.base.openAt2Count = 2
@@ -1550,6 +1656,8 @@ type testRootfsVMProvisionFixture struct {
 	backingBytes               uint64
 	initialFilesystemBytes     uint64
 	reportedFilesystemOverhead uint64
+	filesystemMagic            int64
+	deviceExtent               uint64
 	extGrowCompleted           bool
 	resizeDoesNotGrow          bool
 	filesystemStatCalls        int
@@ -1575,16 +1683,29 @@ func newTestRootfsVMProvisionFixture(t *testing.T) *testRootfsVMProvisionFixture
 		target:                 minimumRootfsBytes,
 		backingBytes:           minimumRootfsBytes,
 		initialFilesystemBytes: minimumRootfsBytes,
+		filesystemMagic:        unix.EXT4_SUPER_MAGIC,
 	}
 	fixture.base.lease.access = rootfsReadWrite
+	fixture.base.lease.expectedBytes = fixture.target
 	fixture.base.lease.admittedBytes = fixture.target
 	fixture.base.lease.metadata.size = fixture.target
 	fixture.base.loop.state.access = rootfsReadWrite
 	return fixture
 }
 
+func (fixture *testRootfsVMProvisionFixture) selectRawRootfs(filesystem Filesystem) {
+	fixture.base.partitions.state.devices = nil
+	selected := fixture.base.source.state
+	selected.kind = rootfsMountSourceRaw
+	selected.partition = 0
+	selected.identity = fixture.base.loop.state.identity
+	selected.fd = fixture.base.loop.state.fd
+	selected.filesystem = filesystem
+}
+
 func (fixture *testRootfsVMProvisionFixture) adapter() *rootfsVMProvisionAdapter {
 	baseDeps := fixture.base.deps()
+	fixture.deviceExtent = fixture.backingBytes
 	deps := rootfsVMProvisionDeps{
 		lockOSThread: baseDeps.lockOSThread, unlockOSThread: baseDeps.unlockOSThread,
 		unshare: baseDeps.unshare,
@@ -1619,7 +1740,7 @@ func (fixture *testRootfsVMProvisionFixture) adapter() *rootfsVMProvisionAdapter
 			if fixture.reportedFilesystemOverhead != 0 {
 				capacity -= fixture.reportedFilesystemOverhead
 			}
-			stat.Type = unix.EXT4_SUPER_MAGIC
+			stat.Type = fixture.filesystemMagic
 			stat.Bsize = 4096
 			stat.Blocks = capacity / 4096
 			return nil
@@ -1698,7 +1819,15 @@ func (fixture *testRootfsVMProvisionFixture) adapter() *rootfsVMProvisionAdapter
 			fixture.t.Error("unexpected directory read")
 			return 0, errors.New("unexpected directory read")
 		},
-		deviceBytes: func(context.Context, int) (uint64, error) { return fixture.target, nil },
+		deviceBytes: func(context.Context, int) (uint64, error) { return fixture.deviceExtent, nil },
+		refreshLoopBytes: func(_ context.Context, fd int) error {
+			assert.Equal(fixture.t, fixture.base.loop.state.fd, fd)
+			fixture.deviceExtent = fixture.backingBytes
+			return nil
+		},
+		btrfsDeviceInfo: func(context.Context, int) (rootfsBtrfsDeviceInfo, error) {
+			return rootfsBtrfsDeviceInfo{}, errors.New("unexpected Btrfs device extent probe")
+		},
 		tempName: func(context.Context) (string, error) {
 			return ".mvmctl-provision-00000000000000000000000000000001", nil
 		},

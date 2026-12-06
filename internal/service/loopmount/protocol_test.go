@@ -118,7 +118,7 @@ func TestVMProvisionRequestRejectsUntrustedAuthorityAndUnboundedValues(t *testin
 			wantErr: "VM ID",
 		},
 		"unsupported filesystem": {
-			mutate:  func(request *VMProvisionRequest) { request.Filesystem = Filesystem("xfs") },
+			mutate:  func(request *VMProvisionRequest) { request.Filesystem = Filesystem("vfat") },
 			wantErr: "filesystem",
 		},
 		"rootfs below hard minimum": {
