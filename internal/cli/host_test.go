@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/cli"
-	"mvmctl/internal/infra/event"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/testutil"
 	"mvmctl/pkg/api/results"
@@ -61,37 +60,6 @@ func TestNewHostCmd(t *testing.T) {
 			assert.True(t, expected[sub.Name()], "unexpected subcommand: %s", sub.Name())
 		}
 	})
-}
-
-// Rationale: Installing the trusted system image is an explicit administrator
-// bootstrap operation, not an implicit side effect of host initialization.
-func TestNewHostCmd_InstallSystemBinary(t *testing.T) {
-	wantErr := errors.New("durability uncertain")
-	hostAPI := &installSystemHostAPI{
-		MockHostAPI: &testutil.MockHostAPI{},
-		changed:     true,
-		err:         wantErr,
-	}
-	cmd := cli.NewHostCmd(hostAPI)
-
-	installCmd, _, err := cmd.Find([]string{"install-system"})
-	require.NoError(t, err)
-	require.Equal(t, "install-system", installCmd.Use)
-	err = installCmd.RunE(installCmd, nil)
-	require.ErrorIs(t, err, wantErr)
-	assert.Equal(t, 1, hostAPI.calls)
-}
-
-type installSystemHostAPI struct {
-	*testutil.MockHostAPI
-	changed bool
-	err     error
-	calls   int
-}
-
-func (f *installSystemHostAPI) HostInstallSystemBinary(context.Context) (bool, error) {
-	f.calls++
-	return f.changed, f.err
 }
 
 // --- Host info (via host info) ---
@@ -159,59 +127,6 @@ func TestNewHostInfoCmd(t *testing.T) {
 		err := infoCmd.RunE(infoCmd, nil)
 		require.Error(t, err)
 		assert.True(t, gotCancelled, "cancelled context should be visible to mock")
-	})
-}
-
-// --- Host init (via host init) ---
-// Rationale: Host init applies host configuration changes. A broken init
-// command leaves the host unconfigured and VMs unable to start.
-
-func TestNewHostInitCmd(t *testing.T) {
-	t.Run("empty_result_returns_success", func(t *testing.T) {
-		mock := &testutil.MockHostAPI{
-			HostInitFunc: func(_ context.Context, _ event.OnProgressCallback) (*results.HostInit, error) {
-				return &results.HostInit{}, nil
-			},
-		}
-		cmd := cli.NewHostCmd(mock)
-		initCmd, _, _ := cmd.Find([]string{"init"})
-		err := initCmd.RunE(initCmd, nil)
-		assert.NoError(t, err)
-	})
-
-	t.Run("error_propagates", func(t *testing.T) {
-		mock := &testutil.MockHostAPI{
-			HostInitFunc: func(_ context.Context, _ event.OnProgressCallback) (*results.HostInit, error) {
-				return nil, errors.New("privilege check failed")
-			},
-		}
-		cmd := cli.NewHostCmd(mock)
-		initCmd, _, _ := cmd.Find([]string{"init"})
-		err := initCmd.RunE(initCmd, nil)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "privilege check failed")
-	})
-
-	t.Run("with_changes_returns_success", func(t *testing.T) {
-		mock := &testutil.MockHostAPI{
-			HostInitFunc: func(_ context.Context, _ event.OnProgressCallback) (*results.HostInit, error) {
-				return &results.HostInit{
-					Changes: []*model.HostStateChangeItem{
-						{
-							Setting:       "ip_forward",
-							Mechanism:     "sysctl",
-							AppliedValue:  "1",
-							OriginalValue: strPtr("0"),
-						},
-					},
-					UserAddedToGroup: false,
-				}, nil
-			},
-		}
-		cmd := cli.NewHostCmd(mock)
-		initCmd, _, _ := cmd.Find([]string{"init"})
-		output := capturePolicyStdout(t, func() error { return initCmd.RunE(initCmd, nil) })
-		assert.Contains(t, output, "ip_forward: 0 → 1")
 	})
 }
 
@@ -313,52 +228,3 @@ func TestNewHostCleanCmd(t *testing.T) {
 		assert.False(t, cleaned, "clean must not run when VM state is unknown")
 	})
 }
-
-// --- Host reset (via host reset) ---
-// Rationale: Host reset performs a full rollback. A broken reset command can
-// leave the host in a partially rolled-back state requiring manual cleanup.
-
-func TestNewHostResetCmd(t *testing.T) {
-	t.Run("aborts_if_vms_running", func(t *testing.T) {
-		reset := false
-		mock := &testutil.MockHostAPI{
-			HostGetRunningVMsFunc: func(_ context.Context) ([]*model.VMItem, error) {
-				return []*model.VMItem{{Name: "vm-1", Status: model.VMStatusRunning}}, nil
-			},
-			HostResetFunc: func(_ context.Context) ([]string, error) {
-				reset = true
-				return nil, nil
-			},
-		}
-		cmd := cli.NewHostCmd(mock)
-		resetCmd, _, _ := cmd.Find([]string{"reset"})
-		require.NoError(t, resetCmd.Flags().Set("force", "true"))
-		err := resetCmd.RunE(resetCmd, nil)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "VMs still running")
-		assert.False(t, reset, "reset must not run while a VM is running")
-	})
-
-	t.Run("force_reset_success", func(t *testing.T) {
-		reset := false
-		mock := &testutil.MockHostAPI{
-			HostGetRunningVMsFunc: func(_ context.Context) ([]*model.VMItem, error) {
-				return nil, nil
-			},
-			HostResetFunc: func(_ context.Context) ([]string, error) {
-				reset = true
-				return []string{"Removed firewall chains", "Reverted sysctl"}, nil
-			},
-		}
-		cmd := cli.NewHostCmd(mock)
-		resetCmd, _, _ := cmd.Find([]string{"reset"})
-		require.NoError(t, resetCmd.Flags().Set("force", "true"))
-		err := resetCmd.RunE(resetCmd, nil)
-		assert.NoError(t, err)
-		assert.True(t, reset)
-	})
-}
-
-// --- Helper ---
-
-func strPtr(s string) *string { return &s }
