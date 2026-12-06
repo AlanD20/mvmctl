@@ -4,23 +4,21 @@ The administrator uninstaller removes an initialized v0.3.0 installation and eve
 data. This includes running VMs, snapshots, volumes, images, kernels, cached SSH keys and configuration. Export
 anything you want to keep before continuing. Other operators must stop using mvmctl during the uninstall.
 
-Use the scripts from the same source version as the installed binary. Python 3.10 or later is required;
-`uninstall.py` and `uninstall_files.py` must stay together in `scripts/`.
-
-Preview the selected paths first:
+Run the hosted v0.3.0 uninstaller with Python 3.10 or later and administrator access:
 
 ```bash
-sudo python3 scripts/uninstall.py --dry-run
+curl -fsSL https://mvmctl.aland20.com/uninstall.sh | bash
 ```
 
-Then run the uninstall and type `UNINSTALL MVMCTL` when prompted:
+Type `UNINSTALL MVMCTL` when prompted. To preview the selected paths, add `--dry-run`:
 
 ```bash
-sudo python3 scripts/uninstall.py
+curl -fsSL https://mvmctl.aland20.com/uninstall.sh | bash -s -- --dry-run
 ```
 
-For unattended use, `--yes` supplies the same confirmation. It permanently deletes data; it is not a repair flag.
-The dry run reads installation records without invoking mvm or creating a database.
+The dry run reads installation records without invoking mvm or creating a database. For unattended deletion,
+pass `--yes`. From a matching source checkout, you can also run `sudo python3 scripts/uninstall.py` with
+`uninstall_files.py` beside it in `scripts/`.
 
 ## What it removes
 
@@ -39,7 +37,7 @@ Custom paths that are not recorded cannot be discovered automatically. Add an op
 configuration directory explicitly; options may be repeated:
 
 ```bash
-sudo python3 scripts/uninstall.py --dry-run \
+curl -fsSL https://mvmctl.aland20.com/uninstall.sh | bash -s -- --dry-run \
   --cache alice=/srv/alice/mvm-cache --config alice=/srv/alice/mvm-config
 ```
 

@@ -102,17 +102,15 @@ See [docs/REFERENCES.md](docs/REFERENCES.md) for the complete command reference 
 
 ## Uninstall
 
-To remove an initialized v0.3.0 installation and all enrolled operators' managed data, preview the administrator
-script before confirming deletion:
+Remove mvmctl and all enrolled operators' managed data with the hosted uninstaller:
 
 ```bash
-sudo python3 scripts/uninstall.py --dry-run
-sudo python3 scripts/uninstall.py
+curl -fsSL https://mvmctl.aland20.com/uninstall.sh | bash
 ```
 
-This removes VMs, artifacts, managed keys and installation state. External asset mirrors, original external SSH
-files and shared system packages are preserved. See [uninstall and reinstall](docs/UNINSTALL.md) for custom paths,
-confirmation options and cleanup failures. It is not a legacy-state migration tool.
+Type `UNINSTALL MVMCTL` when prompted. The script removes VMs, artifacts, managed keys, and installation state.
+It preserves external asset mirrors, original external SSH files, and shared system packages. See
+[uninstall and reinstall](docs/UNINSTALL.md) for an optional dry run, custom paths, and recovery.
 
 ## Quick Start
 
