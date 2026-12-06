@@ -827,10 +827,14 @@ mvm exec [VM_SELECTOR] [-- <command>...] [flags]
 | `VM_SELECTOR` | VM name, ID, MAC, or IP (positional, required) | — |
 | (args after `--`) | Command to execute (omit for interactive shell) | — |
 | `--user, -u TEXT` | User to run the command as | `root` |
-| `--timeout, -t N` | Vsock agent connect/probe timeout in seconds | `0` uses `defaults.vm.vsock_probe_timeout` (built-in: 5 seconds) |
+| `--timeout, -t N` | Vsock agent connection setup timeout in seconds | `0` uses `defaults.vm.vsock_probe_timeout` (built-in: 5 seconds) |
 | `--no-sync` | Skip final `sync()` after command | `false` |
 | `--allow-vm-exec` | Permit this non-interactive source command to request policy-authorized VM-to-VM execution | `false` |
 | `--port, -p N` | Vsock port for the guest agent | `1024` |
+
+The setup timeout covers opening the connection, negotiating the agent protocol, and sending the initial request.
+An interactive shell also waits for the terminal acknowledgement within that budget. The command or shell can run
+longer after setup completes.
 
 **Examples:**
 
@@ -841,7 +845,7 @@ mvm exec my-vm
 # Run a command
 mvm exec my-vm -- ls -la /etc
 
-# With timeout
+# Allow up to 30 seconds for connection setup
 mvm exec my-vm --timeout 30 -- apt-get update
 
 # As a different user

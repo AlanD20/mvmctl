@@ -186,6 +186,40 @@ func walkWithSymlinks(baseDir, currentDir string, stack []string) ([]fileEntry, 
 
 // --- FTCopyToVM (host -> VM push) ---
 
+// openFileTransfer keeps the agent setup deadline through the JSON acknowledgment.
+func (c *Client) openFileTransfer(ctx context.Context) (_ *agentSetup, returnErr error) {
+	conn, err := c.openAgent(ctx)
+	if err != nil {
+		slog.Error("ft: vsock dial and handshake failed", "vm_id", c.item.VmID, "error", err)
+		return nil, fmt.Errorf("vsock connection failed: %w", err)
+	}
+	defer func() {
+		if returnErr != nil {
+			_ = conn.Close()
+		}
+	}()
+
+	req := execRequest{
+		ID:    "1",
+		Type:  requestTypeFileTransfer,
+		Token: c.item.Token,
+	}
+	if err := SendFrame(conn, req); err != nil {
+		slog.Error("ft: send handshake failed", "vm_id", c.item.VmID, "error", err)
+		return nil, fmt.Errorf("send handshake failed: %w", conn.failure(err))
+	}
+
+	var resp execResponse
+	if err := readFrameRaw(conn, &resp); err != nil {
+		slog.Error("ft: read handshake response failed", "vm_id", c.item.VmID, "error", err)
+		return nil, fmt.Errorf("read handshake response failed: %w", conn.failure(err))
+	}
+	if resp.Type != responseTypeFTReady {
+		return nil, fmt.Errorf("unexpected handshake response type: %s", resp.Type)
+	}
+	return conn, nil
+}
+
 // FTCopyToVM copies files from the host to the VM using the binary frame protocol.
 // It connects to the guest agent, performs a JSON handshake, then switches to
 // binary frames to push each file.
@@ -202,32 +236,11 @@ func (c *Client) FTCopyToVM(
 	noSync bool,
 	onProgress event.OnDownloadCallback,
 ) (*FTResult, error) {
-	conn, err := c.ensureAgent(ctx)
+	conn, err := c.openFileTransfer(ctx)
 	if err != nil {
-		slog.Error("ft: vsock dial and handshake failed", "vm_id", c.item.VmID, "error", err)
-		return nil, fmt.Errorf("vsock connection failed: %w", err)
+		return nil, err
 	}
 	defer conn.Close()
-
-	// --- JSON handshake ---
-	req := execRequest{
-		ID:    "1",
-		Type:  requestTypeFileTransfer,
-		Token: c.item.Token,
-	}
-	if err := SendFrame(conn, req); err != nil {
-		slog.Error("ft: send handshake failed", "vm_id", c.item.VmID, "error", err)
-		return nil, fmt.Errorf("send handshake failed: %w", err)
-	}
-
-	var resp execResponse
-	if err := readFrameRaw(conn, &resp); err != nil {
-		slog.Error("ft: read handshake response failed", "vm_id", c.item.VmID, "error", err)
-		return nil, fmt.Errorf("read handshake response failed: %w", err)
-	}
-	if resp.Type != responseTypeFTReady {
-		return nil, fmt.Errorf("unexpected handshake response type: %s", resp.Type)
-	}
 
 	// --- Switch to binary frames ---
 
@@ -255,7 +268,10 @@ func (c *Client) FTCopyToVM(
 	})
 	if err := agent.WriteFTFrame(conn, agent.FtPush, pushPayload); err != nil {
 		slog.Error("ft: write push frame", "error", err)
-		return nil, fmt.Errorf("write push frame: %w", err)
+		return nil, fmt.Errorf("write push frame: %w", conn.failure(err))
+	}
+	if err := conn.finish(); err != nil {
+		return nil, err
 	}
 
 	// Read MKDIR acknowledgement.
@@ -477,32 +493,11 @@ func (c *Client) FTCopyFromVM(
 	overwrite bool,
 	onProgress event.OnDownloadCallback,
 ) (*FTResult, error) {
-	conn, err := c.ensureAgent(ctx)
+	conn, err := c.openFileTransfer(ctx)
 	if err != nil {
-		slog.Error("ft: vsock dial and handshake failed", "vm_id", c.item.VmID, "error", err)
-		return nil, fmt.Errorf("vsock connection failed: %w", err)
+		return nil, err
 	}
 	defer conn.Close()
-
-	// --- JSON handshake ---
-	req := execRequest{
-		ID:    "1",
-		Type:  requestTypeFileTransfer,
-		Token: c.item.Token,
-	}
-	if err := SendFrame(conn, req); err != nil {
-		slog.Error("ft: send handshake failed", "vm_id", c.item.VmID, "error", err)
-		return nil, fmt.Errorf("send handshake failed: %w", err)
-	}
-
-	var resp execResponse
-	if err := readFrameRaw(conn, &resp); err != nil {
-		slog.Error("ft: read handshake response failed", "vm_id", c.item.VmID, "error", err)
-		return nil, fmt.Errorf("read handshake response failed: %w", err)
-	}
-	if resp.Type != responseTypeFTReady {
-		return nil, fmt.Errorf("unexpected handshake response type: %s", resp.Type)
-	}
 
 	// --- Determine destination directory mode ---
 	// Directory mode: dest ends with "/" or is an existing directory.
@@ -531,7 +526,10 @@ func (c *Client) FTCopyFromVM(
 	})
 	if err := agent.WriteFTFrame(conn, agent.FtPull, pullPayload); err != nil {
 		slog.Error("ft: write pull frame", "error", err)
-		return nil, fmt.Errorf("write pull frame: %w", err)
+		return nil, fmt.Errorf("write pull frame: %w", conn.failure(err))
+	}
+	if err := conn.finish(); err != nil {
+		return nil, err
 	}
 
 	var totalFiles, fileErrors int

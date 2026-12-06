@@ -158,13 +158,15 @@ func (c *Client) exec(
 	sourceSessionID string,
 ) (*ExecResult, error) {
 	var conn net.Conn
+	var setup *agentSetup
 	var err error
 	if sourceSessionID != "" {
 		// The dedicated source bootstrap already proved protocol support. Upgrading here would
 		// destroy its process binding, so the explicit relay path never upgrades or downgrades.
 		conn, err = c.dialRaw(ctx)
 	} else {
-		conn, err = c.ensureAgent(ctx)
+		setup, err = c.openAgent(ctx)
+		conn = setup
 	}
 	if err != nil {
 		slog.Error("vsock dial and handshake failed", "vm_id", c.item.VmID, "error", err)
@@ -177,11 +179,9 @@ func (c *Client) exec(
 			_ = conn.Close()
 		})
 		defer stop()
-	}
-
-	// Apply overall deadline from context if set
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline) // best-effort: deadline on a closing connection is harmless
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = conn.SetDeadline(deadline)
+		}
 	}
 
 	req := execRequest{
@@ -197,8 +197,20 @@ func (c *Client) exec(
 	}
 
 	if err := SendFrame(conn, req); err != nil {
+		if setup != nil {
+			err = setup.failure(err)
+		}
 		slog.Error("vsock send exec request failed", "vm_id", c.item.VmID, "error", err)
 		return nil, errs.WrapMsg(errs.CodeVsockExecFailed, "failed to send exec request", err)
+	}
+
+	if setup != nil {
+		if err := setup.finish(); err != nil {
+			return nil, err
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = conn.SetDeadline(deadline)
+		}
 	}
 
 	// Streaming read loop — process stdout/stderr frames as they arrive,
@@ -261,7 +273,7 @@ func getTerminalSize() (rows, cols int, ok bool) {
 // SIGWINCH is forwarded to the agent as a resize JSON frame.
 // The terminal is restored when the session ends.
 func (c *Client) Shell(ctx context.Context, user string) error {
-	conn, err := c.ensureAgent(ctx)
+	conn, err := c.openAgent(ctx)
 	if err != nil {
 		slog.Error("vsock dial and handshake failed", "vm_id", c.item.VmID, "error", err)
 		return err
@@ -292,7 +304,7 @@ func (c *Client) Shell(ctx context.Context, user string) error {
 
 	if err := SendFrame(conn, req); err != nil {
 		slog.Error("vsock send exec-tty request failed", "vm_id", c.item.VmID, "error", err)
-		return errs.WrapMsg(errs.CodeVsockExecFailed, "failed to send exec-tty request", err)
+		return errs.WrapMsg(errs.CodeVsockExecFailed, "failed to send exec-tty request", conn.failure(err))
 	}
 
 	// Read the TTY acknowledgement frame. The agent always sends this
@@ -300,7 +312,7 @@ func (c *Client) Shell(ctx context.Context, user string) error {
 	slog.Debug("tty: reading TTY ack")
 	var resp execResponse
 	if err := readFrameRaw(conn, &resp); err != nil {
-		return errs.WrapMsg(errs.CodeVsockExecFailed, "failed to read TTY ack", err)
+		return errs.WrapMsg(errs.CodeVsockExecFailed, "failed to read TTY ack", conn.failure(err))
 	}
 	if resp.Error != "" {
 		return errs.New(errs.CodeVsockExecFailed,
@@ -323,8 +335,11 @@ func (c *Client) Shell(ctx context.Context, user string) error {
 			"rows", rows, "cols", cols)
 		if err := SendFrame(conn, resizeReq); err != nil {
 			slog.Error("tty: failed to send initial resize frame", "error", err)
-			return errs.WrapMsg(errs.CodeVsockExecFailed, "failed to send initial resize frame", err)
+			return errs.WrapMsg(errs.CodeVsockExecFailed, "failed to send initial resize frame", conn.failure(err))
 		}
+	}
+	if err := conn.finish(); err != nil {
+		return err
 	}
 
 	// Set terminal to raw mode
@@ -347,7 +362,7 @@ func (c *Client) Shell(ctx context.Context, user string) error {
 	stdinFile := os.NewFile(uintptr(stdinFd), "stdin-dup")
 	defer stdinFile.Close()
 
-	return relayTTY(conn, stdinFile, os.Stdout)
+	return relayTTY(conn.Conn, stdinFile, os.Stdout)
 }
 
 // crFilter wraps an io.Reader and converts carriage returns (\r, 0x0D)
@@ -481,24 +496,41 @@ func relayTTY(conn net.Conn, stdin io.ReadCloser, stdout io.Writer) error {
 	return nil
 }
 
-// ensureAgent retries dialAndHandshake until the guest agent responds or the
-// probe timeout expires. After a successful dial, it probes the agent version
-// and triggers an upgrade if the host binary is newer than the guest agent.
-// ProbeTimeout must be > 0 — callers (API layer) set it from
-// defaults.vm.vsock_probe_timeout (config default: 60s).
-// When timing is enabled, logs per-attempt vsock_dial and overall vsock_probe timing.
+// ensureAgent clears the probe budget on connections that need no further setup.
 func (c *Client) ensureAgent(ctx context.Context) (net.Conn, error) {
+	setup, err := c.openAgent(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := setup.finish(); err != nil {
+		_ = setup.Close()
+		return nil, err
+	}
+	return setup.Conn, nil
+}
+
+// openAgent retries until the agent responds or the probe timeout expires. A successful
+// connection retains the setup budget through any operation-specific handshake.
+func (c *Client) openAgent(ctx context.Context) (_ *agentSetup, returnErr error) {
 	if c.ProbeTimeout <= 0 {
 		return nil, errs.New(errs.CodeVsockConnectionFailed,
 			"agent probe timeout not set — API layer must set ProbeTimeout from config")
 	}
 
 	start := time.Now()
-	deadline := time.Now().Add(c.ProbeTimeout)
+	setup := newAgentSetup(ctx, c.ProbeTimeout)
+	defer func() {
+		if returnErr != nil {
+			_ = setup.Close()
+		}
+	}()
 	attempts := 0
 
 	for {
-		if time.Until(deadline) <= 0 {
+		if err := setupContextError(ctx); err != nil {
+			return nil, err
+		}
+		if err := setupContextError(setup.ctx); err != nil {
 			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
 			timinglog.Log("vsock_probe", elapsedMs,
 				"vm_name", c.VmName,
@@ -513,19 +545,15 @@ func (c *Client) ensureAgent(ctx context.Context) (net.Conn, error) {
 				"attempts", attempts,
 				"timeout", c.ProbeTimeout,
 			)
-			return nil, errs.New(
-				errs.CodeVsockConnectionFailed,
-				fmt.Sprintf(
-					"agent did not become reachable within %v after %d attempt(s)",
-					c.ProbeTimeout,
-					attempts,
-				),
-			)
+			message := fmt.Sprintf("agent did not become reachable within %v after %d attempt(s)",
+				c.ProbeTimeout, attempts)
+			return nil, errs.WrapMsg(errs.CodeVsockConnectionFailed, message, err)
 		}
 
 		attempts++
 
 		// Per-attempt debug logging
+		deadline, _ := setup.ctx.Deadline()
 		remaining := time.Until(deadline)
 		slog.Debug("vsock probe attempt",
 			"vm_id", c.item.VmID,
@@ -543,10 +571,13 @@ func (c *Client) ensureAgent(ctx context.Context) (net.Conn, error) {
 				return dialAndHandshake(ctx, c.item.VmID, port, attempt)
 			}
 		}
-		conn, err := dialFn(ctx, c.item.UDSPath, c.item.Port, attempts)
+		conn, err := dialFn(setup.ctx, c.item.UDSPath, c.item.Port, attempts)
 		dialElapsed := float64(time.Since(dialStart).Microseconds()) / 1000.0
 
 		if err == nil {
+			if err := setup.attach(conn); err != nil {
+				return nil, err
+			}
 			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
 			timinglog.Log("vsock_probe", elapsedMs,
 				"vm_name", c.VmName,
@@ -562,13 +593,15 @@ func (c *Client) ensureAgent(ctx context.Context) (net.Conn, error) {
 			// If skipVersionCheck is set, skip version probe and return the
 			// connection directly. Used by upgradeAgent to avoid circular calls.
 			if c.skipVersionCheck {
-				return conn, nil
+				return setup, nil
 			}
 
-			// Probe agent version
-			agentVersion, probeErr := c.probeVersion(ctx, conn)
+			agentVersion, probeErr := c.probeVersion(setup.ctx, conn)
+			if err := setup.failure(nil); err != nil {
+				return nil, err
+			}
 			if probeErr != nil {
-				conn.Close()
+				_ = setup.closeAttempt()
 				if c.upgradeInProgress {
 					// During upgrade retry, probe may fail because the agent
 					// is still restarting — just continue the probe loop.
@@ -587,16 +620,15 @@ func (c *Client) ensureAgent(ctx context.Context) (net.Conn, error) {
 			if c.upgradeInProgress && version.Compare(hostVersion, agentVersion) <= 0 {
 				c.upgradeInProgress = false
 				if c.OnUpgradeCompleted != nil {
-					c.OnUpgradeCompleted(ctx, agentVersion)
+					c.OnUpgradeCompleted(setup.ctx, agentVersion)
 				}
-				// Agent is now current — fall through to return conn.
 				c.AgentVersion = agentVersion
-				return conn, nil
+				return setup, nil
 			}
 
 			// If the host binary is newer than the guest agent, trigger upgrade.
 			if version.Compare(hostVersion, agentVersion) > 0 {
-				conn.Close()
+				_ = setup.Close()
 				if c.upgradeInProgress {
 					return nil, fmt.Errorf("upgrade already in progress for VM %s", c.VmName)
 				}
@@ -621,17 +653,17 @@ func (c *Client) ensureAgent(ctx context.Context) (net.Conn, error) {
 					return nil, ctx.Err()
 				case <-time.After(3 * time.Second):
 				}
-				// Reset deadline: agent restart takes time.
-				deadline = time.Now().Add(c.ProbeTimeout)
+				// Automatic upgrade and restart use the caller context, then reconnect with a fresh probe budget.
+				setup = newAgentSetup(ctx, c.ProbeTimeout)
 				continue
 			}
 
 			// Agent version is current — use this connection.
 			c.AgentVersion = agentVersion
 			if c.OnVersionKnown != nil {
-				c.OnVersionKnown(ctx, agentVersion)
+				c.OnVersionKnown(setup.ctx, agentVersion)
 			}
-			return conn, nil
+			return setup, nil
 		}
 
 		// Log failed dial attempt timing
@@ -644,8 +676,7 @@ func (c *Client) ensureAgent(ctx context.Context) (net.Conn, error) {
 
 		// Connection failed (agent not ready yet) — probe again after interval.
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-setup.ctx.Done():
 		case <-time.After(vsockProbeInterval):
 		}
 	}
@@ -751,6 +782,9 @@ func (c *Client) upgradeExec(ctx context.Context, command, user string, timeout 
 // connection and returns the agent's version string. The agent responds with a
 // JSON payload containing the agent_version field.
 func (c *Client) probeVersion(ctx context.Context, conn net.Conn) (string, error) {
+	if err := setupContextError(ctx); err != nil {
+		return "", err
+	}
 	req := execRequest{
 		ID:    "v:1",
 		Type:  requestTypeVersion,
