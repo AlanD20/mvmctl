@@ -296,6 +296,9 @@ image:
 
 Import a local image file or copy a VM's rootfs.
 
+If a pull or import finishes but setting the default fails, reapply the same declaration to retry selection
+for the saved image. After selection completes, reapplying preserves any later default chosen by the operator.
+
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `source` | `string` | **Yes** | — | File path, or `"@vm:<name>"` to import a VM's rootfs. |

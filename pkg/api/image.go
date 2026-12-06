@@ -242,7 +242,7 @@ func (op *Operation) ImagePullWithResult(
 				slog.Info("Image already exists", "path", existing.Path)
 				if input.SetDefault {
 					if err := op.Repos.Image.SetDefault(ctx, existing.ID); err != nil {
-						return &results.ImagePullResult{Image: existing, Created: false},
+						return &results.ImagePullResult{Image: existing, DefaultPending: true},
 							errs.WrapMsg(errs.CodeImagePullFailed, "failed to set default image", err)
 					}
 					existing.IsDefault = true
@@ -362,7 +362,7 @@ func (op *Operation) ImagePullWithResult(
 	}
 	if input.SetDefault || (existing != nil && existing.IsDefault) {
 		if err := op.Repos.Image.SetDefault(ctx, imageItem.ID); err != nil {
-			return &results.ImagePullResult{Image: imageItem, Created: created},
+			return &results.ImagePullResult{Image: imageItem, Created: created, DefaultPending: true},
 				errs.WrapMsg(errs.CodeImagePullFailed, "failed to set default image", err)
 		}
 		imageItem.IsDefault = true
@@ -441,7 +441,7 @@ func (op *Operation) ImageImportWithResult(
 			slog.Info("Image already exists", "path", existing.Path)
 			if resolved.SetDefault {
 				if err := op.Repos.Image.SetDefault(ctx, existing.ID); err != nil {
-					return &results.ImageImportResult{Image: existing, Created: false},
+					return &results.ImageImportResult{Image: existing, DefaultPending: true},
 						errs.WrapMsg(errs.CodeImageImportFailed, "failed to set default image", err)
 				}
 				existing.IsDefault = true
@@ -599,7 +599,7 @@ func (op *Operation) ImageImportWithResult(
 	}
 	if input.SetDefault || (existing != nil && existing.IsDefault) {
 		if err := op.Repos.Image.SetDefault(ctx, imageItem.ID); err != nil {
-			return &results.ImageImportResult{Image: imageItem, Created: created},
+			return &results.ImageImportResult{Image: imageItem, Created: created, DefaultPending: true},
 				errs.WrapMsg(errs.CodeImageImportFailed, "failed to set default image", err)
 		}
 		imageItem.IsDefault = true
