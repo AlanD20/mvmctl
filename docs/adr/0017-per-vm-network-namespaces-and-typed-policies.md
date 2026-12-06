@@ -320,6 +320,9 @@ Managed VM-to-VM traffic must be default-deny whether the VMs share a network or
 and system traffic are derived internally. Links must not become usable before the applicable deny and allow generation
 is installed successfully.
 
+On managed bridge input, the established/related shortcut accepts only conntrack packets in the reply direction.
+Guest-initiated traffic to the host must match a current grant or managed host service for the lifetime of the flow.
+
 Implementation note (2026-08-30): `go.mod` now pins `github.com/google/nftables v0.3.0`, and the private
 `internal/service/firewall/` compiler builds fixed bridge/inet tables and chains from closed resolved intent. Its bridge
 prerouting chain has raw priority and holds source MAC/IPv4/ARP anti-spoofing plus unsupported-L3 guards; the bridge

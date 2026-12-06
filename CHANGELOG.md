@@ -195,6 +195,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SSH key removal preserves private keys and original external files. VMs that reference a key block removal.
+- Snapshot removal resolves each selector once and resumes incomplete directory cleanup before dropping its record.
+- Image removal preserves unrelated warm files and images needed by snapshots.
+- Network removal checks durable VM and floating IP references before lowering the bridge. Traffic policy removal
+  preserves a replacement grant, and revoking a host grant also blocks established guest-to-host traffic.
+- VM cache pruning reports failed removals and stops bulk cleanup before later resources. VM prune previews leave
+  recorded status unchanged. Cleanup commands reject stray arguments and ambiguous environment selectors.
 - Match resource ID prefixes literally while preserving selector precedence.
 - Reject invalid cache prune operands and conflicting config reset, image warm, and key-default modes before effects.
 - Preserve the base image name when `image import --version` overrides an embedded version.

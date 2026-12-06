@@ -687,8 +687,9 @@ mvm policy traffic rm POLICY_ID --from-vm --to-host --force
 
 Operators can select any destination port, but every policy must explicitly name its protocol and port/range.
 The service must listen on the gateway or a suitable wildcard address; the policy does not expose a localhost-only
-listener. `--from-network` grants the selected network's VMs access to its own gateway. Host-to-VM access is not
-managed by these policies. JSON lists separate `network_to_vm`, `vm_to_vm`, `network_to_host`, `vm_to_host`,
+listener. `--from-network` grants the selected network's VMs access to its own gateway. Revoking a grant blocks
+established guest-to-host traffic unless another rule still allows it. Replies to host-initiated connections remain
+allowed. JSON lists separate `network_to_vm`, `vm_to_vm`, `network_to_host`, `vm_to_host`,
 `network_to_floating_ip` and `vm_to_floating_ip` arrays.
 
 `--to-floating-ip` selects an exact reservation destination. `--to-network` resolves its network (the default
@@ -721,10 +722,13 @@ The key resolver tries selectors in priority order:
 | `mvm key ls` | `--json, --long` | List all SSH keys |
 | `mvm key import` | `NAME`, `PATH`, `--default, -d`, `-f, --force` | Import an existing public key to the cache |
 | `mvm key create` | `NAME`, `--algorithm, -a`, `--bits`, `--comment`, `--out`, `--default, -d`, `-f, --force` | Generate a new SSH keypair |
-| `mvm key rm` | `[SELECTORS]...`, `-f, --force` | Remove one or more SSH keys |
+| `mvm key rm` | `SELECTORS...`, `-f, --force` | Remove unused key registrations and their cached public keys |
 | `mvm key inspect` | `[SELECTOR]`, `--json` | Inspect an SSH key |
 | `mvm key default` | `[SELECTORS]...`, `--clear` | Set default SSH keys, or clear with `--clear` |
 | `mvm key export` | `[SELECTOR]`, `[PATH]`, `-f, --force` | Export a keypair to a directory |
+
+Key removal preserves private keys and original files outside the managed cache. VM references block removal even
+when `--force` is supplied.
 
 ---
 
