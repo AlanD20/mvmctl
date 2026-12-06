@@ -60,7 +60,7 @@ func TestDirectRouteNetlinkListsIPv4AddressAndRouteInExplicitNamespace(t *testin
 	}}
 	if diff := cmp.Diff(wantAddresses, addresses,
 		cmp.AllowUnexported(routeAddressObservation{}),
-		cmpopts.EquateComparable(netip.Prefix{}),
+		cmpopts.EquateComparable(netip.Prefix{}, netip.Addr{}),
 	); diff != "" {
 		t.Errorf("listed IPv4 addresses mismatch (-want +got):\n%s", diff)
 	}

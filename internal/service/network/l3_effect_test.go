@@ -31,7 +31,7 @@ func TestLinkEffectConfiguresAndVerifiesOnlyCanonicalKernelDerivedL3(t *testing.
 	}}
 	if diff := cmp.Diff(wantBridgeAddresses, bridgeAddresses,
 		cmp.AllowUnexported(routeAddressObservation{}),
-		cmpopts.EquateComparable(netip.Prefix{}),
+		cmpopts.EquateComparable(netip.Prefix{}, netip.Addr{}),
 	); diff != "" {
 		t.Errorf("managed bridge addresses mismatch (-want +got):\n%s", diff)
 	}
@@ -60,7 +60,7 @@ func TestLinkEffectConfiguresAndVerifiesOnlyCanonicalKernelDerivedL3(t *testing.
 	}}
 	if diff := cmp.Diff(wantLoopbackAddresses, loopbackAddresses,
 		cmp.AllowUnexported(routeAddressObservation{}),
-		cmpopts.EquateComparable(netip.Prefix{}),
+		cmpopts.EquateComparable(netip.Prefix{}, netip.Addr{}),
 	); diff != "" {
 		t.Errorf("loopback addresses mismatch (-want +got):\n%s", diff)
 	}

@@ -179,6 +179,56 @@ func TestObserveSelectedUplinkDistinguishesReservedNameFromPrefix(t *testing.T) 
 	}
 }
 
+func TestNamedPointToPointUplinkUsesItsExactPeer(t *testing.T) {
+	t.Parallel()
+
+	const ifIndex = 10
+	local := netip.MustParseAddr("192.0.2.10")
+	peer := netip.MustParseAddr("192.0.2.1")
+	data, err := marshalIfAddrMessage(ifIndex, 32, unix.RT_SCOPE_UNIVERSE)
+	require.NoError(t, err)
+	data, err = appendRouteAttributes(data, func(encoder *netlink.AttributeEncoder) error {
+		encoder.Bytes(unix.IFA_LOCAL, local.AsSlice())
+		encoder.Bytes(unix.IFA_ADDRESS, peer.AsSlice())
+		return nil
+	})
+	require.NoError(t, err)
+	address := netlink.Message{Header: netlink.Header{Type: unix.RTM_NEWADDR}, Data: data}
+	link := testRouteLinkMessage(t, "vpn0", "external", ifIndex, unix.IFF_UP|unix.IFF_POINTOPOINT, 0, 0, "tun",
+		func(encoder *netlink.AttributeEncoder) {
+			encoder.Uint8(iflaTunType, unix.IFF_TUN)
+			encoder.Uint8(iflaTunPI, 0)
+			encoder.Uint8(iflaTunPersist, 0)
+		},
+	)
+	adapter := &directRouteNetlink{dial: func(_ int, _ *netlink.Config) (routeNetlinkConnection, error) {
+		return &fakeRouteNetlinkConnection{execute: func(message netlink.Message) ([]netlink.Message, error) {
+			switch message.Header.Type {
+			case unix.RTM_GETLINK:
+				return []netlink.Message{link}, nil
+			case unix.RTM_GETADDR:
+				return []netlink.Message{address}, nil
+			default:
+				t.Fatalf("unexpected named uplink request %d", message.Header.Type)
+				return nil, nil
+			}
+		}}, nil
+	}}
+	namespace := namespaceIdentity{device: 5, inode: 300}
+	guest := netip.MustParsePrefix("10.30.0.0/24")
+	uplink, err := observeUplink(t.Context(), adapter, 41, namespace, "vpn0", peer, guest)
+	require.NoError(t, err)
+	assert.Equal(t, peer, uplink.route.gateway)
+	assert.Equal(t, ifIndex, uplink.route.ifIndex)
+
+	_, err = observeUplink(t.Context(), adapter, 41, namespace, "vpn0", local, guest)
+	require.ErrorContains(t, err, "not on-link")
+	_, err = observeUplink(t.Context(), adapter, 41, namespace, "vpn0", peer, netip.PrefixFrom(peer, 32))
+	require.ErrorContains(t, err, "overlaps")
+	_, err = adapter.listIPv4Addresses(t.Context(), 41, ifIndex)
+	require.ErrorContains(t, err, "local and address authorities differ", "managed address evidence stays strict")
+}
+
 // A second routing table can have a multipath default while Auto selects the main-table uplink.
 func TestObserveSelectedUplinkIgnoresDefaultsInOtherTables(t *testing.T) {
 	t.Parallel()
