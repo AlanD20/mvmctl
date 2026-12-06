@@ -13,6 +13,7 @@ import (
 	"mvmctl/internal/lib/authorityfs"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/jailer"
+	"mvmctl/internal/testutil"
 	"mvmctl/pkg/errs"
 )
 
@@ -64,6 +65,23 @@ func TestCacheCleanupRefusalPreservesDirectoryAndFailureProjection(t *testing.T)
 	}
 }
 
+func TestCacheCleanRefusesInvalidPersistentInventoryBeforePruning(t *testing.T) {
+	cache := t.TempDir()
+	sentinel := filepath.Join(cache, "retained")
+	require.NoError(t, os.WriteFile(sentinel, []byte("retained"), 0600))
+	snapshots := testutil.NewSnapshotRepo()
+	require.NoError(t, snapshots.Upsert(t.Context(), &model.SnapshotItem{ID: "invalid-id"}))
+	op := &Operation{CacheDir: cache, Repos: Repos{Snapshot: snapshots, Volume: testutil.NewVolumeRepo()}}
+
+	result, err := op.CacheClean(t.Context(), false)
+
+	assert.ErrorContains(t, err, "invalid snapshot record")
+	require.NotNil(t, result)
+	assert.Empty(t, result.PruneResult.PrunedIDs)
+	assert.False(t, result.CacheDirRemoved)
+	assert.FileExists(t, sentinel)
+}
+
 func TestCacheCleanupDryRunAndAbsentCacheDoNotRequestRootMutation(t *testing.T) {
 	for _, dryRun := range []bool{false, true} {
 		name := "absent cache"
@@ -80,12 +98,8 @@ func TestCacheCleanupDryRunAndAbsentCacheDoNotRequestRootMutation(t *testing.T) 
 			got, err := op.completeCacheClean(t.Context(), dryRun, nil, openCleanupTestCache(t, cache), cleaner)
 			require.NoError(t, err)
 			assert.False(t, cleaner.called, "no mutation is authorized")
-			assert.Equal(
-				t,
-				dryRun,
-				got.CacheDirRemoved,
-				"preserve existing dry-run projection, absent cache is unchanged",
-			)
+			assert.Equal(t, dryRun, got.CacheDirPlanned)
+			assert.False(t, got.CacheDirRemoved)
 			if dryRun {
 				assert.DirExists(t, cache)
 			} else {

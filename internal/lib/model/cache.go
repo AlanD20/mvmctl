@@ -14,6 +14,7 @@ type PruneAllResult struct {
 // CleanResult holds the result of a complete cache clean operation.
 type CleanResult struct {
 	PruneResult     PruneAllResult `json:"prune_result"`
+	CacheDirPlanned bool           `json:"cache_dir_planned,omitempty"`
 	CacheDirRemoved bool           `json:"cache_dir_removed"`
 	CacheDir        string         `json:"cache_dir"`
 }

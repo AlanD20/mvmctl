@@ -420,32 +420,33 @@ func (op *Operation) SnapshotRemove(ctx context.Context, input inputs.SnapshotIn
 	results := make([]errs.OperationResult, 0, len(snapshots))
 
 	for _, snap := range snapshots {
-		if _, err := jailersvc.NewVMSnapshotClient().Remove(ctx, jailersvc.VMSnapshotRequest{
-			CacheRoot: op.CacheDir, SnapshotID: snap.ID,
-		}); err != nil {
+		if err := op.removeResolvedSnapshot(ctx, snap); err != nil {
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeSnapshotRemoveFailed), Item: snap,
-				Message: "protected snapshot removal failed: " + err.Error(),
+				Status:    "error",
+				Code:      string(errs.CodeSnapshotRemoveFailed),
+				Item:      snap,
+				Message:   err.Error(),
+				Exception: err,
 			})
 			continue
 		}
-
-		// Remove from DB
-		if err := op.Repos.Snapshot.Delete(ctx, snap.ID); err != nil {
-			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeSnapshotRemoveFailed),
-				Item:    snap,
-				Message: fmt.Sprintf("failed to delete snapshot record: %v", err),
-			})
-			continue
-		}
-
-		op.AuditLog.LogOperation("snapshot.remove",
-			map[string]any{"snapshot_id": snap.ID, "name": snap.Name}, "")
 		results = append(results, errs.OperationResult{
 			Status: "success", Code: "snapshot.removed",
 			Item: snap, Message: fmt.Sprintf("removed snapshot: %s", snap.Name),
 		})
 	}
 	return &errs.BatchResult{Items: results}
+}
+
+func (op *Operation) removeResolvedSnapshot(ctx context.Context, snap *model.SnapshotItem) error {
+	if _, err := jailersvc.NewVMSnapshotClient().Remove(ctx, jailersvc.VMSnapshotRequest{
+		CacheRoot: op.CacheDir, SnapshotID: snap.ID,
+	}); err != nil {
+		return errs.WrapMsg(errs.CodeSnapshotRemoveFailed, "protected snapshot removal failed", err)
+	}
+	if err := op.Repos.Snapshot.Delete(ctx, snap.ID); err != nil {
+		return errs.WrapMsg(errs.CodeSnapshotRemoveFailed, "failed to delete snapshot record", err)
+	}
+	op.AuditLog.LogOperation("snapshot.remove", map[string]any{"snapshot_id": snap.ID, "name": snap.Name}, "")
+	return nil
 }

@@ -95,11 +95,9 @@ func (op *Operation) ImagePrune(ctx context.Context, dryRun bool, includeAll boo
 		if !dryRun {
 			// Calls ImageRemove through the full remove pipeline (BatchResult, VM reference, etc.)
 			result := op.ImageRemove(ctx, inputs.ImageInput{Identifiers: []string{img.ID}}, includeAll)
-			if result.HasErrors() {
-				for _, r := range result.Errors() {
-					slog.Warn("Failed to remove image", "id", img.ID, "error", r.Message)
-				}
-				continue
+			for _, failure := range result.Errors() {
+				return removed, errs.WrapMsg(errs.CodeCacheCleanFailed, "prune image "+img.ID,
+					failure.ToError(), errs.WithEntity(img.ID))
 			}
 		}
 		removed = append(removed, img.ID)

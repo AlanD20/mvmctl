@@ -15,8 +15,6 @@ import (
 	"mvmctl/internal/service/jailer"
 	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
-	"sort"
-	"strings"
 )
 
 // CacheAPI defines the public interface for cache operations.
@@ -180,7 +178,7 @@ func (op *Operation) cachePruneMisc(
 // CachePruneAll performs complete cache prune across all resource types.
 // Returns *model.PruneAllResult
 func (op *Operation) CachePruneAll(ctx context.Context, dryRun bool, includeAll bool) (*model.PruneAllResult, error) {
-	return op.cachePruneAll(ctx, dryRun, includeAll, nil)
+	return op.cachePruneAll(ctx, dryRun, includeAll, nil, nil)
 }
 
 func (op *Operation) cachePruneAll(
@@ -188,6 +186,7 @@ func (op *Operation) cachePruneAll(
 	dryRun bool,
 	includeAll bool,
 	cache *authorityfs.CacheCleanup,
+	persistent *cachePersistentData,
 ) (*model.PruneAllResult, error) {
 	// Detect running VMs (list all then check status)
 	hadRunningVMs := false
@@ -228,21 +227,40 @@ func (op *Operation) cachePruneAll(
 		failures = append(failures, failure)
 		causes = append(causes, err)
 	}
+	result := func() *model.PruneAllResult {
+		return &model.PruneAllResult{PrunedIDs: prunedIDs, FailedIDs: failedIDs, HadRunningVMs: hadRunningVMs}
+	}
+	failed := func(message string) (*model.PruneAllResult, error) {
+		return result(), errs.WrapMsg(errs.CodeCacheCleanFailed, message, errors.Join(causes...),
+			errs.WithDetails(map[string]any{"failures": failures}))
+	}
 	vmIDs, err := op.VMPrune(ctx, dryRun, includeAll)
 	collect("vm", vmIDs, err)
 	if err != nil {
-		result := &model.PruneAllResult{PrunedIDs: prunedIDs, FailedIDs: failedIDs, HadRunningVMs: hadRunningVMs}
-		return result, errs.WrapMsg(errs.CodeCacheCleanFailed, "VM prune failed; later resources were not pruned",
-			err, errs.WithDetails(map[string]any{"failures": failures}))
+		return failed("VM prune failed before later cleanup")
 	}
-	netIDs, err := op.CachePruneNetworks(ctx, dryRun, includeAll)
-	collect("network", netIDs, err)
-	imgIDs, err := op.CachePruneImages(ctx, dryRun, includeAll)
-	collect("image", imgIDs, err)
-	kernelIDs, err := op.CachePruneKernels(ctx, dryRun, includeAll)
-	collect("kernel", kernelIDs, err)
-	binIDs, err := op.CachePruneBinaries(ctx, dryRun, includeAll)
-	collect("binary", binIDs, err)
+	if persistent != nil {
+		ids, err := op.retireCachePersistentData(ctx, persistent, dryRun)
+		collect("persistent data", ids, err)
+		if err != nil {
+			return failed("snapshot or volume retirement failed before later cleanup")
+		}
+	}
+	for _, stage := range []struct {
+		resource string
+		prune    func(context.Context, bool, bool) ([]string, error)
+	}{
+		{"network", op.CachePruneNetworks},
+		{"image", op.CachePruneImages},
+		{"kernel", op.CachePruneKernels},
+		{"binary", op.CachePruneBinaries},
+	} {
+		ids, err := stage.prune(ctx, dryRun, includeAll)
+		collect(stage.resource, ids, err)
+		if persistent != nil && err != nil {
+			return failed("cache cleanup stopped after failed " + stage.resource + " removal")
+		}
+	}
 	var miscMap map[string]any
 	var miscErr error
 	if cache == nil {
@@ -265,17 +283,10 @@ func (op *Operation) cachePruneAll(
 			prunedIDs = append(prunedIDs, "stale_provision_mounts")
 		}
 	}
-	// Use proper PruneAllResult struct
-	result := &model.PruneAllResult{
-		PrunedIDs:     prunedIDs,
-		FailedIDs:     failedIDs,
-		HadRunningVMs: hadRunningVMs,
-	}
 	if len(causes) > 0 {
-		return result, errs.WrapMsg(errs.CodeCacheCleanFailed, "one or more cache resources failed to prune",
-			errors.Join(causes...), errs.WithDetails(map[string]any{"failures": failures}))
+		return failed("one or more cache resources failed to prune")
 	}
-	return result, nil
+	return result(), nil
 }
 
 // CacheClean performs complete cache clean.
@@ -292,57 +303,13 @@ func (op *Operation) CacheClean(ctx context.Context, dryRun bool) (*model.CleanR
 	if err := cache.Preflight(ctx); err != nil {
 		return op.cacheCleanResult(nil), errs.Wrap(errs.CodeCacheCleanFailed, err)
 	}
-	// Step 1: Prune all cached resources)
-	pruneResult, pruneErr := op.cachePruneAll(ctx, dryRun, true, cache)
-	if pruneErr != nil {
-		return op.cacheCleanResult(pruneResult), pruneErr
+	persistent, err := op.cachePersistentInventory(ctx)
+	if err != nil {
+		return op.cacheCleanResult(nil), err
 	}
-	// Step 2: Abort if any VMs failed to prune or orphan processes remain post-prune.
-	//)
-	if !dryRun && pruneErr == nil && pruneResult != nil {
-		failedIDs := pruneResult.FailedIDs
-		orphanProcesses := op.Services.Cache.ScanOrphanProcesses(ctx)
-		if len(failedIDs) > 0 || len(orphanProcesses) > 0 {
-			var messages []string
-			if len(failedIDs) > 0 {
-				messages = append(messages, fmt.Sprintf("Failed to remove %d VM(s): %s",
-					len(failedIDs), strings.Join(failedIDs, ", ")))
-			}
-			if len(orphanProcesses) > 0 {
-				pids := make([]string, 0, len(orphanProcesses))
-				commSet := make(map[string]struct{})
-				for _, p := range orphanProcesses {
-					if pid, ok := p["pid"]; ok {
-						pids = append(pids, fmt.Sprintf("%v", pid))
-					}
-					if comm, ok := p["comm"]; ok {
-						commSet[fmt.Sprintf("%v", comm)] = struct{}{}
-					}
-				}
-				names := make([]string, 0, len(commSet))
-				for n := range commSet {
-					names = append(names, n)
-				}
-				sort.Strings(names)
-				messages = append(messages, fmt.Sprintf(
-					"Orphan process(es) still running (PID(s) %s: %s). Kill them manually and re-run ``mvm clean``.",
-					strings.Join(pids, ", "), strings.Join(names, ", ")))
-			}
-			return &model.CleanResult{
-				PruneResult:     *pruneResult,
-				CacheDirRemoved: false,
-				CacheDir:        op.CacheDir,
-			}, errs.New(errs.CodeCacheCleanFailed, strings.Join(messages, "; "))
-		}
-	}
-	// Clean host networking while the cache still holds the database.
-	if !dryRun {
-		if err := cache.Preflight(ctx); err != nil {
-			return op.cacheCleanResult(pruneResult), errs.Wrap(errs.CodeCacheCleanFailed, err)
-		}
-		if _, err := op.HostClean(ctx); err != nil {
-			return op.cacheCleanResult(pruneResult), err
-		}
+	pruneResult, err := op.cachePruneAll(ctx, dryRun, true, cache, persistent)
+	if err != nil {
+		return op.cacheCleanResult(pruneResult), err
 	}
 	return op.completeCacheClean(ctx, dryRun, pruneResult, cache, jailer.NewProtectedCacheClient())
 }
@@ -351,7 +318,7 @@ type protectedCacheCleaner interface {
 	Clean(context.Context, jailer.ProtectedCacheCleanRequest) (jailer.ProtectedCacheCleanResult, error)
 }
 
-// completeCacheClean runs only after pruning and root host-clean admission. The named receiver
+// completeCacheClean runs after exact resource and network removal. The named receiver
 // owns protected-parent retirement; ordinary removal never runs after a refused acknowledgement.
 func (op *Operation) completeCacheClean(
 	ctx context.Context,
@@ -364,20 +331,22 @@ func (op *Operation) completeCacheClean(
 	if cache == nil {
 		return result, nil
 	}
-	if !dryRun {
-		if err := cache.Preflight(ctx); err != nil {
-			return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
-		}
-		acknowledgement, err := cleaner.Clean(ctx, jailer.ProtectedCacheCleanRequest{CacheRoot: op.CacheDir})
-		if err != nil {
-			return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
-		}
-		if err := acknowledgement.Validate(); err != nil {
-			return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
-		}
-		if err := cache.Remove(ctx, jailer.ProtectedCacheQuarantineDirectory); err != nil {
-			return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
-		}
+	if dryRun {
+		result.CacheDirPlanned = true
+		return result, nil
+	}
+	if err := cache.Preflight(ctx); err != nil {
+		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
+	}
+	acknowledgement, err := cleaner.Clean(ctx, jailer.ProtectedCacheCleanRequest{CacheRoot: op.CacheDir})
+	if err != nil {
+		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
+	}
+	if err := acknowledgement.Validate(); err != nil {
+		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
+	}
+	if err := cache.Remove(ctx, jailer.ProtectedCacheQuarantineDirectory); err != nil {
+		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
 	}
 	result.CacheDirRemoved = true
 	return result, nil

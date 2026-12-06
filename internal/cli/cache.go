@@ -407,13 +407,9 @@ func newCacheCleanCmd(cacheAPI api.CacheAPI) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "clean",
-		Short: "Completely clean all cache — prune everything, host clean, remove cache dir",
-		Long: `Completely clean all cache — prune everything, host clean, remove cache dir.
-
-This is the "nuclear option" for cache cleanup. It:
-1. Prunes ALL resources (VMs, networks, images, kernels, binaries, misc)
-2. Cleans host networking (TAPs, bridges, managed nftables rules)
-3. Removes the entire cache directory at ~/.cache/mvmctl
+		Short: "Remove the selected cache and its managed resources",
+		Long: `Remove VMs, snapshots, data volumes, and networks in the selected cache.
+Then prune cached artifacts and remove the cache directory.
 
 Examples:
   mvm cache clean                # Clean all cache (with confirmation)
@@ -427,7 +423,8 @@ Examples:
 				common.Cli.Info("  - ALL networks (including default)")
 				common.Cli.Info("  - ALL images (including default)")
 				common.Cli.Info("  - ALL kernels (including default)")
-				common.Cli.Info("  - ALL binaries (including default)")
+				common.Cli.Info("  - Managed snapshots and data volumes")
+				common.Cli.Info("  - Unused non-default binary releases")
 				common.Cli.Info("  - Appliance folder (libguestfs cache)")
 				common.Cli.Info("  - Warm images (tmpfs ready pool)")
 				common.Cli.Info("  - Host networking (TAPs, bridges, managed nftables rules)")
@@ -438,7 +435,8 @@ Examples:
 				common.Cli.Info("  - ALL networks (including default)")
 				common.Cli.Info("  - ALL images (including default)")
 				common.Cli.Info("  - ALL kernels (including default)")
-				common.Cli.Info("  - ALL binaries (including default)")
+				common.Cli.Info("  - Managed snapshots and data volumes")
+				common.Cli.Info("  - Unused non-default binary releases")
 				common.Cli.Info("  - Appliance folder (libguestfs cache)")
 				common.Cli.Info("  - Warm images (tmpfs ready pool)")
 				common.Cli.Info("  - Host networking (TAPs, bridges, managed nftables rules)")
@@ -486,12 +484,10 @@ Examples:
 					common.Cli.Info("Note: running or starting VMs were present during clean")
 				}
 
-				if cleanResult.CacheDirRemoved {
-					if dryRun {
-						common.Cli.Info(fmt.Sprintf("[DRY RUN] Would remove cache directory: %s", cleanResult.CacheDir))
-					} else {
-						common.Cli.Success(fmt.Sprintf("Removed: %s", cleanResult.CacheDir))
-					}
+				if cleanResult.CacheDirPlanned {
+					common.Cli.Info(fmt.Sprintf("[DRY RUN] Would remove cache directory: %s", cleanResult.CacheDir))
+				} else if cleanResult.CacheDirRemoved {
+					common.Cli.Success(fmt.Sprintf("Removed: %s", cleanResult.CacheDir))
 				} else {
 					common.Cli.Info("Cache directory was already empty")
 				}
