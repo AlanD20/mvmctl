@@ -202,6 +202,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   preserves a replacement grant, and revoking a host grant also blocks established guest-to-host traffic.
 - VM cache pruning reports failed removals and stops bulk cleanup before later resources. VM prune previews leave
   recorded status unchanged. Cleanup commands reject stray arguments and ambiguous environment selectors.
+- VM removal records retirement before shutdown so the same VM cannot restart during cleanup. Stopped VMs and
+  snapshots protect the exact Firecracker/Jailer pair they need.
+- Volume removal checks every configured attachment, including shared read-only attachments. It clears VM disk lists
+  only after root confirms backing removal.
+- Cache clean retires managed snapshots and volumes before removing dependent resources. It rejects mounted data and
+  changed cache paths. The uninstaller can resume when the original cache and its retained quarantine still match.
 - Match resource ID prefixes literally while preserving selector precedence.
 - Reject invalid cache prune operands and conflicting config reset, image warm, and key-default modes before effects.
 - Preserve the base image name when `image import --version` overrides an embedded version.
