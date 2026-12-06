@@ -13,7 +13,10 @@ func (server *ManagedNetworkServer) removeManagedNetworkCascade(
 	ctx context.Context, tx *managedNetworkTransaction,
 ) (_ ManagedNetworkRemovalResult, returnErr error) {
 	if server.snapshots == nil {
-		return ManagedNetworkRemovalResult{}, networkAuthorityCorruptError("snapshot dependency census is unavailable", nil)
+		return ManagedNetworkRemovalResult{}, networkAuthorityCorruptError(
+			"snapshot dependency census is unavailable",
+			nil,
+		)
 	}
 	result := ManagedNetworkRemovalResult{NetworkID: string(tx.key.networkID), RetiredInventory: tx.found}
 	if !tx.found || tx.removed {

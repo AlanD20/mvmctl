@@ -224,7 +224,8 @@ func (server *FloatingIPServer) ReleaseFloatingIP(
 }
 
 func prepareOperatorFloatingIPRelease(record floatingIPRecord, generation uint64) (floatingIPRecord, error) {
-	if record.Operation == floatingIPRelease && (record.Phase == floatingIPFencing || record.Phase == floatingIPFenced) {
+	if record.Operation == floatingIPRelease &&
+		(record.Phase == floatingIPFencing || record.Phase == floatingIPFenced) {
 		revisions := uint64(1)
 		if record.Phase == floatingIPFencing {
 			revisions++
