@@ -84,30 +84,33 @@ func (op *Operation) VMToHostTrafficPolicyRemove(
 	if err != nil {
 		return err
 	}
-	ids := make([]string, 0, len(intents))
 	for _, intent := range intents {
 		request := vmHostTrafficPolicyRequest(intent)
 		if request.PolicyID() != intent.ID {
 			return errs.New(errs.CodePolicyRemoveFailed, "local host traffic policy identity is not canonical",
 				errs.WithEntity(intent.ID))
 		}
+		if err := requireTrafficPolicyIncarnation(intent.ID, request.Incarnation); err != nil {
+			return err
+		}
 		if _, err := op.trafficPolicyClient.RemoveVMHostTrafficPolicy(ctx, request); err != nil {
 			return err
 		}
-		ids = append(ids, intent.ID)
-	}
-	if err := op.Services.TrafficPolicy.RemoveVMToHost(ctx, ids); err != nil {
-		return trafficPolicyProjectionError("", true, err)
-	}
-	for _, id := range ids {
-		op.AuditLog.LogOperation("policy.traffic.vm-host.remove", map[string]any{"id": id}, "")
+		if err := op.Repos.TrafficPolicy.DeleteOwnedVMToHost(
+			ctx, intent.ID, request.ClaimID, request.Incarnation,
+		); err != nil {
+			return trafficPolicyProjectionError(intent.ID, true, err)
+		}
+		op.AuditLog.LogOperation("policy.traffic.vm-host.remove", map[string]any{"id": intent.ID}, "")
 	}
 	return nil
 }
 
 func vmHostTrafficPolicyRequest(intent *model.VMToHostTrafficAllowIntent) networkservice.VMHostTrafficPolicyRequest {
 	return networkservice.VMHostTrafficPolicyRequest{
-		SourceVMID: intent.SourceVMID, Protocol: intent.Protocol,
+		ClaimID:     intent.ClaimID,
+		Incarnation: intent.Incarnation,
+		SourceVMID:  intent.SourceVMID, Protocol: intent.Protocol,
 		PortStart: uint16(intent.DestinationPortStart), PortEnd: uint16(intent.DestinationPortEnd),
 	}
 }
@@ -208,23 +211,24 @@ func (op *Operation) NetworkToHostTrafficPolicyRemove(
 	if err != nil {
 		return err
 	}
-	ids := make([]string, 0, len(intents))
 	for _, intent := range intents {
 		request := networkHostTrafficPolicyRequest(intent)
 		if request.PolicyID() != intent.ID {
 			return errs.New(errs.CodePolicyRemoveFailed, "local host traffic policy identity is not canonical",
 				errs.WithEntity(intent.ID))
 		}
+		if err := requireTrafficPolicyIncarnation(intent.ID, request.Incarnation); err != nil {
+			return err
+		}
 		if _, err := op.trafficPolicyClient.RemoveNetworkHostTrafficPolicy(ctx, request); err != nil {
 			return err
 		}
-		ids = append(ids, intent.ID)
-	}
-	if err := op.Services.TrafficPolicy.RemoveNetworkToHost(ctx, ids); err != nil {
-		return trafficPolicyProjectionError("", true, err)
-	}
-	for _, id := range ids {
-		op.AuditLog.LogOperation("policy.traffic.network-host.remove", map[string]any{"id": id}, "")
+		if err := op.Repos.TrafficPolicy.DeleteOwnedNetworkToHost(
+			ctx, intent.ID, request.ClaimID, request.Incarnation,
+		); err != nil {
+			return trafficPolicyProjectionError(intent.ID, true, err)
+		}
+		op.AuditLog.LogOperation("policy.traffic.network-host.remove", map[string]any{"id": intent.ID}, "")
 	}
 	return nil
 }
@@ -233,6 +237,8 @@ func networkHostTrafficPolicyRequest(
 	intent *model.NetworkToHostTrafficAllowIntent,
 ) networkservice.NetworkHostTrafficPolicyRequest {
 	return networkservice.NetworkHostTrafficPolicyRequest{
+		ClaimID:         intent.ClaimID,
+		Incarnation:     intent.Incarnation,
 		SourceNetworkID: intent.SourceNetworkID, Protocol: intent.Protocol,
 		PortStart: uint16(intent.DestinationPortStart), PortEnd: uint16(intent.DestinationPortEnd),
 	}

@@ -32,6 +32,18 @@ func (request VMHostTrafficPolicyRequest) Validate() error {
 	if err := validatePolicyOwnership(request.ClaimID, request.Incarnation); err != nil {
 		return err
 	}
+	return request.validateGrant()
+}
+
+// ValidateRemoval admits the observed incarnation of a grant created without a workflow claim.
+func (request VMHostTrafficPolicyRequest) ValidateRemoval() error {
+	if err := validatePolicyRemovalOwnership(request.ClaimID, request.Incarnation); err != nil {
+		return err
+	}
+	return request.validateGrant()
+}
+
+func (request VMHostTrafficPolicyRequest) validateGrant() error {
 	if !vmIDPattern.MatchString(request.SourceVMID) {
 		return errs.New(errs.CodeValidationFailed, "host traffic policy requires a canonical source VM identifier")
 	}
@@ -61,6 +73,18 @@ func (request NetworkHostTrafficPolicyRequest) Validate() error {
 	if err := validatePolicyOwnership(request.ClaimID, request.Incarnation); err != nil {
 		return err
 	}
+	return request.validateGrant()
+}
+
+// ValidateRemoval admits the observed incarnation of a grant created without a workflow claim.
+func (request NetworkHostTrafficPolicyRequest) ValidateRemoval() error {
+	if err := validatePolicyRemovalOwnership(request.ClaimID, request.Incarnation); err != nil {
+		return err
+	}
+	return request.validateGrant()
+}
+
+func (request NetworkHostTrafficPolicyRequest) validateGrant() error {
 	if !networkIDPattern.MatchString(request.SourceNetworkID) {
 		return errs.New(errs.CodeValidationFailed, "host traffic policy requires a canonical source network identifier")
 	}
