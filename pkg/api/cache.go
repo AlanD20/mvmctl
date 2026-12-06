@@ -8,18 +8,15 @@ import (
 	"log/slog"
 	"mvmctl/internal/infra"
 	"mvmctl/internal/infra/event"
+	"mvmctl/internal/lib/authorityfs"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/provisioner/guestfs"
 	"mvmctl/internal/lib/system"
 	"mvmctl/internal/service/jailer"
 	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
-
-	"golang.org/x/sys/unix"
 )
 
 // CacheAPI defines the public interface for cache operations.
@@ -146,35 +143,52 @@ func (op *Operation) CachePruneBinaries(ctx context.Context, dryRun bool, includ
 
 // CachePruneMisc prunes miscellaneous cache items.
 func (op *Operation) CachePruneMisc(ctx context.Context, dryRun bool) (map[string]any, error) {
+	cache, err := authorityfs.OpenCacheCleanup(ctx, op.CacheDir)
+	if err != nil {
+		return nil, errs.Wrap(errs.CodeCacheCleanFailed, err)
+	}
+	if cache != nil {
+		defer cache.Close()
+	}
+	return op.cachePruneMisc(ctx, dryRun, cache)
+}
+
+func (op *Operation) cachePruneMisc(
+	ctx context.Context, dryRun bool, cache *authorityfs.CacheCleanup,
+) (map[string]any, error) {
 	staleProvisionCleaned, err := op.Services.Cache.CleanStaleProvisionMounts(ctx, dryRun)
 	if err != nil {
 		return nil, err
 	}
-	binDir := infra.GetBinDir()
-	serviceBinariesCleaned := false
-	if _, err := os.Stat(binDir); err == nil && !dryRun {
-		if err := os.RemoveAll(binDir); err != nil {
-			return nil, errs.WrapMsg(errs.CodeCacheCleanFailed, "remove cached service binaries", err)
+	var serviceBinariesCleaned, appliancePruned bool
+	if cache != nil {
+		serviceBinariesCleaned, appliancePruned, err = cache.PruneArtifacts(ctx, dryRun)
+		if err != nil {
+			return nil, errs.Wrap(errs.CodeCacheCleanFailed, err)
 		}
-		serviceBinariesCleaned = true
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, errs.WrapMsg(errs.CodeCacheCleanFailed, "inspect cached service binaries", err)
 	}
-	appliancePruned := guestfs.PruneAppliance(op.CacheDir, dryRun)
 	warmPruned := op.Services.Cache.PruneWarmImages(ctx, dryRun)
-	result := map[string]any{
+	return map[string]any{
 		"service_binaries":       serviceBinariesCleaned,
 		"appliance":              appliancePruned,
 		"warm_images":            warmPruned,
 		"guestfs_state":          false,
 		"stale_provision_mounts": staleProvisionCleaned,
-	}
-	return result, nil
+	}, nil
 }
 
 // CachePruneAll performs complete cache prune across all resource types.
 // Returns *model.PruneAllResult
 func (op *Operation) CachePruneAll(ctx context.Context, dryRun bool, includeAll bool) (*model.PruneAllResult, error) {
+	return op.cachePruneAll(ctx, dryRun, includeAll, nil)
+}
+
+func (op *Operation) cachePruneAll(
+	ctx context.Context,
+	dryRun bool,
+	includeAll bool,
+	cache *authorityfs.CacheCleanup,
+) (*model.PruneAllResult, error) {
 	// Detect running VMs (list all then check status)
 	hadRunningVMs := false
 	if op.Repos.VM != nil {
@@ -229,7 +243,13 @@ func (op *Operation) CachePruneAll(ctx context.Context, dryRun bool, includeAll 
 	collect("kernel", kernelIDs, err)
 	binIDs, err := op.CachePruneBinaries(ctx, dryRun, includeAll)
 	collect("binary", binIDs, err)
-	miscMap, miscErr := op.CachePruneMisc(ctx, dryRun)
+	var miscMap map[string]any
+	var miscErr error
+	if cache == nil {
+		miscMap, miscErr = op.CachePruneMisc(ctx, dryRun)
+	} else {
+		miscMap, miscErr = op.cachePruneMisc(ctx, dryRun, cache)
+	}
 	collect("misc", nil, miscErr)
 	if miscErr == nil {
 		if infra.IsTrue(miscMap["appliance"]) {
@@ -261,14 +281,21 @@ func (op *Operation) CachePruneAll(ctx context.Context, dryRun bool, includeAll 
 // CacheClean performs complete cache clean.
 // Returns *model.CleanResult
 func (op *Operation) CacheClean(ctx context.Context, dryRun bool) (*model.CleanResult, error) {
+	cache, err := authorityfs.OpenCacheCleanup(ctx, op.CacheDir)
+	if err != nil {
+		return op.cacheCleanResult(nil), errs.Wrap(errs.CodeCacheCleanFailed, err)
+	}
+	if cache == nil {
+		return op.cacheCleanResult(nil), nil
+	}
+	defer cache.Close()
+	if err := cache.Preflight(ctx); err != nil {
+		return op.cacheCleanResult(nil), errs.Wrap(errs.CodeCacheCleanFailed, err)
+	}
 	// Step 1: Prune all cached resources)
-	pruneResult, pruneErr := op.CachePruneAll(ctx, dryRun, true)
+	pruneResult, pruneErr := op.cachePruneAll(ctx, dryRun, true, cache)
 	if pruneErr != nil {
-		result := &model.CleanResult{CacheDir: op.CacheDir}
-		if pruneResult != nil {
-			result.PruneResult = *pruneResult
-		}
-		return result, pruneErr
+		return op.cacheCleanResult(pruneResult), pruneErr
 	}
 	// Step 2: Abort if any VMs failed to prune or orphan processes remain post-prune.
 	//)
@@ -308,17 +335,16 @@ func (op *Operation) CacheClean(ctx context.Context, dryRun bool) (*model.CleanR
 			}, errs.New(errs.CodeCacheCleanFailed, strings.Join(messages, "; "))
 		}
 	}
-	// Step 3: Clean host networking (while DB still exists in cache dir)
+	// Clean host networking while the cache still holds the database.
 	if !dryRun {
+		if err := cache.Preflight(ctx); err != nil {
+			return op.cacheCleanResult(pruneResult), errs.Wrap(errs.CodeCacheCleanFailed, err)
+		}
 		if _, err := op.HostClean(ctx); err != nil {
-			result := &model.CleanResult{CacheDir: op.CacheDir}
-			if pruneResult != nil {
-				result.PruneResult = *pruneResult
-			}
-			return result, err
+			return op.cacheCleanResult(pruneResult), err
 		}
 	}
-	return op.completeCacheClean(ctx, dryRun, pruneResult, jailer.NewProtectedCacheClient())
+	return op.completeCacheClean(ctx, dryRun, pruneResult, cache, jailer.NewProtectedCacheClient())
 }
 
 type protectedCacheCleaner interface {
@@ -328,68 +354,45 @@ type protectedCacheCleaner interface {
 // completeCacheClean runs only after pruning and root host-clean admission. The named receiver
 // owns protected-parent retirement; ordinary removal never runs after a refused acknowledgement.
 func (op *Operation) completeCacheClean(
-	ctx context.Context, dryRun bool, pruneResult *model.PruneAllResult, cleaner protectedCacheCleaner,
+	ctx context.Context,
+	dryRun bool,
+	pruneResult *model.PruneAllResult,
+	cache *authorityfs.CacheCleanup,
+	cleaner protectedCacheCleaner,
 ) (*model.CleanResult, error) {
-	// Step 4: Remove the cache directory itself
-	cacheDirRemoved := false
-	if _, err := os.Stat(op.CacheDir); err == nil {
-		if !dryRun {
-			acknowledgement, err := cleaner.Clean(ctx,
-				jailer.ProtectedCacheCleanRequest{CacheRoot: op.CacheDir})
-			if err != nil {
-				result := &model.CleanResult{CacheDir: op.CacheDir}
-				if pruneResult != nil {
-					result.PruneResult = *pruneResult
-				}
-				return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
-			}
-			if err := acknowledgement.Validate(); err != nil {
-				result := &model.CleanResult{CacheDir: op.CacheDir}
-				if pruneResult != nil {
-					result.PruneResult = *pruneResult
-				}
-				return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
-			}
-			// Root leaves its empty private quarantine in the caller-owned namespace. Only
-			// the ordinary caller removes this fixed suffix; never ask root to unlink it.
-			quarantineErr := unix.Rmdir(filepath.Join(op.CacheDir, jailer.ProtectedCacheQuarantineDirectory))
-			if errors.Is(quarantineErr, unix.ENOENT) {
-				quarantineErr = nil
-			}
-			if err := quarantineErr; err != nil {
-				result := &model.CleanResult{CacheDir: op.CacheDir}
-				if pruneResult != nil {
-					result.PruneResult = *pruneResult
-				}
-				return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
-			}
-			if err := os.RemoveAll(op.CacheDir); err != nil {
-				result := &model.CleanResult{CacheDir: op.CacheDir}
-				if pruneResult != nil {
-					result.PruneResult = *pruneResult
-				}
-				return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
-			}
-		}
-		cacheDirRemoved = true
-	} else if !os.IsNotExist(err) {
-		result := &model.CleanResult{CacheDir: op.CacheDir}
-		if pruneResult != nil {
-			result.PruneResult = *pruneResult
-		}
-		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
+	result := op.cacheCleanResult(pruneResult)
+	if cache == nil {
+		return result, nil
 	}
-	// Build CleanResult)
-	if pruneResult == nil {
-		pruneResult = &model.PruneAllResult{
-			PrunedIDs:     []string{},
-			FailedIDs:     []string{},
-			HadRunningVMs: false,
+	if !dryRun {
+		if err := cache.Preflight(ctx); err != nil {
+			return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
+		}
+		acknowledgement, err := cleaner.Clean(ctx, jailer.ProtectedCacheCleanRequest{CacheRoot: op.CacheDir})
+		if err != nil {
+			return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
+		}
+		if err := acknowledgement.Validate(); err != nil {
+			return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
+		}
+		if err := cache.Remove(ctx, jailer.ProtectedCacheQuarantineDirectory); err != nil {
+			return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
 		}
 	}
-	return &model.CleanResult{
-		PruneResult:     *pruneResult,
-		CacheDirRemoved: cacheDirRemoved,
-		CacheDir:        op.CacheDir,
-	}, nil
+	result.CacheDirRemoved = true
+	return result, nil
+}
+
+func (op *Operation) cacheCleanResult(pruned *model.PruneAllResult) *model.CleanResult {
+	result := &model.CleanResult{
+		CacheDir: op.CacheDir,
+		PruneResult: model.PruneAllResult{
+			PrunedIDs: []string{},
+			FailedIDs: []string{},
+		},
+	}
+	if pruned != nil {
+		result.PruneResult = *pruned
+	}
+	return result
 }

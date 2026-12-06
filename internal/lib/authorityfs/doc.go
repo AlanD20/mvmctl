@@ -1,3 +1,3 @@
-// Package authorityfs owns the fixed root-only ephemeral authority filesystem.
-// Layer: Lib — exposes only closed capabilities for named privileged authority families.
+// Package authorityfs owns descriptor-relative authority for named filesystem
+// operations, including the fixed root-only ephemeral authority filesystem.
 package authorityfs
