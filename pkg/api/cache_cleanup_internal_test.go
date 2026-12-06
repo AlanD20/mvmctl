@@ -10,21 +10,26 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"mvmctl/internal/lib/authorityfs"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/jailer"
 	"mvmctl/pkg/errs"
 )
 
 type refusingProtectedCacheCleaner struct {
-	ack    jailer.ProtectedCacheCleanResult
-	err    error
-	called bool
+	ack     jailer.ProtectedCacheCleanResult
+	err     error
+	called  bool
+	onClean func()
 }
 
 func (cleaner *refusingProtectedCacheCleaner) Clean(
 	_ context.Context, _ jailer.ProtectedCacheCleanRequest,
 ) (jailer.ProtectedCacheCleanResult, error) {
 	cleaner.called = true
+	if cleaner.onClean != nil {
+		cleaner.onClean()
+	}
 	return cleaner.ack, cleaner.err
 }
 
@@ -41,7 +46,7 @@ func TestCacheCleanupRefusalPreservesDirectoryAndFailureProjection(t *testing.T)
 			require.NoError(t, os.WriteFile(path, content, 0600))
 			pruned := &model.PruneAllResult{PrunedIDs: []string{"owned-kernel"}, FailedIDs: []string{}}
 			op := &Operation{CacheDir: cache}
-			got, err := op.completeCacheClean(t.Context(), false, pruned, cleaner)
+			got, err := op.completeCacheClean(t.Context(), false, pruned, openCleanupTestCache(t, cache), cleaner)
 			require.Error(t, err)
 			var domain *errs.DomainError
 			require.ErrorAs(t, err, &domain)
@@ -72,7 +77,7 @@ func TestCacheCleanupDryRunAndAbsentCacheDoNotRequestRootMutation(t *testing.T) 
 			}
 			cleaner := &refusingProtectedCacheCleaner{err: errs.New(errs.CodeInternal, "root mutation must not run")}
 			op := &Operation{CacheDir: cache}
-			got, err := op.completeCacheClean(t.Context(), dryRun, nil, cleaner)
+			got, err := op.completeCacheClean(t.Context(), dryRun, nil, openCleanupTestCache(t, cache), cleaner)
 			require.NoError(t, err)
 			assert.False(t, cleaner.called, "no mutation is authorized")
 			assert.Equal(
@@ -94,11 +99,122 @@ func TestCacheCleanupConfirmedRetirementAllowsOrdinaryRemoval(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "cache")
 	require.NoError(t, os.Mkdir(cache, 0700))
 	require.NoError(t, os.Mkdir(filepath.Join(cache, jailer.ProtectedCacheQuarantineDirectory), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(cache, "caller-owned"), []byte("ordinary cache data"), 0600))
+	nested := filepath.Join(cache, "nested")
+	require.NoError(t, os.Mkdir(nested, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(nested, "caller-owned"), []byte("ordinary cache data"), 0600))
+	outside := filepath.Join(t.TempDir(), "outside")
+	require.NoError(t, os.WriteFile(outside, []byte("outside data"), 0600))
+	require.NoError(t, os.Symlink(outside, filepath.Join(nested, "link")))
 	op := &Operation{CacheDir: cache}
 	cleaner := &refusingProtectedCacheCleaner{ack: jailer.ProtectedCacheCleanResult{Cleaned: true}}
-	got, err := op.completeCacheClean(t.Context(), false, nil, cleaner)
+	got, err := op.completeCacheClean(t.Context(), false, nil, openCleanupTestCache(t, cache), cleaner)
 	require.NoError(t, err)
 	assert.True(t, got.CacheDirRemoved)
 	assert.NoDirExists(t, cache)
+	assert.FileExists(t, outside)
+}
+
+func TestCacheCleanRefusesSymlinkBeforePruning(t *testing.T) {
+	for _, path := range []string{"ancestor", "cache root", "prune directory"} {
+		t.Run(path, func(t *testing.T) {
+			parent := t.TempDir()
+			cache := filepath.Join(parent, "cache")
+			outside := t.TempDir()
+			switch path {
+			case "ancestor":
+				require.NoError(t, os.Symlink(outside, filepath.Join(parent, "redirect")))
+				require.NoError(t, os.Mkdir(filepath.Join(outside, "cache"), 0700))
+				cache = filepath.Join(parent, "redirect", "cache")
+			case "cache root":
+				require.NoError(t, os.Symlink(outside, cache))
+			case "prune directory":
+				require.NoError(t, os.Mkdir(cache, 0700))
+				require.NoError(t, os.Symlink(outside, filepath.Join(cache, "vms")))
+			}
+			sentinel := filepath.Join(outside, "sentinel")
+			require.NoError(t, os.WriteFile(sentinel, []byte("outside data"), 0600))
+
+			// A wrongly admitted cache would enter pruning with no repositories.
+			op := &Operation{CacheDir: cache}
+			result, err := op.CacheClean(t.Context(), false)
+			require.Error(t, err)
+			var domain *errs.DomainError
+			require.ErrorAs(t, err, &domain)
+			assert.Equal(t, errs.CodeCacheCleanFailed, domain.Code)
+			assert.False(t, result.CacheDirRemoved)
+			assert.FileExists(t, sentinel)
+		})
+	}
+}
+
+func TestCacheCleanupRefusesReplacementAfterAcknowledgement(t *testing.T) {
+	parent := t.TempDir()
+	cache := filepath.Join(parent, "cache")
+	moved := filepath.Join(parent, "moved")
+	require.NoError(t, os.Mkdir(cache, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(cache, "original"), []byte("original data"), 0600))
+	cleaner := &refusingProtectedCacheCleaner{
+		ack: jailer.ProtectedCacheCleanResult{Cleaned: true},
+		onClean: func() {
+			require.NoError(t, os.Rename(cache, moved))
+			require.NoError(t, os.Mkdir(cache, 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(cache, "replacement"), []byte("replacement data"), 0600))
+		},
+	}
+
+	op := &Operation{CacheDir: cache}
+	result, err := op.completeCacheClean(t.Context(), false, nil, openCleanupTestCache(t, cache), cleaner)
+	require.Error(t, err)
+	assert.True(t, cleaner.called)
+	assert.False(t, result.CacheDirRemoved)
+	assert.FileExists(t, filepath.Join(moved, "original"))
+	assert.FileExists(t, filepath.Join(cache, "replacement"))
+}
+
+func TestCacheCleanupPreservesNonemptyQuarantineAfterAcknowledgement(t *testing.T) {
+	cache := t.TempDir()
+	quarantine := filepath.Join(cache, jailer.ProtectedCacheQuarantineDirectory)
+	require.NoError(t, os.Mkdir(quarantine, 0700))
+	residue := filepath.Join(quarantine, "retirement-residue")
+	require.NoError(t, os.WriteFile(residue, []byte("preserve incomplete retirement"), 0600))
+	callerFile := filepath.Join(cache, "caller-owned")
+	require.NoError(t, os.WriteFile(callerFile, []byte("preserve ordinary data"), 0600))
+
+	op := &Operation{CacheDir: cache}
+	cleaner := &refusingProtectedCacheCleaner{ack: jailer.ProtectedCacheCleanResult{Cleaned: true}}
+	result, err := op.completeCacheClean(t.Context(), false, nil, openCleanupTestCache(t, cache), cleaner)
+	require.Error(t, err)
+	assert.False(t, result.CacheDirRemoved)
+	assert.FileExists(t, residue)
+	assert.FileExists(t, callerFile)
+}
+
+func TestCacheCleanupRetainsQuarantineUntilOrdinaryRemovalCompletes(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("ordinary caller permissions are needed")
+	}
+	cache := t.TempDir()
+	quarantine := filepath.Join(cache, jailer.ProtectedCacheQuarantineDirectory)
+	require.NoError(t, os.Mkdir(quarantine, 0700))
+	unreadable := filepath.Join(cache, "unreadable")
+	require.NoError(t, os.Mkdir(unreadable, 0000))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(unreadable, 0700)) })
+	op := &Operation{CacheDir: cache}
+	cleaner := &refusingProtectedCacheCleaner{ack: jailer.ProtectedCacheCleanResult{Cleaned: true}}
+
+	result, err := op.completeCacheClean(t.Context(), false, nil, openCleanupTestCache(t, cache), cleaner)
+	require.Error(t, err)
+	assert.True(t, cleaner.called)
+	assert.False(t, result.CacheDirRemoved)
+	assert.DirExists(t, quarantine)
+}
+
+func openCleanupTestCache(t *testing.T, path string) *authorityfs.CacheCleanup {
+	t.Helper()
+	cache, err := authorityfs.OpenCacheCleanup(t.Context(), path)
+	require.NoError(t, err)
+	if cache != nil {
+		t.Cleanup(func() { require.NoError(t, cache.Close()) })
+	}
+	return cache
 }
