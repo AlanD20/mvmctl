@@ -17,11 +17,12 @@ import (
 )
 
 type floatingIPIdentityAuthority struct {
-	resources      []*model.FloatingIPItem
-	retired        []*model.FloatingIPItem
-	inventoryCalls int
-	creates        []networkservice.FloatingIPCreateRequest
-	grants         []networkservice.FloatingIPDelegationGrantRequest
+	resources            []*model.FloatingIPItem
+	retired              []*model.FloatingIPItem
+	inventoryCalls       int
+	policyDestinationErr error
+	creates              []networkservice.FloatingIPCreateRequest
+	grants               []networkservice.FloatingIPDelegationGrantRequest
 }
 
 func (authority *floatingIPIdentityAuthority) ListFloatingIPs(
@@ -36,6 +37,20 @@ func (authority *floatingIPIdentityAuthority) ListFloatingIPs(
 		}
 	}
 	return resources, nil
+}
+
+func (authority *floatingIPIdentityAuthority) GetFloatingIPPolicyDestination(
+	_ context.Context, id string,
+) (*model.FloatingIPItem, error) {
+	if authority.policyDestinationErr != nil {
+		return nil, authority.policyDestinationErr
+	}
+	for _, item := range authority.resources {
+		if item.ID == id {
+			return item, nil
+		}
+	}
+	return nil, errs.NotFound(errs.CodeNetworkNotFound, id)
 }
 
 func (authority *floatingIPIdentityAuthority) CreateFloatingIP(

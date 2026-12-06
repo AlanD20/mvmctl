@@ -17,7 +17,7 @@ import (
 
 func TestFloatingIPDispatchRequiresClosedPayloadFreeRequestBeforeEffects(t *testing.T) {
 	id, netID := strings.Repeat("b", 32), strings.Repeat("a", 64)
-	// Intentional wire-fixture sum: the four registered actions have different closed request types.
+	// Intentional wire-fixture sum: the registered actions have different closed request types.
 	actions := map[string]any{
 		network.FloatingIPCreateAction: network.FloatingIPCreateRequest{
 			ID:        id,
@@ -30,8 +30,9 @@ func TestFloatingIPDispatchRequiresClosedPayloadFreeRequestBeforeEffects(t *test
 			NetworkID:          netID,
 			ExpectedGeneration: 1,
 		},
-		network.FloatingIPGetAction:  network.FloatingIPGetRequest{ID: id, NetworkID: netID},
-		network.FloatingIPListAction: network.FloatingIPListRequest{NetworkID: netID},
+		network.FloatingIPGetAction:               network.FloatingIPGetRequest{ID: id, NetworkID: netID},
+		network.FloatingIPListAction:              network.FloatingIPListRequest{NetworkID: netID},
+		network.FloatingIPPolicyDestinationAction: network.FloatingIPPolicyDestinationRequest{ID: id},
 	}
 	for action, body := range actions {
 		for _, mode := range []string{"valid EOF", "trailing bytes", "nonzero payload"} {
@@ -53,6 +54,7 @@ func TestFloatingIPDispatchRequiresClosedPayloadFreeRequestBeforeEffects(t *test
 					Name:       "api",
 					IPv4:       "10.10.0.100",
 					Generation: 1,
+					Phase:      "unassociated",
 				}
 				admit := func(uid uint32, selected string) {
 					if uid != 1000 {
@@ -83,6 +85,15 @@ func TestFloatingIPDispatchRequiresClosedPayloadFreeRequestBeforeEffects(t *test
 						admit(uid, network.FloatingIPGetAction)
 						if diff := cmp.Diff(body, any(request)); diff != "" {
 							t.Fatalf("get intent changed: %s", diff)
+						}
+						return result, nil
+					},
+					policyDestination: func(
+						_ context.Context, uid uint32, request network.FloatingIPPolicyDestinationRequest,
+					) (network.FloatingIPResult, error) {
+						admit(uid, network.FloatingIPPolicyDestinationAction)
+						if diff := cmp.Diff(body, any(request)); diff != "" {
+							t.Fatalf("policy destination changed: %s", diff)
 						}
 						return result, nil
 					},

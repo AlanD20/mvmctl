@@ -311,34 +311,20 @@ func (op *Operation) networkFloatingIPTrafficPolicyResult(
 	return networkFloatingIPTrafficPolicyResult(intent, source, destination, destinationNetwork), nil
 }
 
-// trafficPolicyFloatingIP resolves display facts from root inventory, never from a policy's caller-controlled address.
+// trafficPolicyFloatingIP resolves the destination's exact root-owned reservation and its local network name.
 func (op *Operation) trafficPolicyFloatingIP(
 	ctx context.Context,
 	id string,
 ) (*model.FloatingIPItem, *model.NetworkItem, error) {
-	networks, err := op.Repos.Network.ListAll(ctx)
+	item, err := op.floatingIPAuthority.GetFloatingIPPolicyDestination(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
-	for _, network := range networks {
-		if network.DeletedAt != nil {
-			continue
-		}
-		items, err := op.Services.Network.ListFloatingIPs(ctx, network.ID)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, item := range items {
-			if item.ID == id {
-				return item, network, nil
-			}
-		}
+	network, err := op.trafficPolicyNetwork(ctx, item.NetworkID)
+	if err != nil {
+		return nil, nil, err
 	}
-	return nil, nil, errs.NotFound(
-		errs.CodeNetworkNotFound,
-		"floating-IP policy destination no longer exists",
-		errs.WithEntity(id),
-	)
+	return item, network, nil
 }
 
 func vmFloatingIPTrafficPolicyResult(

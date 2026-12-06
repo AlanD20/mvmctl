@@ -3,6 +3,9 @@ package network
 import (
 	"context"
 	"errors"
+	"net/netip"
+
+	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/lib/validators"
 	"mvmctl/pkg/errs"
@@ -127,6 +130,121 @@ func getObservedFloatingIP(
 		return FloatingIPResult{}, err
 	}
 	return observedFloatingIPResult(record, observed)
+}
+
+// FloatingIPPolicyDestinationRequest identifies the reservation stored in a policy projection.
+type FloatingIPPolicyDestinationRequest struct {
+	ID string `json:"id"`
+}
+
+// Validate requires the complete immutable reservation ID.
+func (request FloatingIPPolicyDestinationRequest) Validate() error {
+	if !validators.IsFloatingIPID(request.ID) {
+		return networkAuthorityValidationError("floating-IP policy destination requires a complete resource identity")
+	}
+	return nil
+}
+
+// GetFloatingIPPolicyDestination reads a live logical reservation in its authenticated owner's scope.
+func (server *FloatingIPServer) GetFloatingIPPolicyDestination(
+	ctx context.Context,
+	ownerUID uint32,
+	request FloatingIPPolicyDestinationRequest,
+) (_ FloatingIPResult, returnErr error) {
+	if ctx == nil || ownerUID == 0 {
+		return FloatingIPResult{}, networkAuthorityValidationError(
+			"authenticated non-root floating-IP owner and context are required",
+		)
+	}
+	if err := request.Validate(); err != nil {
+		return FloatingIPResult{}, err
+	}
+	before, err := findFloatingIPPolicyDestination(ctx, ownerUID, request.ID)
+	if err != nil {
+		return FloatingIPResult{}, err
+	}
+	tx, err := acquireManagedNetworkTransaction(ctx, ownerUID, NetworkID(before.NetworkID))
+	if err != nil {
+		return FloatingIPResult{}, err
+	}
+	defer func() { returnErr = tx.release(ctx, returnErr) }()
+	if !tx.found || tx.cancelled || tx.removed {
+		return FloatingIPResult{}, errs.NotFound(errs.CodeNetworkNotFound, before.NetworkID)
+	}
+	if tx.retirement != nil {
+		return FloatingIPResult{}, networkAuthorityCorruptError(
+			"floating-IP policy network requires completed retirement", nil,
+		)
+	}
+
+	// The first read selects the lock. Only the exact record read under that lock supplies display facts.
+	current, err := readFloatingIPPolicyDestination(ctx, tx.store, request.ID)
+	if err != nil {
+		return FloatingIPResult{}, err
+	}
+	if current.NetworkID != before.NetworkID || current.Name != before.Name || current.IPv4 != before.IPv4 {
+		return FloatingIPResult{}, networkAuthorityCorruptError("floating-IP policy destination identity changed", nil)
+	}
+	if current.Phase != floatingIPUnassociated && current.Phase != floatingIPOwned {
+		return FloatingIPResult{}, networkAuthorityCorruptError(
+			"floating-IP policy destination requires completed ownership recovery", nil,
+		)
+	}
+	address, err := netip.ParseAddr(current.IPv4)
+	network := tx.record.configuration.l3
+	if err != nil || !usableIPv4Address(network.prefix.value, address) || address == network.gateway.value {
+		return FloatingIPResult{}, networkAuthorityCorruptError("floating-IP policy address differs from its network", err)
+	}
+	return current.result(), nil
+}
+
+func findFloatingIPPolicyDestination(
+	ctx context.Context, ownerUID uint32, id string,
+) (_ floatingIPRecord, returnErr error) {
+	cleanupCtx := context.WithoutCancel(ctx)
+	root, err := openNetworkStoreRoot(ctx, realNetworkStoreDeps(), productionNetworkStorePolicy())
+	if err != nil {
+		return floatingIPRecord{}, err
+	}
+	defer func() {
+		returnErr = appendNetworkAuthorityError(returnErr, "close network authority root", root.Release(cleanupCtx))
+	}()
+	owner, err := root.openUID(ctx, ownerUID, false)
+	if errors.Is(err, unix.ENOENT) && ctx.Err() == nil {
+		return floatingIPRecord{}, errs.NotFound(errs.CodeNetworkNotFound, id)
+	}
+	if err != nil {
+		return floatingIPRecord{}, err
+	}
+	defer func() {
+		returnErr = appendNetworkAuthorityError(returnErr, "close floating-IP owner authority", owner.Release(cleanupCtx))
+	}()
+	return readFloatingIPPolicyDestination(ctx, owner, id)
+}
+
+func readFloatingIPPolicyDestination(
+	ctx context.Context, owner *networkStoreUID, id string,
+) (_ floatingIPRecord, returnErr error) {
+	store, err := openFloatingIPStore(ctx, owner, false)
+	if err != nil {
+		return floatingIPRecord{}, err
+	}
+	if store == nil {
+		return floatingIPRecord{}, errs.NotFound(errs.CodeNetworkNotFound, id)
+	}
+	defer func() {
+		returnErr = appendNetworkAuthorityError(
+			returnErr, "close floating-IP policy destination", store.release(context.WithoutCancel(ctx)),
+		)
+	}()
+	record, _, _, found, err := store.read(ctx, id)
+	if err != nil {
+		return floatingIPRecord{}, err
+	}
+	if !found || record.Retired {
+		return floatingIPRecord{}, errs.NotFound(errs.CodeNetworkNotFound, id)
+	}
+	return record, nil
 }
 
 func readFloatingIPNetwork(

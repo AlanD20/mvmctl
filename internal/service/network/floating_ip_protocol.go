@@ -7,10 +7,11 @@ import (
 )
 
 const (
-	FloatingIPCreateAction = "floating-ip-create"
-	FloatingIPRemoveAction = "floating-ip-remove"
-	FloatingIPListAction   = "floating-ip-list"
-	FloatingIPGetAction    = "floating-ip-get"
+	FloatingIPCreateAction            = "floating-ip-create"
+	FloatingIPRemoveAction            = "floating-ip-remove"
+	FloatingIPListAction              = "floating-ip-list"
+	FloatingIPGetAction               = "floating-ip-get"
+	FloatingIPPolicyDestinationAction = "floating-ip-policy-destination"
 )
 
 // FloatingIPCreateRequest describes a network reservation, never a host interface or filesystem path.

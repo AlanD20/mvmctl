@@ -69,6 +69,7 @@ type floatingIPAuthority interface {
 		*model.FloatingIPGrantIncarnation,
 	) (*model.FloatingIPDelegationItem, error)
 	ListFloatingIPs(context.Context, string) ([]*model.FloatingIPItem, error)
+	GetFloatingIPPolicyDestination(context.Context, string) (*model.FloatingIPItem, error)
 	InspectFloatingIP(context.Context, *model.FloatingIPItem) (*model.FloatingIPItem, error)
 	RemoveFloatingIP(context.Context, *model.FloatingIPItem) (*model.FloatingIPItem, error)
 }

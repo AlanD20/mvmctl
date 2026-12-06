@@ -136,10 +136,11 @@ func Run(ctx context.Context, args []string) error {
 			release:   releaseOperatorFloatingIP,
 		},
 		floatingIP: floatingIPHandlerEffects{
-			create: floatingIP.CreateFloatingIP,
-			remove: floatingIP.RemoveFloatingIP,
-			list:   floatingIP.ListFloatingIPs,
-			get:    floatingIP.GetFloatingIP,
+			create:            floatingIP.CreateFloatingIP,
+			remove:            floatingIP.RemoveFloatingIP,
+			list:              floatingIP.ListFloatingIPs,
+			get:               floatingIP.GetFloatingIP,
+			policyDestination: floatingIP.GetFloatingIPPolicyDestination,
 		},
 		loopMount: loopMountHandlerEffects{
 			provisionVM:   loopMount.ProvisionVM,
@@ -324,6 +325,10 @@ func dispatch(
 		return dispatchHandled, handleListFloatingIPs(ctx, endpoint, caller, deps.floatingIP, deps.control)
 	case network.FloatingIPGetAction:
 		return dispatchHandled, handleGetFloatingIP(ctx, endpoint, caller, deps.floatingIP, deps.control)
+	case network.FloatingIPPolicyDestinationAction:
+		return dispatchHandled, handleGetFloatingIPPolicyDestination(
+			ctx, endpoint, caller, deps.floatingIP, deps.control,
+		)
 	case network.FloatingIPDelegationRemoveOwnedAction:
 		return dispatchHandled, handleRemoveOwnedFloatingIPDelegation(
 			ctx, endpoint, caller, deps.floatingIPDelegation, deps.control,
