@@ -22,13 +22,6 @@ type protectedLogicalRecord struct {
 // absence. Selecting a different cache can never create a disconnected second backing object.
 func openProtectedLogical(
 	ctx context.Context, ownerUID uint32, identity managedCacheIdentity, kind, id string, create bool,
-) (int, []int, error) {
-	return openProtectedLogicalWithKernelPeer(ctx, ownerUID, identity, kind, id, create, nil)
-}
-
-func openProtectedLogicalWithKernelPeer(
-	ctx context.Context, ownerUID uint32, identity managedCacheIdentity, kind, id string, create bool,
-	peer *kernelProjectionAdmission,
 ) (_ int, _ []int, returnErr error) {
 	anchor, retained, err := openProtectedAnchor(ctx, ownerUID, identity, create)
 	if err != nil {
@@ -48,7 +41,7 @@ func openProtectedLogicalWithKernelPeer(
 		id,
 		create,
 		retained[len(retained)-2],
-		peer,
+		nil,
 	)
 	if err != nil {
 		return -1, nil, err

@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"mvmctl/internal/lib/kernelprojection"
 	"mvmctl/internal/lib/system"
 	"mvmctl/pkg/errs"
 )
@@ -457,6 +458,97 @@ func TestProtectedKernelSuccessorHeldLeaseExcludesCompetingImportAndCacheRetirem
 	require.NoError(t, closeProtectedFDs([]int{owner, anchor}))
 	assertKernelLineageTree(t, before, f.logicalPath())
 	f.assertCurrent(t, 1, 2)
+}
+
+type kernelRetirementFenceContext struct {
+	context.Context
+	check func()
+}
+
+func (ctx kernelRetirementFenceContext) Err() error {
+	ctx.check()
+	return ctx.Context.Err()
+}
+
+func TestProtectedKernelRetirementKeepsCallerOrderThroughReadyLookup(t *testing.T) {
+	f := newKernelLineageFixture(t)
+	first, err := f.importKernel(t, t.Context(), 0, true)
+	require.NoError(t, err)
+	require.NoError(t, first.Release(t.Context()))
+	projection, err := kernelprojection.Lock(t.Context(), f.paths[0], lineageTestKernelID)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = projection.Close() })
+	require.NoError(t, projection.Chown(1000, 1000))
+	sockets, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, closeProtectedFDs(sockets[:])) })
+	cred, err := unix.GetsockoptUcred(sockets[1], unix.SOL_SOCKET, unix.SO_PEERCRED)
+	require.NoError(t, err)
+	peer := kernelProjectionPeer{fd: sockets[1], pid: cred.Pid}
+	lookup := func(ctx context.Context) (*protectedBackingLease, bool, error) {
+		owner := openProtectedBranchTestFD(t, f.owner)
+		anchor := openProtectedBranchTestFD(t, f.anchors[0])
+		return lookupProtectedBackingInAnchor(
+			ctx, f.caches[0], protectedBackingKernel, lineageTestKernelID, anchor, []int{owner, anchor},
+			peer.bind(f.caches[0]),
+		)
+	}
+
+	logical, err := unix.Open(filepath.Join(f.logicalPath(), "lock"), unix.O_RDWR|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, unix.Close(logical)) })
+	metadata := filepath.Join(f.anchors[0], protectedBackingKernel, lineageTestKernelID)
+	object, err := unix.Open(filepath.Join(metadata, "lock"), unix.O_RDWR|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, unix.Close(object)) })
+	callerExited := false
+	ctx := kernelRetirementFenceContext{Context: t.Context(), check: func() {
+		if !callerExited {
+			// Abandon the authenticated request after object admission while the root request still runs.
+			err := unix.Flock(object, unix.LOCK_EX|unix.LOCK_NB)
+			if err == nil {
+				assert.NoError(t, unix.Flock(object, unix.LOCK_UN))
+				return
+			}
+			if !assert.ErrorIs(t, err, unix.EWOULDBLOCK) {
+				return
+			}
+			assert.NoError(t, unix.Shutdown(sockets[0], unix.SHUT_RDWR))
+			assert.NoError(t, projection.Close())
+			callerExited = true
+		}
+		// A free logical lock here would let a second caller publish a newer incarnation.
+		err := unix.Flock(logical, unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			assert.NoError(t, unix.Flock(logical, unix.LOCK_UN))
+		}
+		assert.ErrorIs(t, err, unix.EWOULDBLOCK)
+	}}
+	retirement, found, err := lookup(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, retirement.Release(context.Background())) })
+	assert.True(t, found)
+	assert.True(t, callerExited)
+
+	competing, err := f.importKernel(t, t.Context(), 0, true)
+	if competing != nil {
+		require.NoError(t, competing.Release(t.Context()))
+	}
+	require.True(t, restoreProtectedLockContention(err), "retirement must order before a successor: %v", err)
+	require.NoError(t, retirement.Remove(t.Context()))
+	require.NoError(t, retirement.Release(t.Context()))
+
+	successor, err := f.importKernel(t, t.Context(), 0, true)
+	require.NoError(t, err)
+	require.NoError(t, successor.Release(t.Context()))
+	stale, _, err := lookup(t.Context())
+	if stale != nil {
+		require.NoError(t, stale.Release(t.Context()))
+	}
+	var refusal *errs.DomainError
+	require.ErrorAs(t, err, &refusal)
+	assert.ErrorContains(t, refusal.Err, "kernel projection is not exclusively locked")
+	f.assertCurrent(t, 0, 2)
 }
 
 type kernelLineageCancelContext struct {

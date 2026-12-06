@@ -29,7 +29,7 @@ func lookupProtectedBacking(
 
 func lookupProtectedBackingWithKernelPeer(
 	ctx context.Context, cache *managedCacheLease, kind, id string, peer *kernelProjectionAdmission,
-) (_ *protectedBackingLease, _ bool, returnErr error) {
+) (*protectedBackingLease, bool, error) {
 	if err := validateActiveManagedCacheLease(cache); err != nil {
 		return nil, false, err
 	}
@@ -40,18 +40,30 @@ func lookupProtectedBackingWithKernelPeer(
 	if !isCanonicalManagedResourceID(id, length) {
 		return nil, false, managedVMResourceValidationError("protected backing lookup identity is invalid")
 	}
-	anchor, retained, err := openProtectedLogicalWithKernelPeer(
-		ctx, cache.ownerUID, cache.identity, kind, id, true, peer,
-	)
+	anchor, retained, err := openProtectedAnchor(ctx, cache.ownerUID, cache.identity, true)
 	if err != nil {
 		return nil, false, err
 	}
-	logicalFD := retained[len(retained)-2]
+	return lookupProtectedBackingInAnchor(ctx, cache, kind, id, anchor, retained, peer)
+}
+
+func lookupProtectedBackingInAnchor(
+	ctx context.Context, cache *managedCacheLease, kind, id string, anchor int, retained []int,
+	peer *kernelProjectionAdmission,
+) (_ *protectedBackingLease, _ bool, returnErr error) {
 	defer func() {
 		if returnErr != nil {
 			returnErr = errors.Join(returnErr, closeProtectedFDs(retained))
 		}
 	}()
+	ownerFD := retained[len(retained)-2]
+	logicalFD, logical, _, err := tryLockProtectedLogicalInAnchor(
+		ctx, cache.ownerUID, cache.identity, kind, id, true, ownerFD, peer,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	retained = append(retained, logical...)
 	use, err := acquireProtectedStoreUse(ctx, anchor, false)
 	if err != nil {
 		return nil, false, err
@@ -65,7 +77,18 @@ func lookupProtectedBackingWithKernelPeer(
 			return nil, false, err
 		}
 	}
+	cacheLock, err := acquireProtectedLock(ctx, anchor)
+	if err != nil {
+		return nil, false, err
+	}
 	store, err := pinProtectedStore(ctx, cache, anchor, false)
+	closeErr := unix.Close(cacheLock)
+	if store >= 0 {
+		retained = append(retained, store)
+	}
+	if closeErr != nil {
+		return nil, false, errors.Join(err, closeErr)
+	}
 	if errors.Is(err, unix.ENOENT) {
 		var anchorRecord protectedBackingAnchor
 		anchorErr := readProtectedRecord(ctx, anchor, "store.json", &anchorRecord)
@@ -90,9 +113,6 @@ func lookupProtectedBackingWithKernelPeer(
 		store = -1
 	} else if err != nil {
 		return nil, false, err
-	}
-	if store >= 0 {
-		retained = append(retained, store)
 	}
 	if kind == protectedBackingKernel && kernelLogical.Kernel.Current != nil {
 		if err := requireProtectedKernelStore(store, *kernelLogical.Kernel.Current); err != nil {
@@ -180,12 +200,14 @@ func lookupProtectedBackingWithKernelPeer(
 			"protected import is incomplete; initial-source fallback is forbidden",
 		)
 	}
-	if err := closeProtectedFDs(retained); err != nil {
-		retained = nil
-		return nil, true, err
+	// Keep the admitted logical lock until the lease is released. After caller exit it
+	// still orders this operation before any same-ID successor.
+	admission := &protectedBackingAdmission{
+		cache: cache, kind: kind, id: id, ownerFD: ownerFD, logicalFD: logicalFD, storeFD: store,
+		metadataFD: metadata, lockFD: lock, retained: retained,
 	}
 	retained = nil
-	lease, err := protectBacking(ctx, cache, kind, id, 0, false)
+	lease, err := admission.protect(ctx, 0, false, -1, false)
 	return lease, true, err
 }
 
