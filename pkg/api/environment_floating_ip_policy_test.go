@@ -76,6 +76,7 @@ func TestEnvironmentFloatingIPPolicyCleanupNeedsOnlySavedIdentitiesAndPreservesF
 	client := environmentFloatingPolicyClient{remove: func(_ context.Context,
 		request networkservice.NetworkFloatingIPTrafficPolicyRequest) (networkservice.TrafficPolicyMutationResult, error) {
 		require.Equal(t, intent.ID, request.PolicyID())
+		require.Equal(t, strings.Repeat("c", 64), request.DestinationNetworkID)
 		require.Equal(t, intent.ClaimID, request.ClaimID)
 		require.Equal(t, intent.Incarnation, request.Incarnation)
 		return networkservice.TrafficPolicyMutationResult{PolicyID: intent.ID}, rootErr
@@ -159,10 +160,12 @@ func TestEnvironmentFloatingIPPolicyPendingClaimCannotAdoptReplacementNames(t *t
 				client := environmentFloatingPolicyClient{
 					applyVM: func(_ context.Context, request networkservice.VMFloatingIPTrafficPolicyRequest) (networkservice.TrafficPolicyMutationResult, error) {
 						require.Equal(t, vmID, request.SourceVMID)
+						require.Equal(t, destinationNetworkID, request.DestinationNetworkID)
 						return check(request.DestinationFloatingIPID, request.ClaimID, request.Incarnation)
 					},
 					applyNetwork: func(_ context.Context, request networkservice.NetworkFloatingIPTrafficPolicyRequest) (networkservice.TrafficPolicyMutationResult, error) {
 						require.Equal(t, sourceNetworkID, request.SourceNetworkID)
+						require.Equal(t, destinationNetworkID, request.DestinationNetworkID)
 						return check(request.DestinationFloatingIPID, request.ClaimID, request.Incarnation)
 					},
 				}

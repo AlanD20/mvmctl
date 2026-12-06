@@ -21,6 +21,16 @@ import (
 type networkHostRemovalClient struct {
 	trafficPolicyClient
 	remove func(context.Context, networkservice.NetworkHostTrafficPolicyRequest) error
+	apply  func(
+		context.Context, networkservice.NetworkHostTrafficPolicyRequest,
+	) (networkservice.TrafficPolicyMutationResult, error)
+}
+
+func (c networkHostRemovalClient) ApplyNetworkHostTrafficPolicy(
+	ctx context.Context,
+	request networkservice.NetworkHostTrafficPolicyRequest,
+) (networkservice.TrafficPolicyMutationResult, error) {
+	return c.apply(ctx, request)
 }
 
 func (c networkHostRemovalClient) RemoveNetworkHostTrafficPolicy(
@@ -125,4 +135,69 @@ func TestNetworkHostTrafficPolicyRemoveKeepsReplacementAndCompletesEarlierBatchT
 	require.Equal(t, errs.CodePolicyRemoveFailed, domainErr.Code)
 	require.Equal(t, &legacyGrant, query(legacyGrant.ID))
 	require.Equal(t, []string{operatorGrant.ID, completedGrant.ID, workflowGrant.ID, workflowGrant.ID}, calls)
+}
+
+func TestEnvironmentNetworkHostPolicyBindsSavedIDThroughEnsureAndRemoval(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	selectedID, shadowID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	_, err := database.ExecContext(ctx, `INSERT INTO networks
+ (id,name,subnet,bridge,ipv4_gateway,bridge_active,nat_enabled,is_present)
+ VALUES(?, 'cluster', '10.0.0.0/24', 'mvm0', '10.0.0.1', 1, 1, 1),
+       (?, ?, '10.1.0.0/24', 'mvm1', '10.1.0.1', 1, 1, 1)`, selectedID, shadowID, selectedID)
+	require.NoError(t, err)
+	repo := network.NewTrafficPolicyRepository(database)
+	const incarnation = "11111111-1111-4111-8111-111111111111"
+	root := make(map[string]networkservice.NetworkHostTrafficPolicyRequest)
+	client := networkHostRemovalClient{
+		apply: func(
+			_ context.Context, request networkservice.NetworkHostTrafficPolicyRequest,
+		) (networkservice.TrafficPolicyMutationResult, error) {
+			request.Incarnation = incarnation
+			root[request.PolicyID()] = request
+			return networkservice.TrafficPolicyMutationResult{
+				PolicyID: request.PolicyID(), ClaimID: request.ClaimID, Incarnation: incarnation, WasCreated: true,
+			}, nil
+		},
+		remove: func(_ context.Context, request networkservice.NetworkHostTrafficPolicyRequest) error {
+			require.Equal(t, root[request.PolicyID()], request)
+			delete(root, request.PolicyID())
+			return nil
+		},
+	}
+	op := &Operation{
+		Repos:               Repos{Network: network.NewRepository(database), TrafficPolicy: repo},
+		trafficPolicyClient: client, AuditLog: &logging.AuditLog{},
+	}
+	input := inputs.NetworkToHostTrafficPolicyCreateInput{
+		SourceNetwork: selectedID, Protocol: "tcp", DestinationPort: "8443",
+	}
+	literal, err := input.ResolveSourceNetwork(ctx, op.Repos.Network)
+	require.NoError(t, err)
+	require.Equal(t, shadowID, literal.ID, "an ordinary literal still selects the matching name")
+	ownership := inputs.EnvironmentPolicyOwnershipInput{ClaimID: "22222222-2222-4222-8222-222222222222"}
+	receipt, err := op.NetworkToHostTrafficPolicyEnsure(ctx, input, ownership)
+	require.NoError(t, err)
+	require.NotNil(t, receipt)
+	projection, err := repo.GetNetworkToHost(ctx, receipt.PolicyID)
+	require.NoError(t, err)
+	require.NotNil(t, projection)
+	require.Equal(t, selectedID, projection.SourceNetworkID)
+	require.Equal(t, selectedID, root[receipt.PolicyID].SourceNetworkID)
+
+	ownership.Incarnation = receipt.Incarnation
+	require.NoError(t, op.NetworkToHostTrafficPolicyRemoveOwned(ctx, input, ownership))
+	require.Empty(t, root)
+	projection, err = repo.GetNetworkToHost(ctx, receipt.PolicyID)
+	require.NoError(t, err)
+	require.Nil(t, projection)
+
+	_, err = database.ExecContext(ctx, `DELETE FROM networks WHERE id = ?`, selectedID)
+	require.NoError(t, err)
+	ownership.Incarnation = ""
+	receipt, err = op.NetworkToHostTrafficPolicyEnsure(ctx, input, ownership)
+	require.True(t, errs.IsNotFound(err), "a missing saved ID must fail even when the name survives: %v", err)
+	require.Nil(t, receipt)
+	require.Empty(t, root)
+	require.True(t, errs.IsNotFound(op.NetworkToHostTrafficPolicyRemoveOwned(ctx, input, ownership)))
 }

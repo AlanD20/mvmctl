@@ -58,11 +58,14 @@ func (op *Operation) FloatingIPGet(ctx context.Context, input inputs.FloatingIPI
 	if err := input.Validate(); err != nil {
 		return nil, err
 	}
-	item, err := (inputs.FloatingIPNetworkInput{Network: input.Network}).Resolve(ctx, op.Repos.Network)
+	networkID, err := op.floatingIPInputNetworkID(ctx, input.Network, input.ExactNetworkID)
 	if err != nil {
 		return nil, err
 	}
-	return network.NewFloatingIPResolver(op.floatingIPAuthority).Resolve(ctx, item.ID, input.Identifier)
+	if input.ExactResourceID != "" {
+		return op.inspectFloatingIPID(ctx, networkID, string(input.ExactResourceID))
+	}
+	return network.NewFloatingIPResolver(op.floatingIPAuthority).Resolve(ctx, networkID, input.Identifier)
 }
 
 func (op *Operation) FloatingIPRemove(
@@ -72,11 +75,16 @@ func (op *Operation) FloatingIPRemove(
 	if err := input.Validate(); err != nil {
 		return nil, err
 	}
-	managedNetwork, err := (inputs.FloatingIPNetworkInput{Network: input.Network}).Resolve(ctx, op.Repos.Network)
+	networkID, err := op.floatingIPInputNetworkID(ctx, input.Network, input.ExactNetworkID)
 	if err != nil {
 		return nil, err
 	}
-	item, err := op.resolveFloatingIPMutation(ctx, managedNetwork.ID, input.Identifier)
+	var item *model.FloatingIPItem
+	if input.ExactResourceID != "" {
+		item, err = op.inspectFloatingIPID(ctx, networkID, string(input.ExactResourceID))
+	} else {
+		item, err = op.resolveFloatingIPMutation(ctx, networkID, input.Identifier)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +107,26 @@ func (op *Operation) resolveFloatingIPMutation(
 	request := networkservice.FloatingIPGetRequest{ID: selector, NetworkID: networkID}
 	if request.Validate() == nil {
 		// Exact inspection includes retirement records and keeps a same-name live resource out of this retry.
-		return op.floatingIPAuthority.InspectFloatingIP(ctx, &model.FloatingIPItem{ID: selector, NetworkID: networkID})
+		return op.inspectFloatingIPID(ctx, networkID, selector)
 	}
 	return network.NewFloatingIPResolver(op.floatingIPAuthority).Resolve(ctx, networkID, selector)
+}
+
+func (op *Operation) inspectFloatingIPID(
+	ctx context.Context, networkID, resourceID string,
+) (*model.FloatingIPItem, error) {
+	return op.floatingIPAuthority.InspectFloatingIP(ctx, &model.FloatingIPItem{ID: resourceID, NetworkID: networkID})
+}
+
+func (op *Operation) floatingIPInputNetworkID(
+	ctx context.Context, selector string, exactID inputs.ExactResourceID,
+) (string, error) {
+	if exactID != "" {
+		return string(exactID), nil
+	}
+	item, err := (inputs.FloatingIPNetworkInput{Network: selector}).Resolve(ctx, op.Repos.Network)
+	if err != nil {
+		return "", err
+	}
+	return item.ID, nil
 }

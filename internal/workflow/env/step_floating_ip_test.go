@@ -140,7 +140,7 @@ func TestFloatingIPOwnedDestroyPreservesStateOnRetirementFailure(t *testing.T) {
 	require.NoError(t, step.Apply(t.Context(), workflow.NewSharedState(), model.ResourceState{}, write, nil))
 	id := saved.Output.GetString("resource_id")
 	op.FloatingIPGetFunc = func(_ context.Context, input inputs.FloatingIPInput) (*model.FloatingIPItem, error) {
-		require.Equal(t, id, input.Identifier)
+		require.Equal(t, inputs.ExactResourceID(id), input.ExactResourceID)
 		return &model.FloatingIPItem{
 			ID:         id,
 			NetworkID:  floatingIPTestNetworkID,
@@ -197,7 +197,9 @@ floating_ip:
 	}
 
 	require.NoError(t, os.Remove(backup))
-	selector := inputs.FloatingIPInput{Network: floatingIPTestNetworkID, Identifier: id}
+	selector := inputs.FloatingIPInput{
+		ExactNetworkID: floatingIPTestNetworkID, ExactResourceID: inputs.ExactResourceID(id),
+	}
 	op.FloatingIPGetFunc = func(_ context.Context, input inputs.FloatingIPInput) (*model.FloatingIPItem, error) {
 		if input != selector {
 			return nil, errors.New("reservation lookup used a different identity")

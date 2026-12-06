@@ -11,18 +11,18 @@ var environmentPolicyTokenPattern = regexp.MustCompile(
 
 var environmentPolicyVMIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-// ValidateOwnedRemoval requires immutable endpoints so absent grants remain removable after VM deletion.
+// ValidateOwnedRemoval requires immutable endpoints for workflow ensure and owned removal.
 func (i *VMToVMExecPolicyCreateInput) ValidateOwnedRemoval() error {
 	if err := i.Validate(); err != nil {
 		return err
 	}
 	for _, vmID := range []string{i.SourceVM, i.DestinationVM} {
 		if vmID != "" && !environmentPolicyVMIDPattern.MatchString(vmID) {
-			return errs.New(errs.CodeValidationFailed, "owned execution policy removal requires full VM IDs")
+			return errs.New(errs.CodeValidationFailed, "workflow execution policy requires full VM IDs")
 		}
 	}
 	if i.SourceVM != "" && i.SourceVM == i.DestinationVM {
-		return errs.New(errs.CodeValidationFailed, "owned execution policy removal requires distinct VMs")
+		return errs.New(errs.CodeValidationFailed, "workflow execution policy requires distinct VMs")
 	}
 	return nil
 }

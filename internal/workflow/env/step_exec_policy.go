@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -60,11 +59,11 @@ func (s *ExecPolicyStep) Apply(ctx context.Context, state *workflow.SharedState,
 	}
 	output := StateFromMap[ExecPolicyState](s.record.Output)
 	if output == nil {
-		source, err := s.resolveExactVM(ctx, state, s.input.SourceVM)
+		source, err := s.resolvePolicyVM(ctx, state, s.input.SourceVM)
 		if err != nil {
 			return err
 		}
-		destination, err := s.resolveExactVM(ctx, state, s.input.DestinationVM)
+		destination, err := s.resolvePolicyVM(ctx, state, s.input.DestinationVM)
 		if err != nil {
 			return err
 		}
@@ -149,7 +148,7 @@ func (output *ExecPolicyState) policyInput() inputs.VMToVMExecPolicyCreateInput 
 	}
 }
 
-func (s *ExecPolicyStep) resolveExactVM(
+func (s *ExecPolicyStep) resolvePolicyVM(
 	ctx context.Context,
 	state *workflow.SharedState,
 	value string,
@@ -157,15 +156,11 @@ func (s *ExecPolicyStep) resolveExactVM(
 	if value == "" {
 		return "", nil
 	}
-	resolved, err := resourceStepReference(state, value, "vm")
+	vm, err := getPolicyVM(ctx, s.op, state, value)
 	if err != nil {
 		return "", err
 	}
-	vm, err := s.op.VMGet(ctx, inputs.VMInput{Identifiers: []string{resolved}})
-	if err != nil {
-		return "", err
-	}
-	if vm == nil || (strings.HasPrefix(value, "@") && vm.ID != resolved) {
+	if vm == nil {
 		return "", resourceIdentityMismatch(s.Name())
 	}
 	return vm.ID, nil

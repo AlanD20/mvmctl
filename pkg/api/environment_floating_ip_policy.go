@@ -23,6 +23,7 @@ func (op *Operation) VMToFloatingIPTrafficPolicyEnsure(
 		return nil, err
 	}
 	request := vmFloatingIPTrafficPolicyRequest(intent)
+	request.DestinationNetworkID = input.DestinationNetwork
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
 	root, err := op.trafficPolicyClient.ApplyVMFloatingIPTrafficPolicy(ctx, request)
 	if err != nil {
@@ -62,6 +63,7 @@ func (op *Operation) VMToFloatingIPTrafficPolicyRemoveOwned(
 		DestinationPortStart: first, DestinationPortEnd: last}
 	intent.ID = crypto.VMToFloatingIPTrafficPolicyDigest(*intent)
 	request := vmFloatingIPTrafficPolicyRequest(intent)
+	request.DestinationNetworkID = input.DestinationNetwork
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
 	if _, err := op.trafficPolicyClient.RemoveVMFloatingIPTrafficPolicy(ctx, request); err != nil {
 		return err
@@ -128,6 +130,7 @@ func (op *Operation) NetworkToFloatingIPTrafficPolicyEnsure(
 		return nil, err
 	}
 	request := networkFloatingIPTrafficPolicyRequest(intent)
+	request.DestinationNetworkID = input.DestinationNetwork
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
 	root, err := op.trafficPolicyClient.ApplyNetworkFloatingIPTrafficPolicy(ctx, request)
 	if err != nil {
@@ -167,6 +170,7 @@ func (op *Operation) NetworkToFloatingIPTrafficPolicyRemoveOwned(
 		DestinationPortStart: first, DestinationPortEnd: last}
 	intent.ID = crypto.NetworkToFloatingIPTrafficPolicyDigest(*intent)
 	request := networkFloatingIPTrafficPolicyRequest(intent)
+	request.DestinationNetworkID = input.DestinationNetwork
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
 	if _, err := op.trafficPolicyClient.RemoveNetworkFloatingIPTrafficPolicy(ctx, request); err != nil {
 		return err

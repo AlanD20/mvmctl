@@ -3,7 +3,6 @@ package env
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -147,53 +146,69 @@ func (s *TrafficPolicyStep) resolveEndpoints(
 			return nil, err
 		}
 	} else if !s.input.DestinationHost && s.input.DestinationLabels == nil {
-		destination, err := resourceStepReference(state, s.input.DestinationVM, "vm")
+		destination, err := getPolicyVM(ctx, s.op, state, s.input.DestinationVM)
 		if err != nil {
 			return nil, err
 		}
-		destinationVM, err := s.op.VMGet(ctx, inputs.VMInput{Identifiers: []string{destination}})
-		if err != nil {
-			return nil, err
-		}
-		if destinationVM == nil || (strings.HasPrefix(s.input.DestinationVM, "@") && destinationVM.ID != destination) {
+		if destination == nil {
 			return nil, resourceIdentityMismatch(s.Name())
 		}
-		output.DestinationVMID = destinationVM.ID
+		output.DestinationVMID = destination.ID
 	}
 	if s.input.SourceNetwork != "" {
-		source, err := resourceStepReference(state, s.input.SourceNetwork, "network")
-		if err != nil {
-			return nil, err
-		}
-		network, err := s.op.NetworkGet(ctx, inputs.NetworkInput{Identifiers: []string{source}})
+		network, err := getPolicyNetwork(ctx, s.op, state, s.input.SourceNetwork)
 		if err != nil {
 			return nil, err
 		}
 		if network == nil {
 			return nil, resourceIdentityMismatch(s.Name())
 		}
-		if strings.HasPrefix(s.input.SourceNetwork, "@") && network.ID != source {
-			return nil, resourceIdentityMismatch(s.Name())
-		}
 		output.SourceNetworkID = network.ID
 	} else if s.input.SourceLabels == nil {
-		source, err := resourceStepReference(state, s.input.SourceVM, "vm")
-		if err != nil {
-			return nil, err
-		}
-		vm, err := s.op.VMGet(ctx, inputs.VMInput{Identifiers: []string{source}})
+		vm, err := getPolicyVM(ctx, s.op, state, s.input.SourceVM)
 		if err != nil {
 			return nil, err
 		}
 		if vm == nil {
 			return nil, resourceIdentityMismatch(s.Name())
 		}
-		if strings.HasPrefix(s.input.SourceVM, "@") && vm.ID != source {
-			return nil, resourceIdentityMismatch(s.Name())
-		}
 		output.SourceVMID = vm.ID
 	}
 	return output, nil
+}
+
+func getPolicyVM(ctx context.Context, op api.VMAPI, state *workflow.SharedState, value string) (*model.VMItem, error) {
+	id, err := exactReference(state, value, "vm")
+	if err != nil {
+		return nil, err
+	}
+	input := inputs.VMInput{ExactID: id}
+	if id == "" {
+		input.Identifiers = []string{value}
+	}
+	item, err := op.VMGet(ctx, input)
+	if err == nil && item != nil && id != "" && item.ID != string(id) {
+		return nil, errs.New(errs.CodePolicyEndpointInvalid, "VM policy endpoint differs from the workflow reference")
+	}
+	return item, err
+}
+
+func getPolicyNetwork(
+	ctx context.Context, op api.NetworkAPI, state *workflow.SharedState, value string,
+) (*model.NetworkItem, error) {
+	id, err := exactReference(state, value, "network")
+	if err != nil {
+		return nil, err
+	}
+	input := inputs.NetworkInput{ExactID: id}
+	if id == "" {
+		input.Identifiers = []string{value}
+	}
+	item, err := op.NetworkGet(ctx, input)
+	if err == nil && item != nil && id != "" && item.ID != string(id) {
+		return nil, errs.New(errs.CodePolicyEndpointInvalid, "policy network differs from the workflow reference")
+	}
+	return item, err
 }
 
 func (s *TrafficPolicyStep) inspectExisting(ctx context.Context, output *TrafficPolicyState) error {

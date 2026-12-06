@@ -100,11 +100,11 @@ func (op *Operation) FloatingIPDelegationGet(
 	if err := input.Validate(); err != nil {
 		return nil, err
 	}
-	network, err := (inputs.FloatingIPNetworkInput{Network: input.Network}).Resolve(ctx, op.Repos.Network)
+	networkID, err := op.floatingIPInputNetworkID(ctx, input.Network, input.ExactNetworkID)
 	if err != nil {
 		return nil, err
 	}
-	return op.Services.Network.GetFloatingIPDelegation(ctx, network.ID, input.ID)
+	return op.Services.Network.GetFloatingIPDelegation(ctx, networkID, input.ID)
 }
 
 func (op *Operation) FloatingIPDelegationRevoke(

@@ -22,6 +22,7 @@ type VMFloatingIPTrafficPolicyRequest struct {
 	Incarnation             string                `json:"incarnation,omitempty"`
 	SourceVMID              string                `json:"source_vm_id"`
 	DestinationFloatingIPID string                `json:"destination_floating_ip_id"`
+	DestinationNetworkID    string                `json:"destination_network_id,omitempty"`
 	Protocol                model.TrafficProtocol `json:"protocol"`
 	PortStart               uint16                `json:"port_start"`
 	PortEnd                 uint16                `json:"port_end"`
@@ -33,6 +34,9 @@ func (request VMFloatingIPTrafficPolicyRequest) Validate() error {
 	}
 	if !vmIDPattern.MatchString(request.SourceVMID) || !vmIDPattern.MatchString(request.DestinationFloatingIPID) {
 		return networkAuthorityValidationError("floating-IP policy requires canonical source and resource IDs")
+	}
+	if request.DestinationNetworkID != "" && !networkIDPattern.MatchString(request.DestinationNetworkID) {
+		return networkAuthorityValidationError("floating-IP policy requires a canonical destination network ID")
 	}
 	return validateTrafficPolicyPorts(request.Protocol, request.PortStart, request.PortEnd)
 }
@@ -56,7 +60,9 @@ func (server *TrafficPolicyServer) ApplyVMFloatingIPTrafficPolicy(
 	}
 	defer func() { returnErr = authority.release(ctx, returnErr) }()
 	sourceNetworkID := authority.topologies[request.SourceVMID].NetworkID
-	if err := authority.beginFloatingIPPolicy(ctx, sourceNetworkID, request.DestinationFloatingIPID, false); err != nil {
+	if err := authority.beginFloatingIPPolicy(
+		ctx, sourceNetworkID, request.DestinationFloatingIPID, request.DestinationNetworkID, false,
+	); err != nil {
 		return TrafficPolicyMutationResult{}, err
 	}
 	receipt, err := authority.firewall.EnsureVMFloatingIPTrafficGrant(ctx, firewall.VMFloatingIPTrafficGrant{
@@ -85,7 +91,9 @@ func (server *TrafficPolicyServer) RemoveVMFloatingIPTrafficPolicy(
 	}
 	defer func() { returnErr = authority.release(ctx, returnErr) }()
 	sourceNetworkID := authority.topologies[request.SourceVMID].NetworkID
-	if err := authority.beginFloatingIPPolicy(ctx, sourceNetworkID, request.DestinationFloatingIPID, true); err != nil {
+	if err := authority.beginFloatingIPPolicy(
+		ctx, sourceNetworkID, request.DestinationFloatingIPID, request.DestinationNetworkID, true,
+	); err != nil {
 		return TrafficPolicyMutationResult{}, err
 	}
 	if err := authority.firewall.RemoveOwnedVMFloatingIPTrafficGrant(
@@ -105,6 +113,7 @@ type NetworkFloatingIPTrafficPolicyRequest struct {
 	Incarnation             string                `json:"incarnation,omitempty"`
 	SourceNetworkID         string                `json:"source_network_id"`
 	DestinationFloatingIPID string                `json:"destination_floating_ip_id"`
+	DestinationNetworkID    string                `json:"destination_network_id,omitempty"`
 	Protocol                model.TrafficProtocol `json:"protocol"`
 	PortStart               uint16                `json:"port_start"`
 	PortEnd                 uint16                `json:"port_end"`
@@ -118,6 +127,9 @@ func (request NetworkFloatingIPTrafficPolicyRequest) Validate() error {
 		request.SourceNetworkID,
 	) || !vmIDPattern.MatchString(request.DestinationFloatingIPID) {
 		return networkAuthorityValidationError("floating-IP policy requires canonical source and resource IDs")
+	}
+	if request.DestinationNetworkID != "" && !networkIDPattern.MatchString(request.DestinationNetworkID) {
+		return networkAuthorityValidationError("floating-IP policy requires a canonical destination network ID")
 	}
 	return validateTrafficPolicyPorts(request.Protocol, request.PortStart, request.PortEnd)
 }
@@ -141,7 +153,9 @@ func (server *TrafficPolicyServer) ApplyNetworkFloatingIPTrafficPolicy(
 	}
 	defer func() { returnErr = authority.release(ctx, returnErr) }()
 	sourceNetworkID := request.SourceNetworkID
-	if err := authority.beginFloatingIPPolicy(ctx, sourceNetworkID, request.DestinationFloatingIPID, false); err != nil {
+	if err := authority.beginFloatingIPPolicy(
+		ctx, sourceNetworkID, request.DestinationFloatingIPID, request.DestinationNetworkID, false,
+	); err != nil {
 		return TrafficPolicyMutationResult{}, err
 	}
 	receipt, err := authority.firewall.EnsureNetworkFloatingIPTrafficGrant(ctx, firewall.NetworkFloatingIPTrafficGrant{
@@ -171,7 +185,9 @@ func (server *TrafficPolicyServer) RemoveNetworkFloatingIPTrafficPolicy(
 	}
 	defer func() { returnErr = authority.release(ctx, returnErr) }()
 	sourceNetworkID := request.SourceNetworkID
-	if err := authority.beginFloatingIPPolicy(ctx, sourceNetworkID, request.DestinationFloatingIPID, true); err != nil {
+	if err := authority.beginFloatingIPPolicy(
+		ctx, sourceNetworkID, request.DestinationFloatingIPID, request.DestinationNetworkID, true,
+	); err != nil {
 		return TrafficPolicyMutationResult{}, err
 	}
 	if err := authority.firewall.RemoveOwnedNetworkFloatingIPTrafficGrant(
@@ -188,7 +204,7 @@ func (server *TrafficPolicyServer) RemoveNetworkFloatingIPTrafficPolicy(
 // beginFloatingIPPolicy admits destination authority independently of whichever VM currently owns it.
 // The source VM (if any) is already locked; both networks are acquired in canonical order before firewall.
 func (authority *trafficPolicyAuthority) beginFloatingIPPolicy(
-	ctx context.Context, sourceNetworkID, resourceID string, allowRetired bool,
+	ctx context.Context, sourceNetworkID, resourceID, destinationNetworkID string, allowRetired bool,
 ) (returnErr error) {
 	store, err := openFloatingIPStore(ctx, authority.store, false)
 	if err != nil {
@@ -208,7 +224,9 @@ func (authority *trafficPolicyAuthority) beginFloatingIPPolicy(
 	if err != nil {
 		return err
 	}
-	if err := admitFloatingIPPolicyRecord(before, found, authority.ownerUID, resourceID, allowRetired); err != nil {
+	if err := admitFloatingIPPolicyRecord(
+		before, found, authority.ownerUID, resourceID, destinationNetworkID, allowRetired,
+	); err != nil {
 		return err
 	}
 	if err := authority.beginPolicyNetworks(ctx, sourceNetworkID, before.NetworkID); err != nil {
@@ -218,7 +236,9 @@ func (authority *trafficPolicyAuthority) beginFloatingIPPolicy(
 	if err != nil {
 		return err
 	}
-	if err := admitFloatingIPPolicyRecord(current, found, authority.ownerUID, resourceID, allowRetired); err != nil {
+	if err := admitFloatingIPPolicyRecord(
+		current, found, authority.ownerUID, resourceID, destinationNetworkID, allowRetired,
+	); err != nil {
 		return err
 	}
 	if current.NetworkID != before.NetworkID || current.IPv4 != before.IPv4 {
@@ -234,11 +254,14 @@ func admitFloatingIPPolicyRecord(
 	record floatingIPRecord,
 	found bool,
 	ownerUID uint32,
-	resourceID string,
+	resourceID, destinationNetworkID string,
 	allowRetired bool,
 ) error {
 	if !found || record.OwnerUID != ownerUID || record.ID != resourceID || (record.Retired && !allowRetired) {
 		return networkAuthorityValidationError("floating-IP policy destination is unavailable or foreign")
+	}
+	if destinationNetworkID != "" && record.NetworkID != destinationNetworkID {
+		return networkAuthorityValidationError("floating-IP policy destination belongs to a different network")
 	}
 	if err := validateFloatingIPRecord(record); err != nil {
 		return err

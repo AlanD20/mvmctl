@@ -2,41 +2,51 @@ package env
 
 import (
 	"context"
-	"strings"
 
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/workflow"
+	"mvmctl/pkg/api"
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
+	"mvmctl/pkg/errs"
 )
 
 func (s *TrafficPolicyStep) resolveFloatingIPDestination(ctx context.Context, state *workflow.SharedState,
 	output *TrafficPolicyState) error {
-	network, err := resourceStepReference(state, s.input.DestinationNetwork, "network")
+	network, err := getPolicyNetwork(ctx, s.op, state, s.input.DestinationNetwork)
 	if err != nil {
 		return err
 	}
-	networkItem, err := s.op.NetworkGet(ctx, inputs.NetworkInput{Identifiers: []string{network}})
-	if err != nil {
-		return err
-	}
-	if networkItem == nil || (strings.HasPrefix(s.input.DestinationNetwork, "@") && networkItem.ID != network) {
+	if network == nil {
 		return resourceIdentityMismatch(s.Name())
 	}
-	resource, err := resourceStepReference(state, s.input.DestinationFloatingIP, "floating_ip")
+	item, err := getPolicyFloatingIP(ctx, s.op, state, network.ID, s.input.DestinationFloatingIP)
 	if err != nil {
 		return err
 	}
-	item, err := s.op.FloatingIPGet(ctx, inputs.FloatingIPInput{Network: networkItem.ID, Identifier: resource})
-	if err != nil {
-		return err
-	}
-	if item == nil || item.Retired || item.NetworkID != networkItem.ID ||
-		(strings.HasPrefix(s.input.DestinationFloatingIP, "@") && item.ID != resource) {
+	if item == nil || item.Retired {
 		return resourceIdentityMismatch(s.Name())
 	}
 	output.DestinationNetworkID, output.DestinationFloatingIPID = item.NetworkID, item.ID
 	return nil
+}
+
+func getPolicyFloatingIP(
+	ctx context.Context, op api.FloatingIPAPI, state *workflow.SharedState, networkID, value string,
+) (*model.FloatingIPItem, error) {
+	id, err := exactReference(state, value, "floating_ip")
+	if err != nil {
+		return nil, err
+	}
+	input := inputs.FloatingIPInput{ExactNetworkID: inputs.ExactResourceID(networkID), ExactResourceID: id}
+	if id == "" {
+		input.Identifier = value
+	}
+	item, err := op.FloatingIPGet(ctx, input)
+	if err == nil && item != nil && (item.NetworkID != networkID || (id != "" && item.ID != string(id))) {
+		return nil, errs.New(errs.CodePolicyEndpointInvalid, "floating IP differs from the selected policy endpoint")
+	}
+	return item, err
 }
 
 func (output *TrafficPolicyState) vmFloatingIPInput() inputs.VMToFloatingIPTrafficPolicyCreateInput {

@@ -44,3 +44,10 @@ func (input FloatingIPCreateInput) ResolveOwnedNetwork(
 	}
 	return item, nil
 }
+
+func validateExactFloatingIPNetwork(id ExactResourceID, selector string) error {
+	if id != "" && (selector != "" || !environmentFloatingIPNetworkIDPattern.MatchString(string(id))) {
+		return errs.New(errs.CodeValidationFailed, "provide either a floating IP network selector or a full network ID")
+	}
+	return nil
+}
