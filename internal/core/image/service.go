@@ -70,78 +70,6 @@ func NewService(repo Repository) *Service {
 
 // Public API
 
-// RemoveImage removes an image, handling file deletion and hard/soft delete.
-// The image must be pre-enriched with VM references by the caller.
-func (s *Service) RemoveImage(ctx context.Context, image *model.ImageItem, force bool) error {
-	vms := image.VMs
-	hasVMs := len(vms) > 0
-
-	if hasVMs && !force {
-		return errs.New(errs.CodeImageError, "Image is referenced by VMs")
-	}
-
-	// Delete ALL related files from disk
-	removed := s.RemoveImageFiles(ctx, image)
-	if len(removed) > 0 {
-		slog.Info("Removed image files", "files", strings.Join(removed, ", "))
-	}
-
-	// Hard delete if no VMs, soft delete if VMs exist (with force)
-	if hasVMs {
-		if err := s.repo.SoftDelete(ctx, image.ID); err != nil {
-			return err
-		}
-	} else {
-		if err := s.repo.Delete(ctx, image.ID); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// RemoveManyPaths removes files for multiple images from disk. No DB changes.
-func (s *Service) RemoveManyPaths(ctx context.Context, images []*model.ImageItem) []string {
-	var removed []string
-	for _, image := range images {
-		removed = append(removed, s.RemoveImageFiles(ctx, image)...)
-	}
-	return removed
-}
-
-// RemoveImageFiles removes all files for an image from disk. No DB changes.
-func (s *Service) RemoveImageFiles(ctx context.Context, image *model.ImageItem) []string {
-	var removed []string
-
-	entries, err := os.ReadDir(infra.GetImagesDir())
-	if err == nil {
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), image.ID) && !entry.IsDir() {
-				if err := os.Remove(filepath.Join(infra.GetImagesDir(), entry.Name())); err == nil {
-					removed = append(removed, entry.Name())
-				}
-			}
-		}
-	}
-
-	warmDir, err := infra.GetWarmImagesDir(ctx)
-	if err != nil {
-		slog.Warn("cannot inspect warm-image pool during removal", "error", err)
-		return removed
-	}
-	entries, err = os.ReadDir(warmDir)
-	if err != nil {
-		return removed
-	}
-	for _, entry := range entries {
-		if err := os.Remove(filepath.Join(warmDir, entry.Name())); err == nil {
-			removed = append(removed, entry.Name())
-		}
-	}
-
-	return removed
-}
-
 // ListAll lists all images, syncing is_present flag with filesystem.
 // remote controls whether to also list remote images.
 func (s *Service) ListAll(ctx context.Context, remote bool, verify bool) ([]*model.ImageItem, error) {
@@ -513,7 +441,7 @@ func (s *Service) MaterializeTo(ctx context.Context, imageID, fsType, outputPath
 	if err != nil {
 		return errs.WrapMsg(errs.CodeImageError, "resolve warm-image pool", err)
 	}
-	cachedPath := filepath.Join(warmDir, fmt.Sprintf("%s.%s", imageID, fsType))
+	cachedPath := warmImagePath(warmDir, imageID, fsType)
 	if _, err := os.Stat(cachedPath); os.IsNotExist(err) {
 		return errs.New(errs.CodeImageError, fmt.Sprintf("Image not in cache: %s", imageID))
 	}
@@ -539,7 +467,7 @@ func (s *Service) EnsureCached(ctx context.Context, images []*model.ImageItem) (
 	}
 	var results []string
 	for _, image := range images {
-		cachedPath := filepath.Join(warmDir, fmt.Sprintf("%s.%s", image.ID, image.FSType))
+		cachedPath := warmImagePath(warmDir, image.ID, image.FSType)
 		lockPath := cachedPath + ".lock"
 
 		release, err := infra.AcquireExclusiveFileLock(lockPath)

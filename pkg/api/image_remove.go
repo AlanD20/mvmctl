@@ -10,10 +10,66 @@ import (
 	"syscall"
 	"time"
 
+	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/jailer"
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/errs"
 )
+
+func (op *Operation) imageReferences(
+	ctx context.Context,
+	images []*model.ImageItem,
+) (map[string][]*model.VMItem, map[string]int, error) {
+	if len(images) == 0 {
+		return nil, nil, nil
+	}
+	ids := make([]string, 0, len(images))
+	for _, image := range images {
+		ids = append(ids, image.ID)
+	}
+	vms, err := op.Repos.VM.GetByImageIDs(ctx, ids)
+	if err != nil {
+		return nil, nil, errs.WrapMsg(errs.CodeDatabaseError, "look up VM image references", err)
+	}
+	// A snapshot retains its image ID even after the source VM is removed.
+	snapshots, err := op.Repos.Snapshot.ListAll(ctx)
+	if err != nil {
+		return nil, nil, errs.WrapMsg(errs.CodeDatabaseError, "look up snapshot image references", err)
+	}
+	vmsByImage := make(map[string][]*model.VMItem)
+	for _, vm := range vms {
+		vmsByImage[vm.ImageID] = append(vmsByImage[vm.ImageID], vm)
+	}
+	snapshotRefs := make(map[string]int)
+	for _, snapshot := range snapshots {
+		snapshotRefs[snapshot.ImageID]++
+	}
+	return vmsByImage, snapshotRefs, nil
+}
+
+func (op *Operation) retireReplacedImportedImage(ctx context.Context, image *model.ImageItem) error {
+	vms, snapshotRefs, err := op.imageReferences(ctx, []*model.ImageItem{image})
+	if err != nil {
+		return err
+	}
+	if err := op.Services.Image.RemoveImageFiles(ctx, image); err != nil {
+		return err
+	}
+	if len(vms[image.ID]) > 0 || snapshotRefs[image.ID] > 0 {
+		return op.Repos.Image.SoftDelete(ctx, image.ID)
+	}
+	return op.Repos.Image.Delete(ctx, image.ID)
+}
+
+func imageRemovalError(image *model.ImageItem, err error) errs.OperationResult {
+	domain := errs.AsDomainError(err)
+	if domain == nil {
+		domain = errs.WrapMsg(errs.CodeImageError, "failed to remove image", err)
+	}
+	return errs.OperationResult{
+		Status: "error", Code: string(domain.Code), Item: image, Message: domain.Error(), Exception: domain,
+	}
+}
 
 var exactVMImageExportID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
