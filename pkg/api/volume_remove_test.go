@@ -151,7 +151,7 @@ func TestVolumeRemoveFencesAttachmentBeforeUncertainReceiverStarts(t *testing.T)
 			return nil
 		})
 	require.ErrorContains(t, err, "volume removal is pending")
-	err = peer.Repos.Volume.GrowConfiguredVolume(ctx, vol.ID, func(context.Context) (int64, error) {
+	err = peer.Repos.Volume.GrowConfiguredVolume(ctx, vol.ID, func(context.Context, []*model.VMItem) (int64, error) {
 		t.Error("pending volume attempted root growth")
 		return 4096, nil
 	})

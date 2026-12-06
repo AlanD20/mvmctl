@@ -216,42 +216,43 @@ func (op *Operation) vmBuilderCreate(
 	var vmInstance *model.VMItem
 	execErr := op.vmBuilderExecute(ctx, builder, resolved)
 	if execErr == nil {
-		verifyLaunch := verifyVMLaunchProjection(builder.launchReceipt)
-		vmInstance = builder.toVMModel()
-		if vmInstance == nil {
-			if builder.spawner == nil {
-				execErr = fmt.Errorf("firecracker spawner is not set in context")
-			} else if builder.spawner.PID == nil {
-				execErr = fmt.Errorf("failed to spawn firecracker process")
-			} else {
-				execErr = fmt.Errorf("failed to create VM instance model")
+		emitProgress(builder.onProgress, "firecracker", "running", "Starting Firecracker microVM...")
+		launch := func(ctx context.Context, configured []*model.VolumeItem) (*model.VMItem, error) {
+			if err := builder.launch(ctx, configured); err != nil {
+				return nil, err
 			}
-		} else if err := op.Repos.VM.CreateLaunched(ctx, vmInstance, verifyLaunch); err != nil {
-			execErr = fmt.Errorf("create VM record: %w", err)
+			vmInstance = builder.toVMModel()
+			if vmInstance == nil {
+				return nil, fmt.Errorf("failed to create VM instance model")
+			}
+			return vmInstance, nil
+		}
+		if len(resolved.Volumes) == 0 {
+			vmInstance, execErr = launch(ctx, nil)
+			if execErr == nil {
+				execErr = op.Repos.VM.CreateLaunched(ctx, vmInstance, verifyVMLaunchProjection(builder.launchReceipt))
+			}
 		} else {
+			ids := make([]string, 0, len(resolved.Volumes))
+			for _, vol := range resolved.Volumes {
+				ids = append(ids, vol.ID)
+			}
+			execErr = op.Repos.VM.CreateLaunchedWithVolumes(
+				ctx,
+				builder.vmID,
+				ids,
+				launch,
+				func(ctx context.Context) error {
+					return verifyVMLaunchProjection(builder.launchReceipt)(ctx)
+				},
+			)
+		}
+		if execErr == nil {
 			builder.markCreated("vm_record")
 			if builder.vsockCID > 0 && builder.vsockToken != "" {
-				if err := op.Services.Vsock.PersistConfig(ctx,
-					builder.vsockCID, builder.vmID, builder.name,
-					builder.vsockUDSPath, builder.vsockPort, builder.vsockToken,
-				); err != nil {
+				if err := op.Services.Vsock.PersistConfig(ctx, builder.vsockCID, builder.vmID, builder.name,
+					builder.vsockUDSPath, builder.vsockPort, builder.vsockToken); err != nil {
 					execErr = fmt.Errorf("persist vsock config: %w", err)
-				}
-			}
-			if execErr == nil && len(resolved.Volumes) > 0 {
-				ids := make([]string, 0, len(resolved.Volumes))
-				for _, vol := range resolved.Volumes {
-					ids = append(ids, vol.ID)
-				}
-				if err := op.Repos.Volume.AttachConfiguredVolumes(
-					ctx,
-					vmInstance.ID,
-					ids,
-					op.admitVolumeBacking,
-				); err != nil {
-					execErr = fmt.Errorf("configure VM volumes: %w", err)
-				} else {
-					vmInstance.VolumeIDs = ids
 				}
 			}
 		}
@@ -265,6 +266,7 @@ func (op *Operation) vmBuilderCreate(
 		}
 		return nil, builder.launchReceipt, execErr
 	}
+	emitProgress(builder.onProgress, "complete", "complete", "VM created successfully")
 	return vmInstance, builder.launchReceipt, nil
 }
 
@@ -605,38 +607,26 @@ func (op *Operation) vmBuilderExecute(
 		}
 		builder.vsockCID = cid
 	}
-	// Progress: firecracker
-	emitProgress(builder.onProgress, "firecracker", "running", "Starting Firecracker microVM...")
-	// Firecracker config write, console relay, spawn (timed)
-	var fcErr error
-	tl.StageFunc("firecracker_spawn", func() {
-		fcConfig := builder.buildFirecrackerConfig()
-		if fcConfig == nil {
-			fcErr = fmt.Errorf("firecracker config is nil")
-			return
-		}
-		spawner := vm.NewFirecrackerSpawner(fcConfig)
+	return nil
+}
 
-		if err := spawner.WriteToFile(); err != nil {
-			fcErr = fmt.Errorf("write firecracker config: %w", err)
-			return
-		}
-		// A launch failure may still own root cleanup authority.
-		builder.markCreated("launch_attempted")
-		// Spawn Firecracker
-		receipt, err := spawner.Spawn(ctx)
-		builder.launchReceipt = receipt
-		if err != nil {
-			fcErr = fmt.Errorf("failed to spawn Firecracker: %w", err)
-			return
-		}
-		// Store spawner for toVMModel()
-		builder.spawner = spawner
-	})
-	if fcErr != nil {
-		return fcErr
+func (builder *VMCreateBuilder) launch(ctx context.Context, configured []*model.VolumeItem) error {
+	config := builder.buildFirecrackerConfig()
+	if config == nil {
+		return fmt.Errorf("firecracker config is nil")
 	}
-	emitProgress(builder.onProgress, "complete", "complete", "VM created successfully")
+	config.ExtraDrives = volume.VolumesToDrives(configured)
+	spawner := vm.NewFirecrackerSpawner(config)
+	if err := spawner.WriteToFile(); err != nil {
+		return fmt.Errorf("write firecracker config: %w", err)
+	}
+	builder.markCreated("launch_attempted")
+	receipt, err := spawner.Spawn(ctx, configured)
+	builder.launchReceipt = receipt
+	if err != nil {
+		return fmt.Errorf("failed to spawn Firecracker: %w", err)
+	}
+	builder.spawner = spawner
 	return nil
 }
 
@@ -1046,7 +1036,7 @@ func (op *Operation) VMStart(ctx context.Context, input inputs.VMInput) *errs.Ba
 		}
 		return &errs.BatchResult{Items: results}
 	}
-	if err := op.reconcileVMRuntimeStatus(ctx, vms); err != nil {
+	if err := op.refreshVMRuntimeStatus(ctx, vms, false); err != nil {
 		return &errs.BatchResult{Items: []errs.OperationResult{{
 			Status: "error", Code: "vm.start_failed", Message: err.Error(), Exception: err,
 		}}}
@@ -1172,11 +1162,7 @@ func (op *Operation) vmRespawnFirecracker(
 	if v.ImageID != "" && v.Image == nil {
 		return fmt.Errorf("image info is required for VM respawn")
 	}
-	if err := vm.CleanupJail(ctx, v.ID); err != nil {
-		return fmt.Errorf("clean VM before respawn: %w", err)
-	}
-	// Recover a managed network only after old VM authority has completed cleanup;
-	// networkless placement has no managed endpoint to recover.
+	// Managed network projection uses the SQLite connection before launch takes its writer.
 	if v.NetworkPlacement == model.VMNetworkPlacementManaged {
 		if err := op.Services.Network.EnsureManagedNetwork(ctx, v.Network); err != nil {
 			return fmt.Errorf("ensure managed network before VM respawn: %w", err)
@@ -1192,31 +1178,64 @@ func (op *Operation) vmRespawnFirecracker(
 		}
 		fcConfig.TapName = tapName
 	}
-	// --- Write config and spawn ---
-	spawner := vm.NewFirecrackerSpawner(fcConfig)
-	if err := spawner.WriteToFile(); err != nil {
-		return fmt.Errorf("write firecracker config: %w", err)
-	}
-	receipt, err := spawner.Relaunch(ctx, state.volumes)
-	if err != nil {
-		slog.Warn("Failed to respawn Firecracker", "vm", v.Name, "error", err)
-		return err
-	}
-	v.PID = *spawner.PID
-	v.ProcessStartTime = spawner.ProcessStartTime
-	v.Status = model.VMStatusRunning
-	v.TapDevice = fcConfig.TapName
-	if v.EnableConsole {
-		socketPath := vm.RuntimePath(os.Geteuid(), v.ID, infra.VMConsoleSocketFilename)
-		v.RelaySocketPath = &socketPath
-	}
-	if err := op.Repos.VM.RecordLaunch(ctx, v, verifyVMLaunchProjection(receipt)); err != nil {
+	var receipt jailer.VMLaunchResult
+	var needsAbort bool
+	err = op.Repos.Volume.RelaunchConfiguredVM(ctx, v.ID, func(
+		ctx context.Context, status model.VMStatus, volumes []*model.VolumeItem,
+	) (*model.VMItem, error) {
+		v.Status = status
+		if err := op.refreshVMRuntimeStatus(ctx, []*model.VMItem{v}, false); err != nil {
+			return nil, err
+		}
+		switch v.Status {
+		case model.VMStatusRunning:
+			// A later start already won; leave its authoritative projection alone.
+			return nil, nil
+		case model.VMStatusStopped, model.VMStatusCrashed:
+		default:
+			return nil, errs.New(errs.CodeVMStateInvalid, "VM runtime changed before cold launch",
+				errs.WithClass(errs.ClassConflict), errs.WithEntity(v.ID))
+		}
+		if err := vm.CleanupJail(ctx, v.ID); err != nil {
+			return nil, fmt.Errorf("clean VM before respawn: %w", err)
+		}
+		v.Volumes = volumes
+		v.VolumeIDs = make([]string, 0, len(volumes))
+		for _, volume := range volumes {
+			v.VolumeIDs = append(v.VolumeIDs, volume.ID)
+		}
+		fcConfig.ExtraDrives = volume.VolumesToDrives(volumes)
+		// Select drives only from the configuration read under this writer.
+		spawner := vm.NewFirecrackerSpawner(fcConfig)
+		if err := spawner.WriteToFile(); err != nil {
+			return nil, fmt.Errorf("write firecracker config: %w", err)
+		}
+		receipt, err = spawner.Relaunch(ctx, volumes)
+		if err != nil {
+			slog.Warn("Failed to respawn Firecracker", "vm", v.Name, "error", err)
+			return nil, err
+		}
+		v.PID = *spawner.PID
+		v.ProcessStartTime = spawner.ProcessStartTime
+		v.Status = model.VMStatusRunning
+		v.TapDevice = fcConfig.TapName
+		if v.EnableConsole {
+			socketPath := vm.RuntimePath(os.Geteuid(), v.ID, infra.VMConsoleSocketFilename)
+			v.RelaySocketPath = &socketPath
+		}
+
+		needsAbort = true
+		return v, nil
+	}, func(ctx context.Context) error {
+		return verifyVMLaunchProjection(receipt)(ctx)
+	})
+	if err != nil && needsAbort {
 		_, cleanupErr := jailer.NewVMLifecycleClient().Abort(context.WithoutCancel(ctx), receipt)
 		return jailer.WithLaunchFailureReceipt(
 			errs.WrapMsg(errs.CodeDatabaseError, "persist relaunched VM", errors.Join(err, cleanupErr)), receipt,
 		)
 	}
-	return nil
+	return err
 }
 
 // buildRespawnFirecrackerConfig reconstructs launch paths from the managed VM

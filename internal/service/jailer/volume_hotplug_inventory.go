@@ -54,6 +54,7 @@ func (authority *volumeHotplugAuthority) openVolumeTransaction(
 		record.SourceMajor, record.SourceMinor, record.SourceInode = initial.DeviceMajor, initial.DeviceMinor, initial.Inode
 		record.SourceUID, record.SourceGID, record.SourceMode = initial.UID, initial.GID, initial.Mode
 		record.Initial, record.State = true, "attached"
+		record.TargetDevice, record.TargetInode = initial.TargetDevice, initial.TargetInode
 		transaction.record = record
 		target, mounted, err := transaction.inspectTarget(ctx)
 		if err != nil {
@@ -74,6 +75,25 @@ func (authority *volumeHotplugAuthority) openVolumeTransaction(
 		transaction.record.MountID = mounted.Mnt_id
 	}
 	return transaction, records, inventory, nil
+}
+
+// Sealed aliases and retained journal aliases remain reserved after detach.
+func admitVolumeGuestDriveID(
+	selected volumeHotplugRecord,
+	inventory vmLaunchDeviceAuthority,
+	records []volumeHotplugRecord,
+) error {
+	for _, initial := range inventory.Volumes {
+		if initial.GuestDriveID == selected.GuestDriveID && initial.Selection.ID != selected.Volume.ID {
+			return managedVMResourceValidationError("guest drive ID belongs to another launch volume")
+		}
+	}
+	for _, existing := range records {
+		if existing.GuestDriveID == selected.GuestDriveID && existing.Volume.ID != selected.Volume.ID {
+			return managedVMResourceValidationError("guest drive ID belongs to another hotplug volume")
+		}
+	}
+	return nil
 }
 
 func volumeHotplugDesiredCount(
@@ -161,6 +181,7 @@ func mergeVolumeHotplugDeviceAuthority(
 				Backing:   record.backingBinding(instance),
 				Selection: record.Volume, DeviceMajor: record.SourceMajor, DeviceMinor: record.SourceMinor,
 				Inode: record.SourceInode, UID: record.SourceUID, GID: record.SourceGID, Mode: record.SourceMode,
+				TargetDevice: record.TargetDevice, TargetInode: record.TargetInode,
 			}
 		default:
 			return vmLaunchDeviceAuthority{}, instanceStateError(

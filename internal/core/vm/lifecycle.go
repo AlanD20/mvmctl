@@ -22,8 +22,10 @@ func RuntimePath(ownerUID int, vmID, leaf string) string {
 
 // Spawn executes only the typed root lifecycle. The normal process never inherits
 // root descriptors, installs mounts, or treats a PID projection as signaling authority.
-func (s *FirecrackerSpawner) Spawn(ctx context.Context) (jailersvc.VMLaunchResult, error) {
-	return s.spawn(ctx, nil)
+func (s *FirecrackerSpawner) Spawn(
+	ctx context.Context, volumes []*model.VolumeItem,
+) (jailersvc.VMLaunchResult, error) {
+	return s.spawn(ctx, volumes)
 }
 
 // Relaunch boots retained VM backing and exact configured raw volume selections.
@@ -32,7 +34,10 @@ func (s *FirecrackerSpawner) Relaunch(
 	volumes []*model.VolumeItem,
 ) (jailersvc.VMLaunchResult, error) {
 	if !s.config.ColdBoot {
-		return jailersvc.VMLaunchResult{}, errs.New(errs.CodeFirecrackerSpawnError, "cold launch configuration is required")
+		return jailersvc.VMLaunchResult{}, errs.New(
+			errs.CodeFirecrackerSpawnError,
+			"cold launch configuration is required",
+		)
 	}
 	return s.spawn(ctx, volumes)
 }
@@ -62,7 +67,12 @@ func (s *FirecrackerSpawner) spawn(
 	}()
 	if _, err := jailersvc.NewVMAPIBrokerClient().WaitReady(ctx, receipt); err != nil {
 		return receipt, jailersvc.WithLaunchFailureReceipt(
-			errs.WrapMsg(errs.CodeFirecrackerSpawnError, "committed Firecracker API did not become ready", err), receipt,
+			errs.WrapMsg(
+				errs.CodeFirecrackerSpawnError,
+				"committed Firecracker API did not become ready",
+				err,
+			),
+			receipt,
 		)
 	}
 	return receipt, nil
@@ -141,8 +151,11 @@ func (s *FirecrackerSpawner) lifecycleRequest(
 func (s *FirecrackerSpawner) lifecycleVolumes(
 	configuredVolumes []*model.VolumeItem,
 ) ([]jailersvc.VMLaunchVolume, error) {
-	if s.config.ColdBoot && len(configuredVolumes) != len(s.config.ExtraDrives) {
-		return nil, errs.New(errs.CodeFirecrackerSpawnError, "configured cold launch volumes differ from the drive selection")
+	if len(configuredVolumes) != len(s.config.ExtraDrives) {
+		return nil, errs.New(
+			errs.CodeFirecrackerSpawnError,
+			"configured launch volumes differ from the drive selection",
+		)
 	}
 	volumes := make([]jailersvc.VMLaunchVolume, 0, len(s.config.ExtraDrives))
 	for index, drive := range s.config.ExtraDrives {
@@ -165,22 +178,13 @@ func (s *FirecrackerSpawner) lifecycleVolumes(
 			drive.Partuuid != nil || drive.IOEngine != "Sync" || drive.RateLimiter != nil || drive.Socket != nil {
 			return nil, errs.New(errs.CodeFirecrackerSpawnError, "volume launch requires a canonical raw data drive")
 		}
-		if s.config.ColdBoot {
-			volume := configuredVolumes[index]
-			if volume == nil || volume.ID != selection.ID || volume.Format != selection.Format || volume.SizeBytes <= 0 {
-				return nil, errs.New(errs.CodeFirecrackerSpawnError, "configured cold launch volume selection is invalid")
-			}
-			selection.ExpectedBytes = uint64(volume.SizeBytes)
-		} else {
-			info, err := os.Lstat(canonical)
-			if err != nil {
-				return nil, errs.WrapMsg(errs.CodeFirecrackerSpawnError, "inspect canonical raw launch volume", err)
-			}
-			if !info.Mode().IsRegular() || info.Size() <= 0 {
-				return nil, errs.New(errs.CodeFirecrackerSpawnError, "volume launch requires a nonempty regular raw file")
-			}
-			selection.ExpectedBytes = uint64(info.Size())
+		volume := configuredVolumes[index]
+		if volume == nil || volume.ID != selection.ID || volume.Format != selection.Format ||
+			volume.SizeBytes <= 0 || volume.IsReadOnly != selection.ReadOnly || volume.CacheType != selection.CacheType {
+			return nil, errs.New(errs.CodeFirecrackerSpawnError, "configured launch volume selection is invalid")
 		}
+		selection.ExpectedBytes = uint64(volume.SizeBytes)
+		selection.Shareable = volume.IsReadOnly && volume.IsShareable
 		if err := selection.Validate(); err != nil {
 			return nil, err
 		}

@@ -229,16 +229,28 @@ func (r *sqliteRepo) RequireNoPendingRemoval(ctx context.Context, id string) err
 func (r *sqliteRepo) GrowConfiguredVolume(
 	ctx context.Context,
 	id string,
-	grow func(context.Context) (int64, error),
+	grow func(context.Context, []*model.VMItem) (int64, error),
 ) error {
 	return r.writeConfiguredVolume(ctx, func(tx *sqlx.Tx) error {
 		if err := requireNoPendingRemoval(ctx, tx, id); err != nil {
 			return err
 		}
-		if _, err := lockedVolume(ctx, tx, id); err != nil {
+		volume, err := lockedVolume(ctx, tx, id)
+		if err != nil {
 			return err
 		}
-		size, err := grow(ctx)
+		references, err := lockedVolumeReferences(ctx, tx, volume)
+		if err != nil {
+			return err
+		}
+		if volume.Status == model.VolumeStatusAttached &&
+			(volume.VMID == nil || !slices.ContainsFunc(references, func(item *model.VMItem) bool {
+				return item.ID == *volume.VMID
+			})) {
+			return errs.New(errs.CodeVolumeResizeFailed, "attached volume has no current VM identity",
+				errs.WithClass(errs.ClassConflict), errs.WithEntity(id))
+		}
+		size, err := grow(ctx, references)
 		if err != nil {
 			return err
 		}
@@ -246,6 +258,84 @@ func (r *sqliteRepo) GrowConfiguredVolume(
 			updated_at = CURRENT_TIMESTAMP WHERE id = ?`, size, id)
 		return requireVolumeUpdate(updated, err, id)
 	})
+}
+
+func (r *sqliteRepo) RelaunchConfiguredVM(
+	ctx context.Context,
+	vmID string,
+	launch func(context.Context, model.VMStatus, []*model.VolumeItem) (*model.VMItem, error),
+	verify func(context.Context) error,
+) error {
+	return r.writeConfiguredVolume(ctx, func(tx *sqlx.Tx) error {
+		ids, err := lockedVMVolumes(ctx, tx, vmID)
+		if err != nil {
+			return err
+		}
+		var status model.VMStatus
+		if err := tx.GetContext(ctx, &status, "SELECT status FROM vm_instances WHERE id = ?", vmID); err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "read configured VM status", err)
+		}
+		volumes := make([]*model.VolumeItem, 0, len(ids))
+		seen := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			if err := requireNoPendingRemoval(ctx, tx, id); err != nil {
+				return err
+			}
+			volume, err := lockedVolume(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if seen[id] || volume.Format != model.VolumeFormatRaw || volume.SizeBytes <= 0 {
+				return errs.New(
+					errs.CodeValidationFailed,
+					"configured launch volume is duplicated or not a valid raw volume",
+					errs.WithEntity(id),
+				)
+			}
+			if err := admitConfiguredVolumeOwner(volume, vmID); err != nil {
+				return err
+			}
+			seen[id] = true
+			volumes = append(volumes, volume)
+		}
+		launched, err := launch(ctx, status, volumes)
+		if err != nil || launched == nil {
+			return err
+		}
+		if launched.ID != vmID {
+			return errs.New(errs.CodeDatabaseError, "launched VM differs from configured VM", errs.WithEntity(vmID))
+		}
+		result, err := tx.ExecContext(
+			ctx,
+			`UPDATE vm_instances SET pid = ?, process_start_time = ?, status = ?,
+			tap_device = ?, relay_socket_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+			launched.PID,
+			launched.ProcessStartTime,
+			launched.Status,
+			launched.TapDevice,
+			launched.RelaySocketPath,
+			vmID,
+		)
+		if err := requireVolumeUpdate(result, err, vmID); err != nil {
+			return err
+		}
+		return verify(ctx)
+	})
+}
+
+func admitConfiguredVolumeOwner(vol *model.VolumeItem, vmID string) error {
+	if vol.IsReadOnly && vol.IsShareable {
+		return nil
+	}
+	if vol.VMID != nil && *vol.VMID != vmID {
+		return errs.New(errs.CodeVolumeError, "volume belongs to a different VM",
+			errs.WithClass(errs.ClassConflict), errs.WithEntity(vol.ID))
+	}
+	if vol.VMID == nil && vol.Status != model.VolumeStatusAvailable {
+		return errs.New(errs.CodeVolumeError, "volume is unavailable",
+			errs.WithClass(errs.ClassConflict), errs.WithEntity(vol.ID))
+	}
+	return nil
 }
 
 func (r *sqliteRepo) AttachConfiguredVolumes(
@@ -266,14 +356,8 @@ func (r *sqliteRepo) AttachConfiguredVolumes(
 				return err
 			}
 			shared := vol.IsReadOnly && vol.IsShareable
-			if !shared {
-				if vol.VMID != nil && *vol.VMID != vmID {
-					return errs.New(errs.CodeVolumeError, "volume belongs to a different VM",
-						errs.WithClass(errs.ClassConflict))
-				}
-				if vol.VMID == nil && vol.Status != model.VolumeStatusAvailable {
-					return errs.New(errs.CodeVolumeError, "volume is unavailable", errs.WithClass(errs.ClassConflict))
-				}
+			if err := admitConfiguredVolumeOwner(vol, vmID); err != nil {
+				return err
 			}
 			if err := admit(ctx, vol); err != nil {
 				return err

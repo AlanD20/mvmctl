@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 
@@ -34,7 +35,7 @@ type volumeAttachAuthority struct {
 }
 
 func (authority *volumeAttachAuthority) AttachManagedVolume(
-	_ context.Context, _ string, _ *model.VolumeItem,
+	_ context.Context, _ string, _ *model.VolumeItem, _ uint64,
 ) (jailer.VMVolumeResult, error) {
 	if authority.beforeAck != nil {
 		authority.beforeAck()
@@ -551,4 +552,42 @@ func TestLiveVolumeProjectionObservesWhileHoldingWriter(t *testing.T) {
 	}}
 	require.NoError(t, op.attachVolumeToVM(t.Context(), vmItem, vol, attach, guest, nil, acceptVolumeAdmission))
 	assertVolumeBinding(t, op, vmItem, vol, true)
+}
+
+func TestConfiguredVolumeRelaunchUsesWriterSelectionAndProtectsProjection(t *testing.T) {
+	op, vmItem, vol, _, database := volumeAttachFixture(t, model.VMStatusStopped)
+	peer := volumeRemovalPeer(t, database)
+	ctx := t.Context()
+	clean := *vmItem
+	clean.VolumeIDs = nil
+	require.NoError(t, op.Repos.VM.Upsert(ctx, &clean))
+	require.NoError(
+		t,
+		peer.Repos.Volume.AttachConfiguredVolumes(ctx, vmItem.ID, []string{vol.ID}, acceptVolumeAdmission),
+	)
+
+	require.NoError(t, op.Repos.Volume.RelaunchConfiguredVM(ctx, vmItem.ID, func(
+		ctx context.Context, status model.VMStatus, volumes []*model.VolumeItem,
+	) (*model.VMItem, error) {
+		require.Equal(t, model.VMStatusStopped, status)
+		require.Len(t, volumes, 1)
+		assert.Equal(t, vol.ID, volumes[0].ID)
+		assert.Equal(t, vol.SizeBytes, volumes[0].SizeBytes)
+		contender, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer cancel()
+		err := peer.Repos.Volume.DetachConfiguredVolume(contender, vmItem.ID, vol.ID, func(context.Context) error {
+			t.Error("configuration writer admitted detach before launch projection")
+			return nil
+		})
+		require.Error(t, err)
+		launched := clean
+		launched.PID, launched.Status = 12345, model.VMStatusRunning
+		return &launched, nil
+	}, func(context.Context) error { return nil }))
+
+	stored, err := op.Repos.VM.Get(ctx, vmItem.ID)
+	require.NoError(t, err)
+	assert.Equal(t, model.VMStatusRunning, stored.Status)
+	assert.Equal(t, 12345, stored.PID)
+	assert.Equal(t, []string{vol.ID}, []string(stored.VolumeIDs))
 }

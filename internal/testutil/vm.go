@@ -356,6 +356,13 @@ func (r *VMRepo) CreateLaunched(ctx context.Context, v *model.VMItem, verify fun
 	return nil
 }
 
+func (r *VMRepo) CreateLaunchedWithVolumes(
+	context.Context, string, []string, func(context.Context, []*model.VolumeItem) (*model.VMItem, error),
+	func(context.Context) error,
+) error {
+	return errs.New(errs.CodeDatabaseError, "VM-only test repository cannot configure volume bindings")
+}
+
 func (r *VMRepo) RecordLaunch(ctx context.Context, v *model.VMItem, verify func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err

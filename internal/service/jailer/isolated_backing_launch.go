@@ -86,6 +86,22 @@ func prepareIsolatedLaunchBackings(
 			}
 		}
 	}
+	guestIDs := make(map[string]bool, len(volumes))
+	for _, volume := range volumes {
+		guestID := result.guestIDs[volume.id]
+		if guestID == "" {
+			guestID = string(volume.id)
+		}
+		if guestIDs[guestID] {
+			return nil, instanceStateError(record.vmID, "configured launch has conflicting guest drive IDs")
+		}
+		guestIDs[guestID] = true
+		if err := result.volumes[volume.id].AdmitVolumeGrant(
+			ctx, record.vmID, record.launch.executionIdentity.uid, volume,
+		); err != nil {
+			return nil, err
+		}
+	}
 	if err := rootfs.Grant(ctx, record.vmID, record.launch.executionIdentity.uid, vmVolumeReadWrite); err != nil {
 		return nil, err
 	}
@@ -93,12 +109,22 @@ func prepareIsolatedLaunchBackings(
 		return nil, err
 	}
 	if result.cloudInit != nil {
-		if err := result.cloudInit.Grant(ctx, record.vmID, record.launch.executionIdentity.uid, vmVolumeReadOnly); err != nil {
+		if err := result.cloudInit.Grant(
+			ctx,
+			record.vmID,
+			record.launch.executionIdentity.uid,
+			vmVolumeReadOnly,
+		); err != nil {
 			return nil, err
 		}
 	}
 	for _, volume := range volumes {
-		if err := result.volumes[volume.id].Grant(ctx, record.vmID, record.launch.executionIdentity.uid, volume.access); err != nil {
+		if err := result.volumes[volume.id].GrantVolume(
+			ctx,
+			record.vmID,
+			record.launch.executionIdentity.uid,
+			volume,
+		); err != nil {
 			return nil, err
 		}
 	}

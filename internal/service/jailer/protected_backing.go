@@ -60,6 +60,11 @@ type protectedBackingReference struct {
 	Writable     bool   `json:"writable"`
 }
 
+type protectedVolumeAccess struct {
+	ReadOnly  bool `json:"read_only"`
+	Shareable bool `json:"shareable"`
+}
+
 type protectedBackingRecord struct {
 	Version         uint32                        `json:"version"`
 	Kind            string                        `json:"kind"`
@@ -74,6 +79,7 @@ type protectedBackingRecord struct {
 	Phase           string                        `json:"phase"`
 	GrowBytes       uint64                        `json:"grow_bytes,omitempty"`
 	References      []protectedBackingReference   `json:"references"`
+	VolumeAccess    *protectedVolumeAccess        `json:"volume_access,omitempty"`
 	NextReferences  []protectedBackingReference   `json:"next_references,omitempty"`
 	SnapshotDrive   *protectedSnapshotDrive       `json:"snapshot_drive,omitempty"`
 	SnapshotSource  bool                          `json:"snapshot_source"`

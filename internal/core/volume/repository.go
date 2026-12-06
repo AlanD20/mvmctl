@@ -35,7 +35,12 @@ type Repository interface {
 		admit func(context.Context, *model.VolumeItem, []*model.VMItem, bool) error,
 		remove func(context.Context, string) error) error
 	RequireNoPendingRemoval(ctx context.Context, id string) error
-	GrowConfiguredVolume(ctx context.Context, id string, grow func(context.Context) (int64, error)) error
+	GrowConfiguredVolume(ctx context.Context, id string,
+		grow func(context.Context, []*model.VMItem) (int64, error)) error
+	// RelaunchConfiguredVM retains the configured writer through exact root launch and projection.
+	RelaunchConfiguredVM(ctx context.Context, vmID string,
+		launch func(context.Context, model.VMStatus, []*model.VolumeItem) (*model.VMItem, error),
+		verify func(context.Context) error) error
 	// AttachConfiguredVolumes admits backing and commits both parts of the configured binding under one writer.
 	AttachConfiguredVolumes(ctx context.Context, vmID string, volumeIDs []string,
 		admit func(context.Context, *model.VolumeItem) error) error

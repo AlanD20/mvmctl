@@ -63,6 +63,7 @@ type VMLaunchVolume struct {
 	Format        model.VolumeFormat `json:"format"`
 	ExpectedBytes uint64             `json:"expected_bytes"`
 	ReadOnly      bool               `json:"read_only"`
+	Shareable     bool               `json:"shareable,omitempty"`
 	CacheType     string             `json:"cache_type"`
 }
 
@@ -88,15 +89,19 @@ func (volume *VMLaunchVolume) UnmarshalJSON(raw []byte) error {
 			return fmt.Errorf("launch volume %s is required", name)
 		}
 	}
+	if field, exists := fields["shareable"]; exists && bytes.Equal(bytes.TrimSpace(field), []byte("null")) {
+		return fmt.Errorf("launch volume shareable must be a boolean")
+	}
 	*volume = VMLaunchVolume(value)
 	return volume.Validate()
 }
 
 // Validate rejects unsupported representations and incomplete volume intent.
 func (volume VMLaunchVolume) Validate() error {
-	_, err := newVMVolumeResourceSpec(volume.ID, volume.Format, volume.ExpectedBytes,
-		volume.private().access, volume.CacheType)
-	return err
+	if volume.Format != model.VolumeFormatRaw {
+		return managedVMResourceValidationError("managed data volumes must use raw format")
+	}
+	return validateVMVolumeResourceSpec(volume.private())
 }
 
 func (volume VMLaunchVolume) private() vmVolumeResourceSpec {
@@ -106,7 +111,7 @@ func (volume VMLaunchVolume) private() vmVolumeResourceSpec {
 	}
 	return vmVolumeResourceSpec{
 		id: vmVolumeResourceID(volume.ID), expectedBytes: volume.ExpectedBytes,
-		access: access, cacheType: volume.CacheType,
+		access: access, cacheType: volume.CacheType, shareable: volume.Shareable,
 	}
 }
 

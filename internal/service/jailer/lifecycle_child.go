@@ -436,8 +436,9 @@ func prepareLaunchChildMounts(ctx context.Context, plan launchChildPlan, fds []i
 			return processAuthorityError(plan.VMID, "mount fixed jail resource "+mount.name, err)
 		}
 	}
-	if err := mountLaunchChildVolumes(ctx, plan, rootFD, fds[extra:extra+len(plan.Volumes)],
-		mountFDs[mountExtra:mountExtra+len(plan.Volumes)]); err != nil {
+	placeholders, err := mountLaunchChildVolumes(ctx, plan, rootFD, fds[extra:extra+len(plan.Volumes)],
+		mountFDs[mountExtra:mountExtra+len(plan.Volumes)])
+	if err != nil {
 		return err
 	}
 	mountExtra += len(plan.Volumes)
@@ -460,6 +461,7 @@ func prepareLaunchChildMounts(ctx context.Context, plan launchChildPlan, fds []i
 		rootFD,
 		fds[childConfig],
 		fds[extra:extra+len(plan.Volumes)],
+		placeholders,
 	); err != nil {
 		return err
 	}

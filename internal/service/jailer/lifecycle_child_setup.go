@@ -197,8 +197,12 @@ func (lease *launchLease) sendChildSetup(
 			return instanceStateError(state.record.vmID, "pinned volume changed before child handoff")
 		}
 		plan.Volumes = append(plan.Volumes, VMLaunchVolume{
-			ID: string(volume.spec.id), Format: model.VolumeFormatRaw, ExpectedBytes: volume.spec.expectedBytes,
-			ReadOnly: volume.spec.access == vmVolumeReadOnly, CacheType: volume.spec.cacheType,
+			ID:            string(volume.spec.id),
+			Format:        model.VolumeFormatRaw,
+			ExpectedBytes: volume.spec.expectedBytes,
+			ReadOnly:      volume.spec.access == vmVolumeReadOnly,
+			Shareable:     volume.spec.shareable,
+			CacheType:     volume.spec.cacheType,
 		})
 		fds = append(fds, volume.fd)
 	}

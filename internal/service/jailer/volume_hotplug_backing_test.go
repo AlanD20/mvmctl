@@ -5,12 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+
+	"mvmctl/internal/lib/model"
 )
 
 func TestVolumeDetachInterruptedACLObservationAndRecovery(t *testing.T) {
@@ -222,5 +225,53 @@ func (f *pendingVolumeRevokeFixture) comparePersisted(t *testing.T, want pending
 	t.Helper()
 	if diff := cmp.Diff(want, f.persisted(t)); diff != "" {
 		t.Errorf("admission changed pending evidence (-want +got):\n%s", diff)
+	}
+}
+
+func TestProtectedVolumeGrantCompetingVMs(t *testing.T) {
+	for name, policy := range map[string]vmVolumeResourceSpec{
+		"writable exclusive":  {access: vmVolumeReadWrite},
+		"read-only exclusive": {access: vmVolumeReadOnly},
+		"read-only shared":    {access: vmVolumeReadOnly, shareable: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := preparePendingVolumeRevoke(t)
+			lease := f.lease
+			lease.record.Phase, lease.record.References, lease.record.NextReferences = "ready", nil, nil
+			require.NoError(t, setProtectedACL(t.Context(), lease.fd, nil))
+			require.NoError(t, writeProtectedRecord(t.Context(), lease.metadataFD, "record.json", lease.record))
+			policy.id = vmVolumeResourceID(lease.record.ID)
+			policy.expectedBytes, policy.cacheType = 4096, model.CacheTypeUnsafe
+			ids := []string{strings.Repeat("a", 32), strings.Repeat("c", 32)}
+			uids := []uint32{20000, 20001}
+			results := make([]error, 2)
+			start := make(chan struct{})
+			var contenders sync.WaitGroup
+			for i := range ids {
+				contenders.Go(func() {
+					<-start
+					results[i] = lease.GrantVolume(t.Context(), ids[i], uids[i], policy)
+				})
+			}
+			close(start)
+			contenders.Wait()
+			accepted := 0
+			for i, err := range results {
+				if err != nil {
+					assert.ErrorContains(t, err, "already attached to another VM")
+					continue
+				}
+				accepted++
+				assert.NoError(t, lease.GrantVolume(t.Context(), ids[i], uids[i], policy), "exact retry")
+			}
+			expected := 1
+			if policy.shareable {
+				expected = 2
+			}
+			require.Equal(t, expected, accepted)
+			record := f.persisted(t).Record
+			assert.Len(t, record.References, expected)
+			assert.NoError(t, verifyProtectedACL(t.Context(), lease.fd, record.References))
+		})
 	}
 }

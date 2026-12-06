@@ -27,6 +27,9 @@ func (server *VMLifecycleServer) AttachVolume(
 	defer func() {
 		returnErr = appendInstanceOperationError(returnErr, "release volume attach authority", authority.release(ctx))
 	}()
+	if request.LaunchGeneration != 0 && request.LaunchGeneration != authority.locked.record.launchGeneration {
+		return VMVolumeResult{}, instanceStateError(request.VMID, "volume launch generation changed; retry attachment")
+	}
 	locator, err := parseManagedCacheLocator(request.CacheRoot)
 	if err != nil {
 		return VMVolumeResult{}, err
@@ -47,6 +50,9 @@ func (server *VMLifecycleServer) AttachVolume(
 		return VMVolumeResult{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, transaction.close()) }()
+	if err := admitVolumeGuestDriveID(transaction.record, inventory, records); err != nil {
+		return VMVolumeResult{}, err
+	}
 	if err := inventory.admitVolumeCount(
 		volumeHotplugDesiredCount(inventory, records, request.Volume.ID, true),
 	); err != nil {
@@ -80,6 +86,11 @@ func (server *VMLifecycleServer) AttachVolume(
 		}
 		transaction.record.State = "mounting"
 	}
+	uid := authority.locked.record.active.userIDs.effective
+	selection := request.Volume.private()
+	if err := backing.AdmitVolumeGrant(ctx, request.VMID, uid, selection); err != nil {
+		return VMVolumeResult{}, err
+	}
 	source, err := volumeHotplugMountIdentity(ctx, backing.fd)
 	if err != nil {
 		return VMVolumeResult{}, err
@@ -95,18 +106,23 @@ func (server *VMLifecycleServer) AttachVolume(
 	transaction.record.SourceMajor, transaction.record.SourceMinor = source.Dev_major, source.Dev_minor
 	transaction.record.SourceInode = source.Ino
 	transaction.record.SourceUID, transaction.record.SourceGID, transaction.record.SourceMode = source.Uid, source.Gid, source.Mode
+	observed, err := authority.observeVolumeDrive(ctx, transaction.record.GuestDriveID)
+	if err != nil {
+		return VMVolumeResult{}, err
+	}
+	if observed != nil && !volumeRecordDriveMatches(*observed, transaction.record) {
+		return VMVolumeResult{}, instanceStateError(request.VMID, "volume API drive differs from root-owned intent")
+	}
+	if observed != nil && transaction.record.State == "mounting" && transaction.record.MountID == 0 {
+		return VMVolumeResult{}, instanceStateError(request.VMID, "existing drive has no retained volume mount intent")
+	}
 	transaction.source, transaction.attach = backing.fd, true
 	if err := transaction.write(ctx); err != nil {
 		return VMVolumeResult{}, err
 	}
 	// The durable VM journal precedes the ACL claim, so stopped cleanup can
 	// recover a crash at any claim/mount/API boundary without guessing a source.
-	if err := backing.Grant(
-		ctx,
-		request.VMID,
-		authority.locked.record.active.userIDs.effective,
-		request.Volume.private().access,
-	); err != nil {
+	if err := backing.GrantVolume(ctx, request.VMID, uid, selection); err != nil {
 		return VMVolumeResult{}, err
 	}
 	source, err = volumeHotplugMountIdentity(ctx, backing.fd)
@@ -117,13 +133,7 @@ func (server *VMLifecycleServer) AttachVolume(
 	if err := transaction.write(ctx); err != nil {
 		return VMVolumeResult{}, err
 	}
-	observed, err := authority.observeVolumeDrive(ctx, transaction.record.GuestDriveID)
-	if err != nil {
-		return VMVolumeResult{}, err
-	}
-	if observed != nil && !volumeRecordDriveMatches(*observed, transaction.record) {
-		return VMVolumeResult{}, instanceStateError(request.VMID, "volume API drive differs from root-owned intent")
-	}
+
 	if err := authority.runVolumeHotplugMounts(ctx, transaction); err != nil {
 		return VMVolumeResult{}, err
 	}
@@ -212,6 +222,12 @@ func (server *VMLifecycleServer) DetachVolume(
 		return VMVolumeResult{}, instanceStateError(
 			request.VMID,
 			"selected attachment differs from fresh root observation",
+		)
+	}
+	if transaction.record.TargetInode == 0 {
+		return VMVolumeResult{}, instanceStateError(
+			request.VMID,
+			"launch lacks exact volume placeholder authority; stop the VM before detaching",
 		)
 	}
 	backing, err := reopenVolumeDetachBacking(ctx, transaction, authority.locked.record, observed == nil)

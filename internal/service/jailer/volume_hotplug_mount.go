@@ -100,15 +100,21 @@ func (transaction *volumeHotplugTransaction) attachMount(ctx context.Context, mo
 	name := record.basename()
 	target, stat, err := transaction.inspectTarget(ctx)
 	if errors.Is(err, unix.ENOENT) {
-		if record.TargetInode != 0 {
-			return instanceStateError(record.VMID, "retained volume placeholder disappeared")
+		if record.MountID != 0 {
+			return instanceStateError(record.VMID, "retained volume target disappeared after mount intent")
 		}
-		target, err = unix.Openat(transaction.directory, name,
-			unix.O_RDONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+		// Record a pinned placeholder before creating its visible name. If the
+		// process dies before link, no name exists and an exact retry can prepare
+		// a fresh inode without adopting an unexpected existing target.
+		target, err = unix.Openat(transaction.directory, ".",
+			unix.O_RDWR|unix.O_TMPFILE|unix.O_CLOEXEC, 0600)
 		if err != nil {
 			return err
 		}
 		if err := unix.Fchmod(target, 0600); err != nil {
+			return errors.Join(err, unix.Close(target))
+		}
+		if err := unix.Fchown(target, 0, 0); err != nil {
 			return errors.Join(err, unix.Close(target))
 		}
 		stat, err = volumeHotplugMountIdentity(ctx, target)
@@ -117,11 +123,24 @@ func (transaction *volumeHotplugTransaction) attachMount(ctx context.Context, mo
 		}
 		record.TargetDevice = unix.Mkdev(stat.Dev_major, stat.Dev_minor)
 		record.TargetInode = stat.Ino
-		if err := unix.Fsync(transaction.directory); err != nil {
+		if err := unix.Fsync(target); err != nil {
 			return errors.Join(err, unix.Close(target))
 		}
 		if err := transaction.write(ctx); err != nil {
 			return errors.Join(err, unix.Close(target))
+		}
+		if err := unix.Linkat(target, "", transaction.directory, name, unix.AT_EMPTY_PATH); err != nil {
+			return errors.Join(err, unix.Close(target))
+		}
+		if err := errors.Join(unix.Fsync(target), unix.Close(target)); err != nil {
+			return err
+		}
+		if err := unix.Fsync(transaction.directory); err != nil {
+			return err
+		}
+		target, stat, err = transaction.inspectTarget(ctx)
+		if err != nil {
+			return err
 		}
 	} else if err != nil {
 		return err
@@ -207,14 +226,7 @@ func (transaction *volumeHotplugTransaction) detachMount(ctx context.Context) (r
 		if closeErr != nil {
 			return closeErr
 		}
-		if record.Initial && record.TargetInode == 0 && placeholder.Mode == unix.S_IFREG|0600 &&
-			placeholder.Uid == 0 && placeholder.Gid == 0 && placeholder.Nlink == 1 && placeholder.Size == 0 {
-			record.TargetDevice = unix.Mkdev(placeholder.Dev_major, placeholder.Dev_minor)
-			record.TargetInode = placeholder.Ino
-			if err := transaction.write(ctx); err != nil {
-				return err
-			}
-		}
+
 		stat = placeholder
 	}
 	if !record.matchesPlaceholder(stat) {

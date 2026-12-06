@@ -141,6 +141,10 @@ data-volume format. Active writable disks are root-protected rather than reused 
 file. An attached volume can grow while its VM is stopped without detaching it. `volume rm --force` likewise
 requires the attached VM stopped; it does not hot-unplug a running guest.
 
+Only a volume created with both `--read-only` and `--shareable` can be attached to multiple VMs.
+Start and stopped-VM attach or detach coordinate through the configured drive list. A drive change that
+arrives after launch follows live hotplug rules.
+
 The attached-volume count is derived from the selected release, architecture, transport, and complete device set.
 MMIO admission subtracts VMGenID, VMClock, rootfs, network, optional cloud-init and vsock, and the applicable ARM
 RTC/serial reservations from the interrupt pool. There is no uniform 13-volume product ceiling. PCI uses separate

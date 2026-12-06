@@ -49,6 +49,10 @@ type Repository interface {
 	Create(ctx context.Context, vm *model.VMItem) error
 	// Launch projections verify the admitted receipt while holding the SQLite writer, before commit.
 	CreateLaunched(ctx context.Context, vm *model.VMItem, verify func(context.Context) error) error
+	// CreateLaunchedWithVolumes admits and publishes the selected drive bindings with the launch.
+	CreateLaunchedWithVolumes(ctx context.Context, vmID string, volumeIDs []string,
+		launch func(context.Context, []*model.VolumeItem) (*model.VMItem, error),
+		verify func(context.Context) error) error
 	RecordLaunch(ctx context.Context, vm *model.VMItem, verify func(context.Context) error) error
 	// RecordSnapshotRestore atomically publishes the exact staged VM and its new clone rows.
 	RecordSnapshotRestore(

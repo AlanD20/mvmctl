@@ -10,6 +10,8 @@ import (
 	"sort"
 
 	"golang.org/x/sys/unix"
+
+	"mvmctl/pkg/errs"
 )
 
 const protectedBackingACL = "system.posix_acl_access"
@@ -91,44 +93,110 @@ func setProtectedACL(ctx context.Context, fd int, references []protectedBackingR
 	return nil
 }
 
-func (lease *protectedBackingLease) Grant(
-	ctx context.Context, vmID string, executionUID uint32, access vmVolumeAccess,
+// AdmitVolumeGrant checks the protected volume while its object lock is retained.
+func (lease *protectedBackingLease) AdmitVolumeGrant(
+	ctx context.Context, vmID string, executionUID uint32, spec vmVolumeResourceSpec,
 ) error {
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
-	if err := lease.active(ctx); err != nil {
+	_, _, err := lease.admitGrant(ctx, vmID, executionUID, spec.access, &spec)
+	return err
+}
+
+func (lease *protectedBackingLease) GrantVolume(
+	ctx context.Context, vmID string, executionUID uint32, spec vmVolumeResourceSpec,
+) error {
+	return lease.grant(ctx, vmID, executionUID, spec.access, &spec)
+}
+
+func (lease *protectedBackingLease) Grant(
+	ctx context.Context, vmID string, executionUID uint32, access vmVolumeAccess,
+) error {
+	return lease.grant(ctx, vmID, executionUID, access, nil)
+}
+
+func (lease *protectedBackingLease) grant(
+	ctx context.Context, vmID string, executionUID uint32, access vmVolumeAccess, volume *vmVolumeResourceSpec,
+) error {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	existing, policy, err := lease.admitGrant(ctx, vmID, executionUID, access, volume)
+	if err != nil {
 		return err
 	}
-	if lease.record.GuestControl != nil && (lease.record.Kind != protectedBackingRootfs ||
-		validateGuestControlReceipt(*lease.record.GuestControl) != nil || lease.record.GuestControl.Phase != "bound") {
-		return managedVMResourceValidationError("protected rootfs Guest Control provisioning is incomplete")
+	bindPolicy := policy != nil && lease.record.VolumeAccess == nil
+	if bindPolicy {
+		lease.record.VolumeAccess = policy
 	}
-	if !isCanonicalManagedResourceID(vmID, 32) || executionUID == 0 || executionUID == math.MaxUint32 ||
-		executionUID == lease.ownerUID || (access != vmVolumeReadOnly && access != vmVolumeReadWrite) ||
-		(lease.record.Kind == protectedBackingRootfs && lease.record.ID != vmID) {
-		return managedVMResourceValidationError("protected backing grant is not an isolated VM identity")
-	}
-	if (lease.record.Kind == protectedBackingKernel || lease.record.Kind == protectedBackingCloudInit) &&
-		access != vmVolumeReadOnly {
-		return managedVMResourceValidationError("protected boot artifacts permit read-only VM access")
-	}
-	references := slices.Clone(lease.record.References)
-	for _, reference := range references {
-		if reference.VMID == vmID {
-			if reference.ExecutionUID != executionUID || reference.Writable != (access == vmVolumeReadWrite) {
-				return managedVMResourceValidationError("existing protected backing reference has different intent")
-			}
-			return verifyProtectedACL(ctx, lease.fd, references)
+	if existing {
+		if bindPolicy {
+			return writeProtectedRecord(ctx, lease.metadataFD, "record.json", lease.record)
 		}
-		if reference.ExecutionUID == executionUID {
-			return managedVMResourceValidationError("isolated execution identity is shared by different VMs")
-		}
+		return nil
 	}
-	references = append(references, protectedBackingReference{
+	references := append(slices.Clone(lease.record.References), protectedBackingReference{
 		VMID: vmID, ExecutionUID: executionUID, Writable: access == vmVolumeReadWrite,
 	})
 	sort.Slice(references, func(i, j int) bool { return references[i].VMID < references[j].VMID })
 	return lease.changeACL(ctx, references)
+}
+
+func (lease *protectedBackingLease) admitGrant(
+	ctx context.Context, vmID string, executionUID uint32, access vmVolumeAccess, volume *vmVolumeResourceSpec,
+) (bool, *protectedVolumeAccess, error) {
+	if err := lease.active(ctx); err != nil {
+		return false, nil, err
+	}
+	if lease.record.GuestControl != nil && (lease.record.Kind != protectedBackingRootfs ||
+		validateGuestControlReceipt(*lease.record.GuestControl) != nil || lease.record.GuestControl.Phase != "bound") {
+		return false, nil, managedVMResourceValidationError("protected rootfs Guest Control provisioning is incomplete")
+	}
+	if !isCanonicalManagedResourceID(vmID, 32) || executionUID == 0 || executionUID == math.MaxUint32 ||
+		executionUID == lease.ownerUID || (access != vmVolumeReadOnly && access != vmVolumeReadWrite) ||
+		(lease.record.Kind == protectedBackingRootfs && lease.record.ID != vmID) {
+		return false, nil, managedVMResourceValidationError("protected backing grant is not an isolated VM identity")
+	}
+	if (lease.record.Kind == protectedBackingKernel || lease.record.Kind == protectedBackingCloudInit) &&
+		access != vmVolumeReadOnly {
+		return false, nil, managedVMResourceValidationError("protected boot artifacts permit read-only VM access")
+	}
+	var policy *protectedVolumeAccess
+	if lease.record.Kind == protectedBackingVolume {
+		if volume == nil || string(volume.id) != lease.record.ID ||
+			volume.expectedBytes != uint64(lease.record.Backing.Size) {
+			return false, nil, managedVMResourceValidationError("volume grant differs from the exact backing")
+		}
+		if err := validateVMVolumeResourceSpec(*volume); err != nil {
+			return false, nil, err
+		}
+		policy = &protectedVolumeAccess{ReadOnly: access == vmVolumeReadOnly, Shareable: volume.shareable}
+		if lease.record.VolumeAccess != nil && *lease.record.VolumeAccess != *policy {
+			return false, nil, errs.New(errs.CodeVolumeError, "volume access differs from root-owned policy",
+				errs.WithClass(errs.ClassConflict), errs.WithEntity(lease.record.ID))
+		}
+	}
+	found := false
+	for _, reference := range lease.record.References {
+		if reference.VMID == vmID {
+			if reference.ExecutionUID != executionUID || reference.Writable != (access == vmVolumeReadWrite) {
+				return false, nil, managedVMResourceValidationError(
+					"existing protected backing reference has different intent",
+				)
+			}
+			found = true
+			continue
+		}
+		if reference.ExecutionUID == executionUID {
+			return false, nil, managedVMResourceValidationError(
+				"isolated execution identity is shared by different VMs",
+			)
+		}
+		if policy != nil && (!policy.Shareable || reference.Writable) {
+			return false, nil, errs.New(errs.CodeVolumeError, "protected volume is already attached to another VM",
+				errs.WithClass(errs.ClassConflict), errs.WithEntity(lease.record.ID))
+		}
+	}
+	return found, policy, verifyProtectedACL(ctx, lease.fd, lease.record.References)
 }
 
 // Revoke must run only after root proves the exact VM mount or task can no longer write. ACL

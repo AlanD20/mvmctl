@@ -49,7 +49,9 @@ func TestLifecycleRequestColdBootUsesConfiguredRawVolume(t *testing.T) {
 					DriveID: volumeID, PathOnHost: volumePath, CacheType: model.CacheTypeWriteback, IOEngine: "Sync",
 				}},
 			}
-			volume := &model.VolumeItem{ID: volumeID, Format: model.VolumeFormatRaw, SizeBytes: 8 << 20}
+			volume := &model.VolumeItem{
+				ID: volumeID, Format: model.VolumeFormatRaw, SizeBytes: 8 << 20, CacheType: model.CacheTypeWriteback,
+			}
 			request, err := NewFirecrackerSpawner(config).lifecycleRequest([]*model.VolumeItem{volume})
 			require.NoError(t, err)
 			assert.True(t, request.ColdBoot)
