@@ -13,7 +13,6 @@ import shlex
 import socket
 import subprocess
 import tarfile
-import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -945,12 +944,12 @@ def _mirrored_jailer_release(version: str) -> tuple[Path, tuple, dict[str, Any]]
 class _JailerReleases:
     """Restore only this journey's observed default and fixed-release mutations."""
 
-    def __init__(self, runner_vm: str, *, remove_source: bool = False) -> None:
+    def __init__(self, runner_vm: str, *, exercise_source_removal: bool = False) -> None:
         self.runner_vm = runner_vm
         self.resources = _resources.get()
         self.defaults = {row["type"]: row["id"] for row in self.resources.binaries if row["is_default"]}
         self.older_archive = _mirrored_jailer_release("1.16.0")
-        self.source_archive = _mirrored_jailer_release("1.17.0") if remove_source else None
+        self.source_archive = _mirrored_jailer_release("1.17.0") if exercise_source_removal else None
         self.older_pull_attempted = False
         self.source_remove_attempted = False
         self.older_receipt: dict[str, Any] | None = None
@@ -994,18 +993,28 @@ class _JailerReleases:
         pair = _require_bin_root_projection(self.resources.rows("bin"), self.older_receipt)
         return next(row for row in pair if row["type"] == "firecracker")
 
-    def remove_source(self) -> None:
+    def assert_source_removal_denied(self, authority: str) -> None:
         assert self.source_archive is not None
         assert self.ownership.require("source-verify") == self.baseline["source"]
         _require_bin_root_projection(self.resources.rows("bin"), self.baseline["source"])
         self.source_remove_attempted = True
-        result = _installed_mvm(self.runner_vm, "bin", "rm", "firecracker:1.17.0", "--force", check=False)
+        result = _installed_mvm(
+            self.runner_vm, "bin", "rm", "firecracker:1.17.0", "--force", "--json", check=False,
+        )
         observed = self.ownership.require("source-observe")
-        assert result.returncode == 0 and observed == {"absent": True}, (
+        assert result.returncode != 0 and observed == self.baseline["source"], (
             result.stdout,
             result.stderr,
             observed,
         )
+        response = json.loads(result.stdout)
+        assert response["schema_version"] == 1 and response["status"] == "error", response
+        items = response["data"]["items"]
+        assert len(items) == 1 and items[0]["result"]["item"] == "1.17.0", items
+        assert items[0]["error"]["code"] == "vm.state.invalid", items
+        assert items[0]["error"]["class"] == 2, items  # errs.ClassConflict
+        assert f"release is referenced by {authority}" in items[0]["error"]["message"], items
+        _require_bin_root_projection(self.resources.rows("bin"), observed)
 
     def cleanup(self) -> None:
         errors: list[str] = []
@@ -2238,12 +2247,12 @@ class TestNetworklessJailerLifecycle:
         runner_vm: str,
         networkless_vm_name: str,
     ) -> None:
-        """A root rejection before launch must not strand a user-side VM record."""
-        releases = _JailerReleases(runner_vm, remove_source=True)
+        """A stopped VM and then its surviving snapshot retain their exact release."""
+        releases = _JailerReleases(runner_vm, exercise_source_removal=True)
         source_name = networkless_vm_name
-        target_name = f"{source_name}-failed-restore"
-        snapshot_name = f"sys-restore-failure-{uuid.uuid4().hex[:8]}"
-        snapshot_id: str | None = None
+        target_name = f"{source_name}-retained-release"
+        snapshot_name = f"sys-retained-release-{uuid.uuid4().hex[:8]}"
+        marker = uuid.uuid4().hex
         try:
             alternate = releases.pull_older()
             source = next(row for row in releases.source_pair if row["type"] == "firecracker")
@@ -2268,6 +2277,18 @@ class TestNetworklessJailerLifecycle:
                 "1",
                 timeout=180,
             )
+            source_vm = _vm_entry(runner_vm, source_name)
+            release_ids = {row["id"] for row in releases.source_pair}
+            assert {source_vm["binary_id"], source_vm["jailer_binary_id"]} == release_ids, source_vm
+            _run_mvm(runner_vm, "vm", "stop", source_vm["id"], timeout=120)
+            assert _vm_entry(runner_vm, source_name)["status"] == "stopped"
+            _run_mvm(runner_vm, "bin", "default", alternate["id"])
+            releases.assert_source_removal_denied("privileged VM authority")
+            _run_mvm(runner_vm, "vm", "start", source_vm["id"], timeout=120)
+            _run_mvm(
+                runner_vm, "exec", source_vm["id"], "--timeout", "30", "--",
+                f"printf %s {marker} > /dev/shm/release-marker",
+            )
             captured = _json_success_data(
                 _run_mvm(
                     runner_vm,
@@ -2282,34 +2303,26 @@ class TestNetworklessJailerLifecycle:
                 dict,
             )
             snapshot_id = captured["id"]
-            _run_mvm(runner_vm, "vm", "rm", source_name, "--force", timeout=120)
-            _run_mvm(runner_vm, "bin", "default", alternate["id"])
-            releases.remove_source()
+            assert captured["source_vm_id"] == source_vm["id"], captured
+            _run_mvm(runner_vm, "vm", "rm", source_vm["id"], "--force", timeout=120)
+            assert all(vm["id"] != source_vm["id"] for vm in releases.resources.rows("vm"))
+            releases.assert_source_removal_denied("root snapshot authority")
 
-            denied = _run_mvm(
-                runner_vm,
-                "snapshot",
-                "restore",
-                snapshot_id,
-                target_name,
-                "--json",
-                check=False,
+            restored = _json_success_data(
+                _run_mvm(
+                    runner_vm, "snapshot", "restore", snapshot_id, target_name,
+                    "--resume", "--json", timeout=180,
+                ).stdout,
+                list,
             )
-            assert denied.returncode != 0
-            response = json.loads(denied.stdout)
-            assert response["status"] == "error"
-            assert response["data"] is None
-            assert "did not launch VM" in response["error"]["message"]
-            assert all(
-                vm["name"] != target_name
-                for vm in _parse_vm_list(
-                    _run_mvm(runner_vm, "vm", "ls", "--json").stdout,
-                )
-            )
-            # Snapshot removal reaches the root-owned reference check; a leaked
-            # restore reference would reject this operation.
+            assert len(restored) == 1 and restored[0]["name"] == target_name, restored
+            assert {restored[0]["binary_id"], restored[0]["jailer_binary_id"]} == release_ids, restored
+            assert _run_mvm(
+                runner_vm, "exec", restored[0]["id"], "--timeout", "30", "--",
+                "cat /dev/shm/release-marker",
+            ).stdout == marker
+            _run_mvm(runner_vm, "vm", "rm", restored[0]["id"], "--force", timeout=120)
             _run_mvm(runner_vm, "snapshot", "rm", snapshot_id, "--force")
-            snapshot_id = None
         finally:
             releases.cleanup()
 

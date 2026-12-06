@@ -13,16 +13,19 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Any, Iterator
 
 import pytest
 
 from tests.system.conftest import _run_mvm
 from tests.system.network.test_policies import (
+    _TCP_WAIT_FOR_FILE,
     _assert_tcp_peer,
     _cleanup_tcp_resources,
     _create_tcp_network,
     _create_tcp_vm,
+    _held_tcp_checkpoint,
     _require_tcp_preseed,
     _start_tcp_listener,
     _tcp_baseline,
@@ -68,6 +71,23 @@ print(json.dumps({'nonce': nonce, 'address': address, 'port': int(port),
                   'boot_id': pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()}))
 """
 
+_HELD_HOST_REQUEST = _TCP_WAIT_FOR_FILE + """
+import socket, sys
+directory, address, port, nonce = sys.argv[1:]
+directory = pathlib.Path(directory)
+payload = b'hold:' + nonce.encode('ascii') + b'\\n'
+with socket.create_connection((address, int(port)), timeout=2) as connection:
+    connection.sendall(payload)
+    with connection.makefile('rb', buffering=0) as stream:
+        reply = stream.readline(128)
+    assert reply == b'ack:' + payload, repr(reply)
+    (directory / 'held-ready').touch()
+    wait_for_file(directory / 'held-send', 120)
+    connection.sendall(b'after-revoke:' + nonce.encode('ascii') + b'\\n')
+    (directory / 'held-sent').touch()
+    wait_for_file(directory / 'held-close', 120)
+"""
+
 
 class _HostResponder:
     """Own the exact listener sockets, worker and received payloads for one test."""
@@ -79,6 +99,7 @@ class _HostResponder:
         self.stop = threading.Event()
         self.errors: list[Exception] = []
         self.sockets: list[socket.socket] = []
+        self.held: SimpleQueue[socket.socket] = SimpleQueue()
         self.thread: threading.Thread | None = None
         self.port = 0
         self.loopback_port = 0
@@ -145,6 +166,8 @@ class _HostResponder:
                             with self.lock:
                                 self.received.add(payload)
                             connection.sendall(b"ack:" + payload)
+                            if payload.startswith(b"hold:"):
+                                self.held.put(connection.dup())
         except Exception as exc:
             self.errors.append(exc)
 
@@ -174,6 +197,11 @@ class _HostResponder:
         finally:
             for listener in self.sockets:
                 listener.close()
+            while True:
+                try:
+                    self.held.get_nowait().close()
+                except Empty:
+                    break
             self.selector.close()
         assert not self.errors, self.errors
 
@@ -424,16 +452,46 @@ def test_gateway_grants_restrict_source_destination_protocol_and_survive_restart
                 boot_id=new_boot,
             )
             probe(source, gateway, server.port, "tcp", "ack")
+            host_to_guest_directory = f"/root/host-policy-{suffix}"
+            _start_tcp_listener(runner_vm, source, host_to_guest_directory)
+            server.control(source["binding"]["ipv4"], 8080, "tcp")
+
+            directory = f"/root/held-host-policy-{suffix}"
+            nonce = uuid.uuid4().hex
+            client = shlex.join(
+                ["python3", "-u", "-c", _HELD_HOST_REQUEST, directory, gateway, str(server.port), nonce]
+            )
             _run_mvm(
                 runner_vm,
-                "policy",
-                "traffic",
-                "rm",
-                vm_grant["id"],
-                "--from-vm",
-                "--to-host",
-                "--force",
+                "exec",
+                source["binding"]["id"],
+                "--user",
+                "root",
+                "--",
+                f"mkdir {shlex.quote(directory)} && "
+                f"nohup {client} </dev/null >{shlex.quote(directory + '/client.log')} 2>&1 &",
             )
+            _held_tcp_checkpoint(runner_vm, source, directory, "held-ready")
+            with server.held.get(timeout=2) as established:
+                assert established.getpeername()[0] == source["binding"]["ipv4"]
+                with server.lock:
+                    assert f"hold:{nonce}\n".encode("ascii") in server.received
+                _run_mvm(
+                    runner_vm,
+                    "policy",
+                    "traffic",
+                    "rm",
+                    vm_grant["id"],
+                    "--from-vm",
+                    "--to-host",
+                    "--force",
+                )
+                _held_tcp_checkpoint(runner_vm, source, directory, "held-sent", signal="held-send")
+                with pytest.raises(socket.timeout):
+                    payload = established.recv(128)
+                    pytest.fail(f"expected revoked connection to time out, received {payload!r}")
+                _held_tcp_checkpoint(runner_vm, source, directory, "held-sent", signal="held-close")
+            server.control(source["binding"]["ipv4"], 8080, "tcp")
             probe(source, gateway, server.port, "tcp", "timeout")
 
             network_grant = _host_grant(
@@ -490,7 +548,6 @@ def test_gateway_grants_restrict_source_destination_protocol_and_survive_restart
                 "refused",
                 control_address="127.0.0.1",
             )
-            _start_tcp_listener(runner_vm, source, f"/root/host-policy-{suffix}")
             # Host-to-VM remains reachable without a VM-destination traffic grant.
             server.control(source["binding"]["ipv4"], 8080, "tcp")
 

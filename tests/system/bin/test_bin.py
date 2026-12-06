@@ -780,7 +780,7 @@ class TestBinaryLiveVMReleaseLease:
             assert rejection["result"]["item"] == version
             assert rejection["error"]["code"] == "vm.state.invalid"
             assert rejection["error"]["class"] == 2  # errs.ClassConflict
-            assert "referenced by live privileged VM authority" in rejection["error"]["message"]
+            assert "referenced by privileged VM authority" in rejection["error"]["message"]
 
             pulled = _json_success_data(
                 _run_mvm(

@@ -35,7 +35,6 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -44,7 +43,6 @@ from tests.system.conftest import (
     _json_success_data,
     _run_mvm,
     _unique_subnet,
-    ensure_vm_deps,
 )
 
 pytestmark = [pytest.mark.system, pytest.mark.domain_cache]
@@ -2684,7 +2682,8 @@ class TestCacheClean:
         assert guestfs_preview_sentinel.snapshot() == sentinel_before
         assert selected_cache_case.snapshot() == before
         assert data["cache_dir"] == str(selected_cache_case.cache_dir)
-        assert data["cache_dir_removed"] is True  # Planned removal, not an actual deletion.
+        assert data["cache_dir_planned"] is True
+        assert data["cache_dir_removed"] is False
         assert "warm_images" in data["prune_result"]["pruned_ids"]
         assert "guestfs_state" not in data["prune_result"]["pruned_ids"]
         assert not data["prune_result"]["failed_ids"]
