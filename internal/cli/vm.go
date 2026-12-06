@@ -389,7 +389,7 @@ func newVMCreateCmd(vmAPI api.VMAPI) *cobra.Command {
 	cmd.MarkFlagsMutuallyExclusive("enable-metrics", "disable-metrics")
 	cmd.Flags().IntVarP(&count, "count", "c", 1, "Number of VMs to create (default: 1)")
 	cmd.Flags().
-		BoolVar(&atomic, "atomic", false, "If any VM fails, remove all successfully-created VMs (all-or-nothing)")
+		BoolVar(&atomic, "atomic", false, "Attempt rollback of created VMs if batch creation fails")
 	cmd.Flags().
 		BoolVar(&skipCleanup, "skip-cleanup", false, "Skip cleanup if VM creation fails; keeps cloud-init ISO and partial resources (for debugging)")
 	cmd.Flags().

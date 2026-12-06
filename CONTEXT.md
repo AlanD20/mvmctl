@@ -825,9 +825,10 @@ underlying errors instead of reporting an empty or successful result.
 VM creation failures use an error envelope with `data: null`, including mixed non-atomic batches. The API returns
 completed items alongside the error; the CLI exposes their IDs in `error.details.created_vm_ids`, not success data.
 `error.details.failed_vms` preserves each attempted `vm_id`, requested `name`, and structured primary/recovery
-`errors` in request order, even when creation never published a database row. These IDs are diagnostic selectors,
-not proof of current existence or cleanup permission. An atomic rollback request does not guarantee removal;
-exact-ID forced removal still requires the root-owned authority checks.
+`errors` in request order, even when creation never published a database row. Failed attempts can report
+`cleanup_status`. Atomic rollback reports each completed launch's cleanup in `error.details.rollback_vms`, and
+`error.details.retained_vm_ids` identifies VMs with remaining or unconfirmed cleanup. Exact-ID forced removal still
+requires the root-owned authority checks.
 
 ### VM-to-VM execution transition
 

@@ -475,8 +475,11 @@ independent protected disks. The qualification checkpoint records the bounded li
 | `--skip-cleanup` | Keep resources on failure for debugging | `false` |
 | `--force, -f` | Skip confirmation prompts | `false` |
 | `--count, -c N` | Create N VMs in batch | `1` |
-| `--atomic` | All-or-nothing batch: roll back all VMs if any creation fails | `false` |
+| `--atomic` | Attempt to roll back created VMs if any creation fails | `false` |
 | `--skip-deblob` | Skip debloat operations on rootfs | `false` |
+
+Failed atomic batches report each attempted rollback in `error.details.rollback_vms`. If cleanup needs follow-up,
+`error.details.retained_vm_ids` lists the exact IDs to check.
 
 **Examples:**
 
