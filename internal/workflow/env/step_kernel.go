@@ -18,7 +18,8 @@ import (
 
 // KernelState is the persisted state for a kernel step.
 type KernelState struct {
-	KernelID string `yaml:"kernel_id"`
+	KernelID       string `yaml:"kernel_id"`
+	DefaultPending bool   `yaml:"default_pending,omitempty"`
 }
 
 // KernelStep implements workflow.Step for pulling kernels.
@@ -97,7 +98,8 @@ func (s *KernelStep) Apply(
 	}
 	if existing != nil {
 		onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "already exists, skipping"})
-		return s.recordKernel(ctx, state, write, existing, wasCreated)
+		pending := s.input.SetDefault && (prior == nil || prior.DefaultPending)
+		return s.recordKernel(ctx, state, write, existing, wasCreated, pending)
 	}
 
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "pulling kernel"})
@@ -110,7 +112,7 @@ func (s *KernelStep) Apply(
 		return err
 	}
 
-	return s.recordKernel(ctx, state, write, krnl, true)
+	return s.recordKernel(ctx, state, write, krnl, true, s.input.SetDefault)
 }
 
 func (s *KernelStep) recordKernel(
@@ -119,11 +121,12 @@ func (s *KernelStep) recordKernel(
 	write workflow.StateWriter,
 	item *model.KernelItem,
 	wasCreated bool,
+	defaultPending bool,
 ) error {
 	if item == nil || item.ID == "" {
 		return errs.New(errs.CodeInternal, "kernel pull returned no identity")
 	}
-	s.saved = &KernelState{KernelID: item.ID}
+	s.saved = &KernelState{KernelID: item.ID, DefaultPending: defaultPending}
 	s.meta = model.ResourceMeta{
 		WasCreated: wasCreated,
 		SpecHash:   s.specHash,
@@ -132,10 +135,16 @@ func (s *KernelStep) recordKernel(
 	if err := write(ctx, s.StateData()); err != nil {
 		return fmt.Errorf("persist step state: %w", err)
 	}
-	if s.input.SetDefault {
+	if defaultPending {
 		// Record the published identity before default selection. A failed
 		// selection can then be retried without another download or build.
-		return s.op.KernelSetDefault(ctx, inputs.KernelInput{ExactID: inputs.ExactResourceID(item.ID)})
+		if err := s.op.KernelSetDefault(ctx, inputs.KernelInput{ExactID: inputs.ExactResourceID(item.ID)}); err != nil {
+			return err
+		}
+		s.saved.DefaultPending = false
+		if err := write(ctx, s.StateData()); err != nil {
+			return fmt.Errorf("persist completed kernel default: %w", err)
+		}
 	}
 	return nil
 }

@@ -422,6 +422,14 @@ func TestKernelDefaultRetryUsesThePublishedKernel(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, current)
 	assert.Equal(t, published.ID, current.ID)
+
+	completed := (*writes)[len(*writes)-1]
+	require.NoError(t, repo.SetDefault(ctx, old.ID))
+	require.NoError(t, newStep().Apply(ctx, workflow.NewSharedState(), completed, writer, noopProgress))
+	current, err = repo.GetDefault(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, old.ID, current.ID, "a completed workflow must preserve a later operator choice")
 }
 
 func TestKernelStep_Destroy_WriteFailure(t *testing.T) {
