@@ -87,9 +87,12 @@ func Apply(
 	state := workflow.NewSharedState()
 
 	// Read existing workflow state for re-apply detection.
+	if _, err := workflow.ResumeWorkflowStateFinalization(ctx, stateDir, wfID, envStateSchemaVersion); err != nil {
+		return fmt.Errorf("resume workflow finalization: %w", err)
+	}
 	var prevResources []model.AppliedResource
-	prevState, rErr := workflow.ReadWorkflowState(stateDir)
-	if rErr != nil && !os.IsNotExist(rErr) {
+	prevState, rErr := workflow.LoadWorkflowStateForMutation(ctx, stateDir, wfID, envStateSchemaVersion)
+	if rErr != nil && rErr != os.ErrNotExist {
 		return fmt.Errorf("read previous workflow state: %w", rErr)
 	}
 	if rErr == nil && prevState != nil {
@@ -311,10 +314,15 @@ func destroyLocked(
 ) error {
 	stateDir := infra.GetWorkflowsStateDirByID(wfID)
 
-	// Read the saved workflow state.
-	wfState, err := workflow.ReadWorkflowState(stateDir)
+	finalized, err := workflow.ResumeWorkflowStateFinalization(ctx, stateDir, wfID, envStateSchemaVersion)
+	if err != nil || finalized {
+		return err
+	}
+
+	// Read and seal the saved inventory before using its ownership records.
+	wfState, err := workflow.LoadWorkflowStateForMutation(ctx, stateDir, wfID, envStateSchemaVersion)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if err == os.ErrNotExist {
 			return errs.NotFound(
 				errs.CodeValidationFailed,
 				fmt.Sprintf("no saved workflow state found for %q", specOrID),
@@ -357,7 +365,7 @@ func destroyLocked(
 	}
 
 	if len(steps) == 0 {
-		return errs.New(errs.CodeValidationFailed, "no reconstructable steps in saved state")
+		return workflow.FinalizeEmptyWorkflowState(ctx, stateDir, wfID, envStateSchemaVersion)
 	}
 
 	// Build the destroy pipeline without dep validation.
@@ -435,11 +443,7 @@ func destroyLocked(
 	if len(resources) > 0 {
 		return nil
 	}
-	if err := workflow.RemoveWorkflowState(wfID); err != nil {
-		return fmt.Errorf("remove workflow state: %w", err)
-	}
-
-	return nil
+	return workflow.FinalizeEmptyWorkflowState(ctx, stateDir, wfID, envStateSchemaVersion)
 }
 
 // --- List ---

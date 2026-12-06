@@ -3,11 +3,16 @@ package env
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/workflow"
 	"mvmctl/internal/testutil"
@@ -152,4 +157,62 @@ func TestFloatingIPOwnedDestroyPreservesStateOnRetirementFailure(t *testing.T) {
 	assert.Equal(t, id, saved.Output.GetString("resource_id"))
 	op.FloatingIPRemoveFunc = func(context.Context, inputs.FloatingIPInput) (*model.FloatingIPItem, error) { return nil, nil }
 	require.NoError(t, restored.Destroy(t.Context(), saved, write, nil))
+}
+
+func TestFloatingIPDestroyRecoversCommitWhenReceiptCannotBeWritten(t *testing.T) {
+	op := floatingIPTestAPI()
+	path := filepath.Join(t.TempDir(), "env.yaml")
+	const spec = `version: "1"
+floating_ip:
+  api:
+    network: cluster
+`
+	require.NoError(t, os.WriteFile(path, []byte(spec), 0600))
+	wfID := crypto.WorkflowID(path)
+	dir := infra.GetWorkflowsStateDirByID(wfID)
+	backup := filepath.Join(dir, "state.yaml.backup")
+	var committed *model.FloatingIPItem
+	op.FloatingIPEnsureFunc = func(_ context.Context, input inputs.FloatingIPCreateInput,
+		ownership inputs.EnvironmentFloatingIPOwnershipInput,
+	) (*model.FloatingIPItem, error) {
+		committed = &model.FloatingIPItem{
+			ID: ownership.ResourceID, NetworkID: input.Network, Name: input.Name,
+			IPv4: "172.27.0.100", Generation: 1,
+		}
+		if err := os.Mkdir(backup, 0700); err != nil {
+			return nil, err
+		}
+		return committed, nil
+	}
+	require.ErrorContains(t, Apply(t.Context(), op, path, nil, nil), "failed to persist resource identity")
+	require.NotNil(t, committed)
+	id := committed.ID
+	saved, err := workflow.ReadWorkflowState(dir)
+	require.NoError(t, err)
+	require.Len(t, saved.Resources, 1)
+	assert.Equal(t, "floating_ip:api", saved.Resources[0].Name)
+	wantPending := FloatingIPState{ResourceID: id, NetworkID: floatingIPTestNetworkID, Name: "api"}
+	if diff := cmp.Diff(&wantPending, StateFromMap[FloatingIPState](saved.Resources[0].State.Output)); diff != "" {
+		t.Errorf("pending reservation (-want +got):\n%s", diff)
+	}
+
+	require.NoError(t, os.Remove(backup))
+	selector := inputs.FloatingIPInput{Network: floatingIPTestNetworkID, Identifier: id}
+	op.FloatingIPGetFunc = func(_ context.Context, input inputs.FloatingIPInput) (*model.FloatingIPItem, error) {
+		if input != selector {
+			return nil, errors.New("reservation lookup used a different identity")
+		}
+		return committed, nil
+	}
+	op.FloatingIPRemoveFunc = func(_ context.Context, input inputs.FloatingIPInput) (*model.FloatingIPItem, error) {
+		if input != selector {
+			return nil, errors.New("reservation removal used a different identity")
+		}
+		item := committed
+		committed = nil
+		return item, nil
+	}
+	require.NoError(t, Destroy(t.Context(), op, path, nil))
+	assert.Nil(t, committed, "the exact root reservation must be retired")
+	assert.NoDirExists(t, dir)
 }
