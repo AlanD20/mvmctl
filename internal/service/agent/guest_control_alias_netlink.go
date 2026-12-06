@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"time"
 
+	"mvmctl/internal/lib/rtnetlink"
+
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -89,7 +91,7 @@ func (kernel *guestControlAliasNetlink) execute(
 			<-done
 		}
 	}()
-	replies, err := conn.Execute(message)
+	replies, err := rtnetlink.Execute(ctx, conn, message)
 	if err != nil {
 		return nil, err
 	}

@@ -192,7 +192,10 @@ type fakeRouteNetlinkConnection struct {
 	closes   int
 }
 
-func (connection *fakeRouteNetlinkConnection) Execute(message netlink.Message) ([]netlink.Message, error) {
+func (connection *fakeRouteNetlinkConnection) Execute(
+	_ context.Context,
+	message netlink.Message,
+) ([]netlink.Message, error) {
 	connection.mu.Lock()
 	connection.requests = append(connection.requests, message)
 	execute := connection.execute

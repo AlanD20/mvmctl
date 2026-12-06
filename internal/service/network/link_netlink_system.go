@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"mvmctl/internal/lib/rtnetlink"
+
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -29,9 +31,15 @@ type routeNetlink interface {
 }
 
 type routeNetlinkConnection interface {
-	Execute(netlink.Message) ([]netlink.Message, error)
+	Execute(context.Context, netlink.Message) ([]netlink.Message, error)
 	SetDeadline(time.Time) error
 	Close() error
+}
+
+type routeNetlinkSocket struct{ *netlink.Conn }
+
+func (socket routeNetlinkSocket) Execute(ctx context.Context, message netlink.Message) ([]netlink.Message, error) {
+	return rtnetlink.Execute(ctx, socket.Conn, message)
 }
 
 type directRouteNetlink struct {
@@ -40,7 +48,11 @@ type directRouteNetlink struct {
 
 func newDirectRouteNetlink() *directRouteNetlink {
 	return &directRouteNetlink{dial: func(family int, config *netlink.Config) (routeNetlinkConnection, error) {
-		return netlink.Dial(family, config)
+		connection, err := netlink.Dial(family, config)
+		if err != nil {
+			return nil, err
+		}
+		return routeNetlinkSocket{connection}, nil
 	}}
 }
 
@@ -298,8 +310,16 @@ func (adapter *directRouteNetlink) execute(
 			return nil, errors.Join(fmt.Errorf("set route-netlink deadline: %w", err), closeErr)
 		}
 	}
-	replies, executeErr := connection.Execute(message)
+	replies, executeErr := connection.Execute(ctx, message)
 	closeConnection()
+	if message.Header.Flags == netlink.Request|netlink.Dump {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, errors.Join(executeErr, ctxErr, closeErr)
+		}
+		if closeErr == nil {
+			return replies, executeErr
+		}
+	}
 	if executeErr != nil {
 		return replies, errors.Join(executeErr, ctx.Err(), closeErr)
 	}
