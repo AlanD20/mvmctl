@@ -71,6 +71,12 @@ type ImageAPI interface {
 
 // ImagePrune prunes unused images.
 func (op *Operation) ImagePrune(ctx context.Context, dryRun bool, includeAll bool) ([]string, error) {
+	return op.imagePrune(ctx, dryRun, includeAll, nil)
+}
+
+func (op *Operation) imagePrune(
+	ctx context.Context, dryRun, includeAll bool, plannedSnapshots cacheSnapshotRetirements,
+) ([]string, error) {
 	allImages, err := op.Repos.Image.ListAll(ctx)
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeDatabaseError, "list images", err)
@@ -83,7 +89,7 @@ func (op *Operation) ImagePrune(ctx context.Context, dryRun bool, includeAll boo
 	if defaultItem != nil {
 		defaultID = defaultItem.ID
 	}
-	vms, snapshotRefs, err := op.imageReferences(ctx, allImages)
+	vms, snapshotRefs, err := op.imageReferences(ctx, allImages, plannedSnapshots)
 	if err != nil {
 		return nil, err
 	}
@@ -663,7 +669,7 @@ func (op *Operation) ImageRemove(ctx context.Context, input inputs.ImageInput, f
 			},
 		}
 	}
-	vms, snapshotRefs, refErr := op.imageReferences(ctx, images)
+	vms, snapshotRefs, refErr := op.imageReferences(ctx, images, nil)
 	for _, img := range images {
 		if refErr != nil {
 			results = append(results, imageRemovalError(img, refErr))

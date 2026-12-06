@@ -15,6 +15,7 @@ import (
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
+	"slices"
 	"strings"
 	"time"
 )
@@ -43,6 +44,12 @@ type KernelAPI interface {
 // KernelPrune prunes unused kernels. With includeAll, referenced kernels are
 // soft-deleted and keep their backing.
 func (op *Operation) KernelPrune(ctx context.Context, dryRun bool, includeAll bool) ([]string, error) {
+	return op.kernelPrune(ctx, dryRun, includeAll, nil)
+}
+
+func (op *Operation) kernelPrune(
+	ctx context.Context, dryRun, includeAll bool, plannedSnapshots cacheSnapshotRetirements,
+) ([]string, error) {
 	allKernels, err := op.Repos.Kernel.ListAll(ctx)
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("Failed to list kernels: %v", err), err)
@@ -65,7 +72,10 @@ func (op *Operation) KernelPrune(ctx context.Context, dryRun bool, includeAll bo
 		if err := op.loadKernelRemovalReferences(ctx, item); err != nil {
 			return removed, err
 		}
-		if (len(item.VMs) > 0 || len(item.Snapshots) > 0) && (!includeAll || item.DeletedAt != nil) {
+		retainedSnapshot := slices.ContainsFunc(item.Snapshots, func(snapshot *model.SnapshotItem) bool {
+			return !plannedSnapshots.includes(snapshot)
+		})
+		if (len(item.VMs) > 0 || retainedSnapshot) && (!includeAll || item.DeletedAt != nil) {
 			continue
 		}
 		if !dryRun {

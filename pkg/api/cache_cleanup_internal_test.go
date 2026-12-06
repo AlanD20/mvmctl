@@ -4,12 +4,15 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"mvmctl/internal/core/cache"
 	"mvmctl/internal/lib/authorityfs"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/jailer"
@@ -80,6 +83,79 @@ func TestCacheCleanRefusesInvalidPersistentInventoryBeforePruning(t *testing.T) 
 	assert.Empty(t, result.PruneResult.PrunedIDs)
 	assert.False(t, result.CacheDirRemoved)
 	assert.FileExists(t, sentinel)
+}
+
+type snapshotRepoWithLateReference struct {
+	*testutil.SnapshotRepo
+	late *model.SnapshotItem
+}
+
+func (repo *snapshotRepoWithLateReference) ListAll(ctx context.Context) ([]*model.SnapshotItem, error) {
+	rows, err := repo.SnapshotRepo.ListAll(ctx)
+	if err != nil || repo.late == nil {
+		return rows, err
+	}
+	// Publish a new snapshot immediately after the cache-clean inventory read.
+	late := repo.late
+	repo.late = nil
+	return rows, repo.SnapshotRepo.Upsert(ctx, late)
+}
+
+func TestCacheCleanDryRunProjectsOnlySelectedSnapshotRetirements(t *testing.T) {
+	ctx := t.Context()
+	cacheDir := t.TempDir()
+	t.Setenv("MVM_WARM_POOL", "disk")
+	images := testutil.NewImageRepo()
+	kernels := testutil.NewKernelRepo()
+	snapshotID := strings.Repeat("a", 64)
+	blockedSnapshotID := strings.Repeat("b", 64)
+	lateSnapshotID := strings.Repeat("c", 64)
+	deletedAt := "2026-12-01T00:00:00Z"
+	for _, id := range []string{"image-eligible", "image-blocked"} {
+		require.NoError(t, images.Upsert(ctx, &model.ImageItem{ID: id, IsPresent: true}))
+	}
+	for _, id := range []string{"kernel-eligible", "kernel-blocked"} {
+		require.NoError(t, kernels.Upsert(ctx, &model.KernelItem{ID: id, DeletedAt: &deletedAt}))
+	}
+	snapshots := &snapshotRepoWithLateReference{SnapshotRepo: testutil.NewSnapshotRepo(), late: &model.SnapshotItem{
+		ID: lateSnapshotID, ImageID: "image-blocked", KernelID: "kernel-blocked",
+	}}
+	require.NoError(t, snapshots.Upsert(ctx, &model.SnapshotItem{
+		ID: snapshotID, ImageID: "image-eligible", KernelID: "kernel-eligible",
+	}))
+	require.NoError(t, snapshots.Upsert(ctx, &model.SnapshotItem{
+		ID: blockedSnapshotID, ImageID: "image-blocked", KernelID: "kernel-blocked",
+	}))
+	op := &Operation{
+		CacheDir: cacheDir,
+		Repos: Repos{
+			VM: testutil.NewVMRepo(), Network: testutil.NewNetworkRepo(), Binary: testutil.NewBinaryRepo(),
+			Image: images, Kernel: kernels, Snapshot: snapshots, Volume: testutil.NewVolumeRepo(),
+		},
+		Services: Services{Cache: cache.NewService(cacheDir, t.TempDir())},
+	}
+
+	result, err := op.CacheClean(ctx, true)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	slices.Sort(result.PruneResult.PrunedIDs)
+	want := &model.CleanResult{
+		CacheDir: cacheDir, CacheDirPlanned: true,
+		PruneResult: model.PruneAllResult{
+			PrunedIDs: []string{snapshotID, blockedSnapshotID, "image-eligible", "kernel-eligible"},
+		},
+	}
+	testutil.AssertDiff(t, want, result)
+	assert.DirExists(t, cacheDir)
+
+	for _, id := range []string{snapshotID, blockedSnapshotID, lateSnapshotID} {
+		row, err := snapshots.Get(ctx, id)
+		require.NoError(t, err)
+		assert.NotNil(t, row, "dry run should preserve snapshot %s", id)
+	}
+	prune, err := op.CachePruneAll(ctx, true, true)
+	require.NoError(t, err)
+	testutil.AssertDiff(t, &model.PruneAllResult{}, prune)
 }
 
 func TestCacheCleanupDryRunAndAbsentCacheDoNotRequestRootMutation(t *testing.T) {

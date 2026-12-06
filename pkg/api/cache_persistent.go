@@ -17,6 +17,13 @@ type cachePersistentData struct {
 	volumes   []*model.VolumeItem
 }
 
+type cacheSnapshotRetirements map[string]struct{}
+
+func (retirements cacheSnapshotRetirements) includes(snapshot *model.SnapshotItem) bool {
+	_, selected := retirements[snapshot.ID]
+	return selected
+}
+
 func (op *Operation) cachePersistentInventory(ctx context.Context) (*cachePersistentData, error) {
 	snapshots, err := op.Repos.Snapshot.ListAll(ctx)
 	if err != nil {
