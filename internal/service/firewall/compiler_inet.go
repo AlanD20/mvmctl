@@ -76,8 +76,13 @@ func (compiler *generationCompiler) compileINet(intent generationIntent) error {
 	for _, network := range networks {
 		compiler.addRule(&compiler.generation.inet, forward, "inet.forward.default-deny-inbound."+network.id,
 			joinExpressions(matchOutputInterface(network.hostBridge), dropVerdict()))
+		// Guest-originated connections must continue to match a current host grant.
 		compiler.addRule(&compiler.generation.inet, input, "inet.input.established."+network.id,
-			joinExpressions(matchInputInterface(network.hostBridge), acceptEstablishedRelated()))
+			joinExpressions(
+				matchInputInterface(network.hostBridge),
+				matchConntrackDirection(trafficReply),
+				acceptEstablishedRelated(),
+			))
 	}
 
 	for _, service := range sortedCopy(intent.hostServices, func(service hostServiceIntent) string { return service.id }) {
