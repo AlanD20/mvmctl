@@ -22,6 +22,11 @@ func (i *VolumeInput) Validate() error {
 	if len(i.Identifiers) == 0 {
 		return fmt.Errorf("at least one volume identifier is required")
 	}
+	for _, identifier := range i.Identifiers {
+		if strings.TrimSpace(identifier) == "" {
+			return errs.New(errs.CodeValidationFailed, "volume identifier must not be blank")
+		}
+	}
 	return nil
 }
 
@@ -48,6 +53,9 @@ func (i *VolumeInput) Resolve(ctx context.Context, repo volume.Repository) ([]*m
 func (i *VolumeInput) ResolveRaw(ctx context.Context, repo volume.Repository) ([]*model.VolumeItem, error) {
 	volumes, err := i.Resolve(ctx, repo)
 	if err != nil {
+		if domainErr := errs.AsDomainError(err); domainErr != nil && domainErr.Code == errs.CodeValidationFailed {
+			return nil, err
+		}
 		return nil, errs.WrapMsg(errs.CodeVolumeNotFound, "failed to resolve data volumes", err)
 	}
 	for _, vol := range volumes {
