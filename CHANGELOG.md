@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - Unreleased
+## [Unreleased]
 
 ### Added
 
@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Label changes apply to established traffic and to new exec admissions. Exec policies are stored and
   enforced by root. The HA example uses selectors to express the same grants across its six VMs.
   See the [policy reference](docs/REFERENCES.md#mvm-policy).
+- Added `vm labels add`, `update`, and `rm` for targeted, revision-checked edits. `lbs` is an alias for
+  VM and traffic-policy label commands.
 - Added managed floating IPv4 reservations with host association, transfer and release. Host assignments persist
   until release, transfer or VM stop; explicitly delegated guest operations use finite, kernel-enforced leases.
   Guest Control authenticates each VM and grants exact methods, never arbitrary host commands.
@@ -93,6 +95,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Unified administrator command help and flag definitions while preserving early bootstrap. Both help forms run
+  without loading operator state, and `host reset` accepts `-f` as shorthand for `--force`.
+- Standardized operand help and validation. Image and kernel pulls share `TYPE[:VERSION]` syntax and reject
+  conflicting flags. Resource listings reject stray operands.
 - Linux packages no longer require the `iptables` or `nft` CLIs. Managed firewall operations use direct netlink;
   the host kernel still needs the required nftables features.
 - Collapsed the development SQL migrations, including the host-grant tables, into one complete `001_baseline_0_3.sql` fresh-install schema at
@@ -189,6 +195,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Match resource ID prefixes literally while preserving selector precedence.
+- Reject invalid cache prune operands and conflicting config reset, image warm, and key-default modes before effects.
+- Preserve the base image name when `image import --version` overrides an embedded version.
 - Wait for an initially unavailable Guest Control connection within the existing startup deadline. Authentication,
   malformed replies and changed VM authority still fail immediately; waiting does not replay guest operations.
 - Fixed stale peer MAC addresses after floating-IP ownership moves. The guest agent announces verified alias
@@ -278,8 +287,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closed candidate565 evidence join exited zero with PASS. Original source bindings remain literal; this was
   not one full latest-HEAD invocation or a generic source-carry waiver. See the
   [coverage checkpoint and proof identifiers](tests/system/COVERAGE_MATRIX.md#v030-release-security-qualification-overlay).
-- v0.3.0 remains unreleased. Remote CI passed for `4034eefc`; aarch64 runtime qualification and final release
-  approval remain open. See the [qualification checkpoint](tests/system/COVERAGE_MATRIX.md) for evidence and limits.
+- Runtime qualification covers x86_64. See the [qualification checkpoint](tests/system/COVERAGE_MATRIX.md)
+  for candidate evidence and remaining limits.
 - Original exec/cache transients and the original saturation incident remain unexplained. Bounded pressure/guest
   exhaustion passes neither attribute those failures nor guarantee survival under arbitrary host/ancestor/global OOM.
 - The required matching Firecracker/Jailer 1.17.0 pair passed the selected hotplug/snapshot journeys. Attachment
@@ -595,6 +604,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - System tests run in nested VM with unprivileged user
 - Coverage matrix tracking every CLI subcommand and flag
 
-[0.3.0]: https://github.com/AlanD20/mvmctl/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/AlanD20/mvmctl/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/AlanD20/mvmctl/releases/tag/v0.2.0
 [0.1.0]: https://github.com/AlanD20/mvmctl/releases/tag/v0.1.0
