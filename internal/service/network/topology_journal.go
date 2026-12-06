@@ -3,6 +3,8 @@ package network
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -250,6 +252,29 @@ func decodeTopologyJournal(raw []byte) (topologyJournalRecord, error) {
 		return topologyJournalRecord{}, networkAuthorityCorruptError("topology journal encoding is not canonical", err)
 	}
 	return record, validateTopologyJournal(record)
+}
+
+// verifyTopologyNetworkBinding compares admitted root records for logical cleanup.
+// The network ID cannot be reused, and reboot replacement preserves its logical configuration.
+// A cross-boot match confers no authority over kernel objects.
+func verifyTopologyNetworkBinding(topology topologyJournalRecord, network networkAuthorityRecord) error {
+	if network.schemaVersion != managedNetworkSchemaVersion || network.configuration == nil ||
+		topology.OwnerUID != network.ownerUID || topology.NetworkID != string(network.networkID) ||
+		topology.Prefix != network.configuration.l3.prefix.value.String() ||
+		topology.Gateway != network.configuration.l3.gateway.value.String() {
+		return networkAuthorityCorruptError("topology network logical authority differs", nil)
+	}
+	if topology.BootID == network.bootID {
+		raw, err := encodeNetworkAuthorityRecord(network)
+		if err != nil {
+			return err
+		}
+		digest := sha256.Sum256(raw)
+		if topology.NetworkDigest != hex.EncodeToString(digest[:]) {
+			return networkAuthorityCorruptError("topology network record digest differs", nil)
+		}
+	}
+	return nil
 }
 
 func validateTopologyJournal(record topologyJournalRecord) error {

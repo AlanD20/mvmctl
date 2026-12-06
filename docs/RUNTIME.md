@@ -48,6 +48,8 @@ resources by identity; a renamed cache, replaced file, stale process, or conflic
 silently adopted. Listing and inspection use bounded root observation to distinguish live VMs from stale recorded
 PIDs. A reboot does not imply the old Firecracker process survived. Cleanup and relaunch must reconcile retained
 records before effectful reuse, and ambiguous state fails closed rather than being guessed away.
+An intervening network sync can update the bridge without invalidating a VM's retained topology. Recovery checks
+the original network identity and verifies current kernel state before cleaning up.
 
 Permanent snapshot locks and volume-source removal receipts live in the root anchor outside the managed cache.
 Snapshot artifacts and temporary raw-volume capture stay on the selected cache filesystem. Typed cache cleanup

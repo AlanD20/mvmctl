@@ -11,9 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A prior-boot network may retain historical cleaned topology evidence, but a live
-// or differently bound journal must keep the network's removal receipt unpublished.
-func TestPriorBootNetworkRemovalRequiresExactCleanedTopology(t *testing.T) {
+func TestPriorBootNetworkRemovalTopologyClaims(t *testing.T) {
 	fixture := newNetworkStoreFixture(t)
 	record := fixture.record
 	record.schemaVersion = managedNetworkSchemaVersion
@@ -23,13 +21,15 @@ func TestPriorBootNetworkRemovalRequiresExactCleanedTopology(t *testing.T) {
 	raw, err := encodeNetworkAuthorityRecord(record)
 	require.NoError(t, err)
 	digest := sha256.Sum256(raw)
-	prior := record
-	tx := managedNetworkTransaction{
-		key:       networkKey{ownerUID: OwnerUID(testOwnerUID), networkID: NetworkID(testNetworkID)},
-		storeRoot: fixture.storeRoot,
-		record:    record,
-		priorBoot: &prior,
-	}
+	// Represent a network rebootstrap after the VM's last boot. On the third boot,
+	// removal sees this replacement, while the VM journal still names the original.
+	rebootstrapped := record
+	rebootstrapped.bootID = "00000000-0000-0000-0000-000000000002"
+	rebootstrapped.managedBridge.ifIndex++
+	rebootstrapped.managedBridge.namespace.inode++
+	foreignOwner := testNetworkAuthorityRecord(t, testOwnerUID+1, testNetworkID, rebootstrapped.bootID)
+	foreignOwner.schemaVersion = managedNetworkSchemaVersion
+	foreignOwner.configuration = record.configuration
 
 	topologyDir := filepath.Join(filepath.Dir(fixture.recordPath), "topologies")
 	require.NoError(t, os.Mkdir(topologyDir, 0700))
@@ -48,12 +48,33 @@ func TestPriorBootNetworkRemovalRequiresExactCleanedTopology(t *testing.T) {
 
 	for _, tc := range []struct {
 		name    string
+		network networkAuthorityRecord
 		change  func(*topologyJournalRecord)
+		removed bool
 		wantErr string
 	}{
-		{name: "exact cleaned history"},
-		{name: "active topology", change: func(r *topologyJournalRecord) { r.Lifecycle = topologyActive },
+		{name: "active topology in an earlier boot", network: rebootstrapped,
+			change:  func(r *topologyJournalRecord) { r.Lifecycle = topologyActive },
 			wantErr: "network absence conflicts"},
+		{name: "different owner in an earlier boot", network: foreignOwner,
+			wantErr: "logical authority differs"},
+		{name: "different prefix in an earlier boot", network: rebootstrapped,
+			change: func(r *topologyJournalRecord) {
+				r.Prefix, r.Gateway, r.GuestIPv4 = "10.44.6.0/24", "10.44.6.1", "10.44.6.2"
+			}, wantErr: "logical authority differs"},
+		{name: "different gateway in an earlier boot", network: rebootstrapped,
+			change:  func(r *topologyJournalRecord) { r.Gateway = "10.44.5.254" },
+			wantErr: "logical authority differs"},
+		{name: "different digest in the same boot", network: rebootstrapped,
+			change:  func(r *topologyJournalRecord) { r.BootID = rebootstrapped.bootID },
+			wantErr: "record digest differs"},
+		{name: "different digest in a removal receipt from the same boot", network: rebootstrapped,
+			change:  func(r *topologyJournalRecord) { r.BootID = rebootstrapped.bootID },
+			removed: true, wantErr: "record digest differs"},
+		{name: "exact cleaned history", network: record},
+		{name: "cleaned history from before the intervening network sync", network: rebootstrapped},
+		{name: "retry after publication of the replacement network removal receipt", network: rebootstrapped,
+			removed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			journal := cleaned
@@ -63,7 +84,14 @@ func TestPriorBootNetworkRemovalRequiresExactCleanedTopology(t *testing.T) {
 			encoded, err := json.Marshal(journal)
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(path, encoded, 0600))
-			err = tx.checkAbsentNetworkTopologyClaims(t.Context(), fixture.uid)
+			tx := managedNetworkTransaction{
+				key:       networkKey{ownerUID: OwnerUID(tc.network.ownerUID), networkID: tc.network.networkID},
+				storeRoot: fixture.storeRoot,
+				record:    tc.network,
+				priorBoot: &tc.network,
+				removed:   tc.removed,
+			}
+			err = tx.requireNoLiveTopologyClaims(t.Context())
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return

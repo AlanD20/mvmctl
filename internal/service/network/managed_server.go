@@ -3,8 +3,6 @@ package network
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -973,8 +971,13 @@ func (tx *managedNetworkTransaction) replacePriorBootRecord(ctx context.Context)
 	// Only exact prior-boot logical intent is replaced after fresh bridge absence and exclusive down-link creation.
 	previous := tx.priorBoot
 	if previous == nil || tx.firewall == nil || previous.bootID == tx.record.bootID ||
-		previous.ownerUID != tx.record.ownerUID || previous.networkID != tx.record.networkID ||
-		previous.configuration.l3 != tx.record.configuration.l3 || previous.configuration.nat != tx.record.configuration.nat {
+		previous.ownerUID != tx.record.ownerUID || previous.networkID != tx.record.networkID {
+		return networkAuthorityCorruptError("prior-boot network replacement authority is incomplete", nil)
+	}
+	oldConfig, newConfig := previous.configuration, tx.record.configuration
+	if oldConfig == nil || newConfig == nil || oldConfig.l3 != newConfig.l3 || oldConfig.nat != newConfig.nat ||
+		oldConfig.uplink.requestedName() != newConfig.uplink.requestedName() ||
+		oldConfig.uplink.gatewayIntent() != newConfig.uplink.gatewayIntent() {
 		return networkAuthorityCorruptError("prior-boot network replacement authority is incomplete", nil)
 	}
 	raw, err := encodeNetworkAuthorityRecord(tx.record)
@@ -1299,13 +1302,6 @@ func (tx *managedNetworkTransaction) requireNoTopologyClaims(ctx context.Context
 	return nil
 }
 
-func (tx *managedNetworkTransaction) checkAbsentNetworkTopologyClaims(
-	ctx context.Context,
-	owner *networkStoreUID,
-) error {
-	return tx.checkNetworkTopologyClaims(ctx, owner, tx.removed || tx.priorBoot != nil)
-}
-
 func (tx *managedNetworkTransaction) checkNetworkTopologyClaims(
 	ctx context.Context,
 	owner *networkStoreUID,
@@ -1365,20 +1361,11 @@ func (tx *managedNetworkTransaction) checkNetworkTopologyClaims(
 		if record.NetworkID != string(tx.key.networkID) {
 			continue
 		}
-		if !allowCleaned || record.OwnerUID != tx.record.ownerUID ||
-			record.Lifecycle != topologyCleaned ||
-			record.Prefix != tx.record.configuration.l3.prefix.value.String() || record.Gateway != tx.record.configuration.l3.gateway.value.String() {
+		if !allowCleaned || record.Lifecycle != topologyCleaned {
 			return networkAuthorityCorruptError("network absence conflicts with root-owned topology authority", nil)
 		}
-		if tx.priorBoot != nil && !tx.removed {
-			raw, err := encodeNetworkAuthorityRecord(tx.record)
-			if err != nil {
-				return err
-			}
-			digest := sha256.Sum256(raw)
-			if record.BootID != tx.record.bootID || record.NetworkDigest != hex.EncodeToString(digest[:]) {
-				return networkAuthorityCorruptError("cleaned topology differs from prior-boot network authority", nil)
-			}
+		if err := verifyTopologyNetworkBinding(record, tx.record); err != nil {
+			return err
 		}
 	}
 	return nil

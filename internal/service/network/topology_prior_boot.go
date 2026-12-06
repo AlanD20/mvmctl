@@ -3,8 +3,6 @@ package network
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/netip"
 
 	"mvmctl/internal/lib/authorityfs"
@@ -135,7 +133,7 @@ func (lease *VMTopologyLease) requirePriorBootTopologyAbsent(ctx context.Context
 }
 
 // lockPriorBootNetwork retains a concrete mutation lock without admitting an old bridge as live.
-// A freshly rebootstrapped root record may replace old physical observations, but not logical L3 identity.
+// The root record may contain physical observations from any intervening boot.
 func lockPriorBootNetwork(
 	ctx context.Context, key networkKey, topology topologyJournalRecord, currentBoot string,
 ) (_ *managedNetworkLease, returnErr error) {
@@ -183,27 +181,20 @@ func lockPriorBootNetwork(
 	if err != nil || !found {
 		return nil, networkAuthorityCorruptError("prior-boot network authority is unavailable", err)
 	}
-	if record.schemaVersion != managedNetworkSchemaVersion || record.configuration == nil ||
-		(record.bootID != topology.BootID && record.bootID != currentBoot) ||
-		record.configuration.l3.prefix.value.String() != topology.Prefix ||
-		record.configuration.l3.gateway.value.String() != topology.Gateway {
-		return nil, networkAuthorityCorruptError("prior-boot network logical authority differs", nil)
-	}
-	if record.bootID == topology.BootID {
-		raw, err := encodeNetworkAuthorityRecord(record)
-		if err != nil {
-			return nil, err
-		}
-		digest := sha256.Sum256(raw)
-		if hex.EncodeToString(digest[:]) != topology.NetworkDigest {
-			return nil, networkAuthorityCorruptError("prior-boot network record digest differs", nil)
-		}
+	if err := verifyTopologyNetworkBinding(topology, record); err != nil {
+		return nil, err
 	}
 	lease.record = record
 	namespace := newNamespaceEffect()
 	lease.host, err = retainHostLinkNamespace(ctx, namespace.deps, namespace.policy)
 	if err != nil {
 		return nil, err
+	}
+	if record.bootID == currentBoot {
+		_, identity, err := lease.host.descriptor()
+		if err != nil || identity != record.managedBridge.namespace {
+			return nil, networkAuthorityCorruptError("managed bridge host namespace changed", err)
+		}
 	}
 	return lease, nil
 }

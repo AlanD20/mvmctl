@@ -75,9 +75,10 @@ func ForgetVMEndpoint(ctx context.Context, hold *authorityfs.TopologyHold, launc
 			network.Release(context.WithoutCancel(ctx)),
 		)
 	}()
-	if network.record.configuration.l3.prefix.value.String() != record.Prefix ||
-		network.record.configuration.l3.gateway.value.String() != record.Gateway {
-		return networkAuthorityCorruptError("endpoint invalidation network logical identity changed", nil)
+	if record.BootID == currentBoot {
+		if err := verifyTopologyNetworkBinding(record, network.record); err != nil {
+			return err
+		}
 	}
 	guest, err := netip.ParseAddr(record.GuestIPv4)
 	if err != nil {
@@ -126,7 +127,12 @@ func ForgetVMEndpoint(ctx context.Context, hold *authorityfs.TopologyHold, launc
 	if err != nil || observedBoot != currentBoot {
 		return networkAuthorityCorruptError("host boot changed before final endpoint invalidation", err)
 	}
-	if err := cleanupFloatingIPVM(ctx, borrowFloatingIPTransaction(network, mutation),
+	floating := borrowFloatingIPTransaction(network, mutation)
+	if network.record.bootID != currentBoot {
+		// Floating IP cleanup may use only independently admitted current kernel identity.
+		floating.priorBoot = &network.record
+	}
+	if err := cleanupFloatingIPVM(ctx, floating,
 		record.VMID, record.BootID, record.LaunchGeneration, record.Topology.TAPExecutionUID); err != nil {
 		return err
 	}
