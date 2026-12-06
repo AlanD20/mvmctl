@@ -375,8 +375,8 @@ func (entry *vmRootfsExportStoreEntry) close(ctx context.Context) error {
 	return result
 }
 
-// The read-only sentinel survives data removal, so the installed CLI can retry
-// root-only parent-sync/tombstone reconciliation without guessing metadata.
+// The read-only sentinel keeps interrupted release discoverable after the bytes
+// disappear. Named release retires it only after sealing copy and source state.
 func (entry *vmRootfsExportStoreEntry) createPresenceMarker(ctx context.Context) (returnErr error) {
 	fd, err := unix.Openat2(
 		entry.uidDirectory,

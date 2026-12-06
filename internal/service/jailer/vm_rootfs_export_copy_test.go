@@ -217,7 +217,7 @@ func TestVMRootfsExportRootConcurrentAllocationIsBusyUntilCandidateRetirement(t 
 	assert.NoError(t, retry.discard(t.Context()))
 }
 
-func TestVMRootfsExportRootSentinelPrecedesNamedBytesAndSurvivesReceiverDeath(t *testing.T) {
+func TestVMRootfsExportRootSentinelSurvivesReceiverDeathUntilRelease(t *testing.T) {
 	dirs, output, leaf := newVMRootfsExportOutputFixture(t)
 	marker := filepath.Dir(leaf) + ".copy"
 	got, err := os.ReadFile(marker)
@@ -230,17 +230,18 @@ func TestVMRootfsExportRootSentinelPrecedesNamedBytesAndSurvivesReceiverDeath(t 
 	assert.Zero(t, anonymous.Nlink)
 	// Receiver death loses the candidate FD, not the durable release authority.
 	require.NoError(t, output.close(t.Context()))
+	assert.FileExists(t, marker)
 	result, err := exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
 		VMRootfsExportReleaseRequest{ImageID: strings.Repeat("c", 64)})
 	require.NoError(t, err)
 	assert.True(t, result.Found)
 	assert.True(t, result.Released)
+	assert.False(t, result.SourceRecoveryPending)
 	_, err = os.Lstat(filepath.Dir(leaf))
 	assert.ErrorIs(t, err, os.ErrNotExist)
-	got, err = os.ReadFile(marker)
-	require.NoError(t, err)
-	assert.Equal(t, strings.Repeat("c", 64), string(got))
-	// The sentinel keeps a supported tombstone retry reachable; it grants no adoption.
+	_, err = os.Lstat(marker)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	// Named release can still replay the root-owned tombstone after the public hint disappears.
 	result, err = exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
 		VMRootfsExportReleaseRequest{ImageID: strings.Repeat("c", 64)})
 	require.NoError(t, err)
@@ -281,6 +282,8 @@ func TestVMRootfsExportRootPublicationReleasePreservesReaderAndSourceIntent(t *t
 	assert.Equal(t, testVMID, released.SourceVMID)
 	_, err = os.Lstat(leaf)
 	assert.ErrorIs(t, err, os.ErrNotExist)
+	marker := filepath.Dir(leaf) + ".copy"
+	assert.FileExists(t, marker)
 	got := make([]byte, len(want))
 	_, err = reader.ReadAt(got, 0)
 	require.NoError(t, err)
@@ -296,6 +299,39 @@ func TestVMRootfsExportRootPublicationReleasePreservesReaderAndSourceIntent(t *t
 	); diff != "" {
 		t.Errorf("release changed source recovery authority (-want +got):\n%s", diff)
 	}
+	intent.Stage = "complete"
+	require.NoError(t, journal.write(t.Context(), intent))
+	released, err = exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
+		VMRootfsExportReleaseRequest{ImageID: result.ImageID})
+	require.NoError(t, err)
+	assert.False(t, released.SourceRecoveryPending)
+	_, err = os.Lstat(marker)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestVMRootfsExportRootReleasePreservesReplacementMarker(t *testing.T) {
+	dirs, output, leaf := newVMRootfsExportOutputFixture(t)
+	marker := filepath.Dir(leaf) + ".copy"
+	require.NoError(t, output.close(t.Context()))
+	// Even a root-owned replacement with the same bytes and mode cannot inherit deletion authority.
+	require.NoError(t, os.Rename(marker, marker+".original"))
+	want := []byte(strings.Repeat("c", 64))
+	require.NoError(t, os.WriteFile(marker, want, 0600))
+	require.NoError(t, os.Chmod(marker, 0440))
+	_, err := exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
+		VMRootfsExportReleaseRequest{ImageID: string(want)})
+	require.Error(t, err)
+	_, err = os.Lstat(filepath.Dir(leaf))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	got, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+	require.NoError(t, os.Rename(marker+".original", marker))
+	_, err = exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
+		VMRootfsExportReleaseRequest{ImageID: string(want)})
+	require.NoError(t, err)
+	_, err = os.Lstat(marker)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestVMRootfsExportRootDuplicateIDAndAncestorReplacementCannotRedirectCleanup(t *testing.T) {
@@ -449,7 +485,7 @@ func TestVMRootfsExportRootFilesystemFailurePublishesNoFallback(t *testing.T) {
 	assert.True(t, result.Found)
 	assert.True(t, result.Released)
 	_, err = os.Lstat(filepath.Dir(leaf) + ".copy")
-	require.NoError(t, err)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestVMRootfsExportRootReleaseRetiresDataWithoutClaimingUnknownSourceRestored(t *testing.T) {
@@ -469,6 +505,7 @@ func TestVMRootfsExportRootReleaseRetiresDataWithoutClaimingUnknownSourceRestore
 	assert.True(t, result.SourceRecoveryPending)
 	_, err = os.Lstat(filepath.Dir(leaf))
 	assert.ErrorIs(t, err, os.ErrNotExist)
+	assert.FileExists(t, filepath.Dir(leaf)+".copy")
 	info, err := os.Stat(path)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0666), info.Mode().Perm(), "copy release must not rewrite source recovery authority")
@@ -516,6 +553,9 @@ func TestVMRootfsExportRootNeverAdoptsUnrecordedDirectory(t *testing.T) {
 			require.NoError(t, unix.Lstat(path, &after), "a later receiver must not guess missing directory identity")
 			assert.Equal(t, before.Ino, after.Ino)
 			assert.Equal(t, before.Dev, after.Dev)
+			if interrupted {
+				assert.FileExists(t, path+".copy")
+			}
 			names, err := os.ReadDir(path)
 			require.NoError(t, err)
 			assert.Empty(t, names, "no output may be published in an unadopted directory")
