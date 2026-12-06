@@ -180,7 +180,7 @@ func (lease *MutationLease) RemoveOwnedVMTrafficGrant(ctx context.Context, polic
 		if existing.ID != policyID {
 			continue
 		}
-		if claim != "" && (existing.ClaimID != claim || (expected != "" && existing.Incarnation != expected)) {
+		if !matchesTrafficPolicyRemoval(existing.ClaimID, existing.Incarnation, claim, expected) {
 			return policyOwnershipConflict()
 		}
 		source, err := state.ownedEndpoint(existing.SourceVMID)
@@ -225,7 +225,7 @@ func (lease *MutationLease) RemoveOwnedNetworkTrafficGrant(
 		if existing.ID != policyID {
 			continue
 		}
-		if claim != "" && (existing.ClaimID != claim || (expected != "" && existing.Incarnation != expected)) {
+		if !matchesTrafficPolicyRemoval(existing.ClaimID, existing.Incarnation, claim, expected) {
 			return policyOwnershipConflict()
 		}
 		if err := state.ownedNetwork(existing.SourceNetworkID); err != nil {

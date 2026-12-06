@@ -40,7 +40,7 @@ func (server *TrafficPolicyServer) ApplyVMHostTrafficPolicy(
 func (server *TrafficPolicyServer) RemoveVMHostTrafficPolicy(
 	ctx context.Context, ownerUID uint32, request VMHostTrafficPolicyRequest,
 ) (_ TrafficPolicyMutationResult, returnErr error) {
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateRemoval(); err != nil {
 		return TrafficPolicyMutationResult{}, err
 	}
 	authority, err := acquireTrafficPolicyAuthority(ctx, ownerUID, []string{request.SourceVMID})
@@ -92,7 +92,7 @@ func (server *TrafficPolicyServer) ApplyNetworkHostTrafficPolicy(
 func (server *TrafficPolicyServer) RemoveNetworkHostTrafficPolicy(
 	ctx context.Context, ownerUID uint32, request NetworkHostTrafficPolicyRequest,
 ) (_ TrafficPolicyMutationResult, returnErr error) {
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateRemoval(); err != nil {
 		return TrafficPolicyMutationResult{}, err
 	}
 	authority, err := acquireTrafficPolicyAuthority(ctx, ownerUID, nil)

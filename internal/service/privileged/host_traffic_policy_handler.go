@@ -90,7 +90,7 @@ func handleRemoveNetworkHostTrafficPolicy(
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, network.NetworkHostTrafficPolicyRemoveAction, err, deps)
 	}
-	if err := request.Body.Validate(); err != nil {
+	if err := request.Body.ValidateRemoval(); err != nil {
 		return deliverOperationError(ctx, endpoint, network.NetworkHostTrafficPolicyRemoveAction, err, deps)
 	}
 	if err := requireRequestEOF(ctx, reader); err != nil {
@@ -123,7 +123,7 @@ func handleRemoveVMHostTrafficPolicy(
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, network.VMHostTrafficPolicyRemoveAction, err, deps)
 	}
-	if err := request.Body.Validate(); err != nil {
+	if err := request.Body.ValidateRemoval(); err != nil {
 		return deliverOperationError(ctx, endpoint, network.VMHostTrafficPolicyRemoveAction, err, deps)
 	}
 	if err := requireRequestEOF(ctx, reader); err != nil {

@@ -161,7 +161,6 @@ func (op *Operation) NetworkToVMTrafficPolicyRemove(
 	if err != nil {
 		return err
 	}
-	ids := make([]string, 0, len(intents))
 	for _, intent := range intents {
 		request := networkTrafficPolicyRequest(intent)
 		if request.PolicyID() != intent.ID {
@@ -171,16 +170,18 @@ func (op *Operation) NetworkToVMTrafficPolicyRemove(
 				errs.WithEntity(intent.ID),
 			)
 		}
+		if err := requireTrafficPolicyIncarnation(intent.ID, request.Incarnation); err != nil {
+			return err
+		}
 		if _, err := op.trafficPolicyClient.RemoveNetworkTrafficPolicy(ctx, request); err != nil {
 			return err
 		}
-		ids = append(ids, intent.ID)
-	}
-	if err := op.Services.TrafficPolicy.RemoveNetworkToVM(ctx, ids); err != nil {
-		return trafficPolicyProjectionError("", true, err)
-	}
-	for _, id := range ids {
-		op.AuditLog.LogOperation("policy.traffic.network.remove", map[string]any{"id": id}, "")
+		if err := op.Repos.TrafficPolicy.DeleteOwnedNetworkToVM(
+			ctx, intent.ID, request.ClaimID, request.Incarnation,
+		); err != nil {
+			return trafficPolicyProjectionError(intent.ID, true, err)
+		}
+		op.AuditLog.LogOperation("policy.traffic.network.remove", map[string]any{"id": intent.ID}, "")
 	}
 	return nil
 }
@@ -191,7 +192,6 @@ func (op *Operation) VMToVMTrafficPolicyRemove(ctx context.Context, input inputs
 	if err != nil {
 		return err
 	}
-	ids := make([]string, 0, len(intents))
 	for _, intent := range intents {
 		request := vmTrafficPolicyRequest(intent)
 		if request.PolicyID() != intent.ID {
@@ -201,16 +201,18 @@ func (op *Operation) VMToVMTrafficPolicyRemove(ctx context.Context, input inputs
 				errs.WithEntity(intent.ID),
 			)
 		}
+		if err := requireTrafficPolicyIncarnation(intent.ID, request.Incarnation); err != nil {
+			return err
+		}
 		if _, err := op.trafficPolicyClient.RemoveVMTrafficPolicy(ctx, request); err != nil {
 			return err
 		}
-		ids = append(ids, intent.ID)
-	}
-	if err := op.Services.TrafficPolicy.RemoveVMToVM(ctx, ids); err != nil {
-		return trafficPolicyProjectionError("", true, err)
-	}
-	for _, id := range ids {
-		op.AuditLog.LogOperation("policy.traffic.vm.remove", map[string]any{"id": id}, "")
+		if err := op.Repos.TrafficPolicy.DeleteOwnedVMToVM(
+			ctx, intent.ID, request.ClaimID, request.Incarnation,
+		); err != nil {
+			return trafficPolicyProjectionError(intent.ID, true, err)
+		}
+		op.AuditLog.LogOperation("policy.traffic.vm.remove", map[string]any{"id": intent.ID}, "")
 	}
 	return nil
 }
@@ -219,6 +221,8 @@ func networkTrafficPolicyRequest(
 	intent *model.NetworkToVMTrafficAllowIntent,
 ) networkservice.NetworkTrafficPolicyRequest {
 	return networkservice.NetworkTrafficPolicyRequest{
+		ClaimID:         intent.ClaimID,
+		Incarnation:     intent.Incarnation,
 		SourceNetworkID: intent.SourceNetworkID,
 		DestinationVMID: intent.DestinationVMID,
 		Protocol:        intent.Protocol,
@@ -229,12 +233,25 @@ func networkTrafficPolicyRequest(
 
 func vmTrafficPolicyRequest(intent *model.VMToVMTrafficAllowIntent) networkservice.VMTrafficPolicyRequest {
 	return networkservice.VMTrafficPolicyRequest{
+		ClaimID:         intent.ClaimID,
+		Incarnation:     intent.Incarnation,
 		SourceVMID:      intent.SourceVMID,
 		DestinationVMID: intent.DestinationVMID,
 		Protocol:        intent.Protocol,
 		PortStart:       uint16(intent.DestinationPortStart),
 		PortEnd:         uint16(intent.DestinationPortEnd),
 	}
+}
+
+func requireTrafficPolicyIncarnation(id, incarnation string) error {
+	if incarnation == "" {
+		return errs.New(
+			errs.CodePolicyRemoveFailed,
+			"local traffic policy projection lacks a root incarnation",
+			errs.WithEntity(id),
+		)
+	}
+	return nil
 }
 
 func trafficPolicyProjectionError(id string, revoked bool, cause error) error {
