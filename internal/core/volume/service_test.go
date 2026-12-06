@@ -2,7 +2,6 @@ package volume_test
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,7 +12,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/core/volume"
-	"mvmctl/internal/infra/ptr"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/testutil"
 	"mvmctl/pkg/errs"
@@ -226,133 +224,4 @@ func TestService_ResizeDisk_ContextCancellation(t *testing.T) {
 	require.NoError(t, repoErr)
 	require.NotNil(t, fromRepo)
 	assert.Equal(t, int64(1_048_576), fromRepo.SizeBytes)
-}
-
-// --- Service.SetVolumesState ---
-// Rationale: Tests state transitions for volume collections, including
-// validation that vm_id is required when attaching, empty lists are a no-op,
-// and attached volumes are properly detached when transitioning to available.
-
-func TestService_SetVolumesState(t *testing.T) {
-	ctx := context.Background()
-
-	// --- attached_without_vm_id_returns_error ---
-	// Rationale: The service must reject VolumeStatusAttached when vmID is nil.
-	t.Run("attached_without_vm_id_returns_error", func(t *testing.T) {
-		repo := testutil.NewVolumeRepo()
-		svc := volume.NewService(repo)
-
-		vol := &model.VolumeItem{
-			ID:     "vol-001",
-			Name:   "test-vol",
-			Status: model.VolumeStatusAvailable,
-		}
-		require.NoError(t, repo.Upsert(ctx, vol))
-
-		err := svc.SetVolumesState(ctx, []*model.VolumeItem{vol}, model.VolumeStatusAttached, nil)
-
-		require.Error(t, err)
-		var de *errs.DomainError
-		require.True(t, errors.As(err, &de))
-		assert.Equal(t, errs.CodeValidationFailed, de.Code)
-		return
-	})
-
-	// --- empty_volumes_list_returns_nil ---
-	// Rationale: An empty volume list is a no-op and must return nil.
-	t.Run("empty_volumes_list_returns_nil", func(t *testing.T) {
-		repo := testutil.NewVolumeRepo()
-		svc := volume.NewService(repo)
-
-		err := svc.SetVolumesState(ctx, []*model.VolumeItem{}, model.VolumeStatusAttached, ptr.Ptr("vm-01"))
-		require.NoError(t, err)
-	})
-
-	// --- attached_volume_transition_to_available ---
-	// Rationale: Attached volumes should be detached (status→available, vmID→nil)
-	// when SetVolumesState is called with VolumeStatusAvailable. Already-available
-	// volumes should be skipped.
-	t.Run("attached_volume_transition_to_available", func(t *testing.T) {
-		repo := testutil.NewVolumeRepo()
-		svc := volume.NewService(repo)
-
-		attachedVol := &model.VolumeItem{
-			ID:        "vol-attached",
-			Name:      "attached-vol",
-			Status:    model.VolumeStatusAttached,
-			VMID:      ptr.Ptr("vm-42"),
-			SizeBytes: 1024,
-			CreatedAt: "2025-01-01T00:00:00Z",
-		}
-		availableVol := &model.VolumeItem{
-			ID:        "vol-available",
-			Name:      "available-vol",
-			Status:    model.VolumeStatusAvailable,
-			SizeBytes: 2048,
-			CreatedAt: "2025-01-01T00:00:00Z",
-		}
-		require.NoError(t, repo.Upsert(ctx, attachedVol))
-		require.NoError(t, repo.Upsert(ctx, availableVol))
-
-		err := svc.SetVolumesState(
-			ctx,
-			[]*model.VolumeItem{attachedVol, availableVol},
-			model.VolumeStatusAvailable,
-			nil,
-		)
-		require.NoError(t, err)
-
-		// Primary assertion: attached volume is now available
-		fromRepo1, repoErr := repo.Get(ctx, attachedVol.ID)
-		require.NoError(t, repoErr)
-		require.NotNil(t, fromRepo1)
-		assert.Equal(t, model.VolumeStatusAvailable, fromRepo1.Status)
-		assert.Nil(t, fromRepo1.VMID)
-
-		// Primary assertion: available volume remains unchanged
-		fromRepo2, repoErr := repo.Get(ctx, availableVol.ID)
-		require.NoError(t, repoErr)
-		require.NotNil(t, fromRepo2)
-		assert.Equal(t, model.VolumeStatusAvailable, fromRepo2.Status)
-		assert.Nil(t, fromRepo2.VMID)
-		assert.Equal(t, int64(2048), fromRepo2.SizeBytes)
-	})
-
-	// --- context_cancellation_during_attach ---
-	// Rationale: When the context is cancelled, Controller.Attach/Detach should
-	// fail on repo.Upsert. SetVolumesState fire-and-forgets individual errors
-	// (logs a warning) and returns nil. The volumes should remain unchanged.
-	t.Run("context_cancellation_during_attach", func(t *testing.T) {
-		baseRepo := testutil.NewVolumeRepo()
-		testRepo := &repoWrapper{
-			Repository: baseRepo,
-			checkCtx:   true,
-		}
-
-		svc := volume.NewService(testRepo)
-
-		vol := &model.VolumeItem{
-			ID:        "vol-cancel-attach",
-			Name:      "cancel-attach",
-			Status:    model.VolumeStatusAvailable,
-			SizeBytes: 1024,
-			CreatedAt: "2025-01-01T00:00:00Z",
-		}
-		require.NoError(t, baseRepo.Upsert(ctx, vol))
-
-		cancelledCtx, cancel := context.WithCancel(ctx)
-		cancel()
-
-		err := svc.SetVolumesState(cancelledCtx, []*model.VolumeItem{vol}, model.VolumeStatusAttached, ptr.Ptr("vm-99"))
-
-		// SetVolumesState fire-and-forgets individual controller errors — returns nil
-		require.NoError(t, err)
-
-		// Volume state should be unchanged (Upsert was blocked by context cancellation)
-		fromRepo, repoErr := baseRepo.Get(ctx, vol.ID)
-		require.NoError(t, repoErr)
-		require.NotNil(t, fromRepo)
-		assert.Equal(t, model.VolumeStatusAvailable, fromRepo.Status)
-		assert.Nil(t, fromRepo.VMID)
-	})
 }

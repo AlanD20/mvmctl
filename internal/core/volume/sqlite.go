@@ -91,15 +91,6 @@ func (r *sqliteRepo) UpdateSize(ctx context.Context, id string, size int64) erro
 	return requireVolumeUpdate(result, err, id)
 }
 
-func (r *sqliteRepo) UpdateOwner(
-	ctx context.Context, id string, expected *string, owner *string, status model.VolumeStatus,
-) error {
-	result, err := r.db.ExecContext(ctx, `UPDATE volumes SET status = ?, vm_id = ?, updated_at = CURRENT_TIMESTAMP
-		WHERE id = ? AND vm_id IS ? AND NOT EXISTS (SELECT 1 FROM volume_removals WHERE volume_id = volumes.id)`,
-		status, owner, id, expected)
-	return requireVolumeUpdate(result, err, id)
-}
-
 func requireVolumeUpdate(result sql.Result, err error, id string) error {
 	if err != nil {
 		return errs.WrapMsg(errs.CodeDatabaseError, "update exact volume", err)
