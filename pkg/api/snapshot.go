@@ -2,13 +2,11 @@ package api
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"mvmctl/internal/core/vm"
 	"mvmctl/internal/infra"
@@ -334,17 +332,6 @@ func (op *Operation) SnapshotRestore(
 	return []*model.VMItem{item}, nil
 }
 
-// validateManagedSnapshotID admits an exact identity for typed root snapshot operations.
-func validateManagedSnapshotID(snapshotID string) error {
-	if len(snapshotID) != 64 || snapshotID != strings.ToLower(snapshotID) {
-		return fmt.Errorf("invalid snapshot identity")
-	}
-	if _, err := hex.DecodeString(snapshotID); err != nil {
-		return fmt.Errorf("invalid snapshot identity: %w", err)
-	}
-	return nil
-}
-
 // --- SnapshotList ---
 
 // SnapshotList returns all snapshots.
@@ -374,7 +361,7 @@ func (op *Operation) SnapshotInspect(
 		if len(input.Identifiers) != 1 {
 			return nil, err
 		}
-		if identityErr := validateManagedSnapshotID(input.Identifiers[0]); identityErr != nil {
+		if identityErr := inputs.ValidateManagedSnapshotID(input.Identifiers[0]); identityErr != nil {
 			return nil, err
 		}
 		projection, rootErr := jailersvc.NewVMSnapshotClient().Inspect(ctx, jailersvc.VMSnapshotRequest{
@@ -419,39 +406,18 @@ func (op *Operation) SnapshotInspect(
 
 // --- SnapshotRemove ---
 
-// SnapshotRemove removes one or more snapshots.
-// Uses input.Resolve to resolve identifiers (name or ID prefix), then processes
-// each resolved snapshot. Returns a BatchResult (matches VMRemove pattern).
+// SnapshotRemove resolves the complete scope before removing any protected snapshot.
 func (op *Operation) SnapshotRemove(ctx context.Context, input inputs.SnapshotInput) *errs.BatchResult {
-	snapshots, resolveErr := input.Resolve(ctx, op.Repos.Snapshot)
-	// Canonical IDs remain removable after root publication or staging succeeded but
-	// local bookkeeping failed. Root still authenticates the exact protected entry.
-	for _, identifier := range input.Identifiers {
-		if err := validateManagedSnapshotID(identifier); err != nil {
-			continue
-		}
-		found := false
-		for _, snapshot := range snapshots {
-			if snapshot.ID == identifier {
-				found = true
-				break
-			}
-		}
-		if !found {
-			snapshots = append(snapshots, &model.SnapshotItem{ID: identifier, Name: identifier})
-		}
-	}
-
-	results := make([]errs.OperationResult, 0, len(input.Identifiers))
-
-	// Report unresolvable identifiers as batch errors
-	if resolveErr != nil && len(snapshots) == 0 {
+	snapshots, err := input.ResolveForRemove(ctx, op.Repos.Snapshot)
+	if err != nil {
 		return &errs.BatchResult{
 			Items: []errs.OperationResult{
-				{Status: "error", Code: string(errs.CodeSnapshotRemoveFailed), Message: resolveErr.Error()},
+				{Status: "error", Code: string(errs.CodeSnapshotRemoveFailed), Message: err.Error()},
 			},
 		}
 	}
+
+	results := make([]errs.OperationResult, 0, len(snapshots))
 
 	for _, snap := range snapshots {
 		if _, err := jailersvc.NewVMSnapshotClient().Remove(ctx, jailersvc.VMSnapshotRequest{

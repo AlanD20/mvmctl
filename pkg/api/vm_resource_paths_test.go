@@ -198,7 +198,10 @@ func TestLoadedRelaunchStateProducesJailedVsockConfig(t *testing.T) {
 
 // Root fallback operations require a canonical identity rather than a caller path.
 func TestValidateManagedSnapshotID(t *testing.T) {
-	require.NoError(t, validateManagedSnapshotID("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+	require.NoError(
+		t,
+		inputs.ValidateManagedSnapshotID("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+	)
 }
 
 func TestValidateManagedSnapshotIDRejectsInvalidIdentity(t *testing.T) {
@@ -207,7 +210,7 @@ func TestValidateManagedSnapshotIDRejectsInvalidIdentity(t *testing.T) {
 		"uppercase hex":  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := validateManagedSnapshotID(snapshotID)
+			err := inputs.ValidateManagedSnapshotID(snapshotID)
 			require.ErrorContains(t, err, "invalid snapshot identity")
 		})
 	}

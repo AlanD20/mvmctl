@@ -116,18 +116,27 @@ func (server *VMSnapshotServer) Remove(
 		return VMSnapshotRemoveResult{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.Release(context.WithoutCancel(ctx))) }()
-	entry, err := lockSnapshotStoreEntry(ctx, store, request.SnapshotID, false)
-	if errors.Is(err, unix.ENOENT) {
-		return VMSnapshotRemoveResult{SnapshotID: request.SnapshotID, Removed: true}, nil
-	}
-	if err != nil {
-		return VMSnapshotRemoveResult{}, err
-	}
-	defer func() { returnErr = errors.Join(returnErr, entry.Release(context.WithoutCancel(ctx))) }()
-	if err := entry.remove(ctx); err != nil {
+	if err := removeSnapshotFromStore(ctx, store, request.SnapshotID); err != nil {
 		return VMSnapshotRemoveResult{}, err
 	}
 	return VMSnapshotRemoveResult{SnapshotID: request.SnapshotID, Removed: true}, nil
+}
+
+func removeSnapshotFromStore(
+	ctx context.Context,
+	store *protectedSnapshotStoreLease,
+	snapshotID string,
+) (returnErr error) {
+	entry, err := lockSnapshotStoreEntry(ctx, store, snapshotID, false)
+	if errors.Is(err, unix.ENOENT) {
+		// An earlier removal can leave the entry absent after its parent sync failed.
+		return unix.Fsync(store.fd)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { returnErr = errors.Join(returnErr, entry.Release(context.WithoutCancel(ctx))) }()
+	return entry.remove(ctx)
 }
 
 func (record snapshotCaptureRecord) projection(paused bool) model.SnapshotCaptureResult {
