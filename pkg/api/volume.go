@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"time"
 
 	"mvmctl/internal/core/vm"
@@ -173,58 +172,58 @@ func (op *Operation) removeVolume(
 	observe func(context.Context, []*model.VMItem, bool) error,
 	removeBacking func(context.Context, string) error,
 ) error {
-	references, err := op.Repos.VM.FindByVolumeID(ctx, vol.ID)
-	if err != nil {
-		return errs.WrapMsg(errs.CodeDatabaseError, "read configured volume references", err)
-	}
-	hasOwner := vol.VMID != nil && *vol.VMID != ""
-	if !force && (len(references) > 0 || hasOwner) {
-		return errs.New(errs.CodeVolumeError,
-			"volume is attached to a VM. Stop the referencing VMs and retry with --force",
-			errs.WithClass(errs.ClassConflict))
-	}
-
-	referenceIDs := make([]string, 0, len(references))
-	for _, item := range references {
-		referenceIDs = append(referenceIDs, item.ID)
-	}
-	slices.Sort(referenceIDs)
-	if hasOwner && !slices.Contains(referenceIDs, *vol.VMID) {
-		// The writable-volume marker can survive an interrupted attachment projection.
-		owner, err := op.Repos.VM.Get(ctx, *vol.VMID)
-		if err != nil {
-			return errs.WrapMsg(errs.CodeDatabaseError, "read recorded volume owner", err)
-		}
-		if owner == nil {
-			return errs.New(errs.CodeVolumeError, "recorded volume owner is missing",
-				errs.WithClass(errs.ClassConflict))
-		}
-		references = append(references, owner)
-	}
-	if len(references) > 0 {
-		if err := observe(ctx, references, false); err != nil {
-			return errs.WrapMsg(errs.CodeVolumeError, "observe the runtime of referencing VMs", err)
-		}
-		for _, item := range references {
-			if item.Status != model.VMStatusStopped {
+	var rootDispatched, rootAcknowledged bool
+	err := op.Repos.Volume.RemoveConfiguredVolume(ctx, vol.ID,
+		func(ctx context.Context, current *model.VolumeItem, references []*model.VMItem, pending bool) error {
+			hasOwner := current.VMID != nil && *current.VMID != ""
+			if !force && (len(references) > 0 || hasOwner) {
 				return errs.New(errs.CodeVolumeError,
-					fmt.Sprintf("referencing VM '%s' must be stopped before removing the volume", item.Name),
+					"volume is attached to a VM. Stop the referencing VMs and retry with --force",
 					errs.WithClass(errs.ClassConflict))
 			}
-		}
-	}
-
-	if err := removeBacking(ctx, vol.ID); err != nil {
-		return err
-	}
-	if err := op.Repos.Volume.RemoveProjection(ctx, vol.ID, vol.VMID, referenceIDs); err != nil {
+			if hasOwner {
+				ownerObserved := false
+				for _, item := range references {
+					ownerObserved = ownerObserved || item.ID == *current.VMID
+				}
+				if !ownerObserved && !pending {
+					return errs.New(errs.CodeVolumeError, "recorded volume owner is missing",
+						errs.WithClass(errs.ClassConflict))
+				}
+			}
+			if len(references) > 0 {
+				if err := observe(ctx, references, false); err != nil {
+					return errs.WrapMsg(errs.CodeVolumeError, "observe the runtime of referencing VMs", err)
+				}
+				for _, item := range references {
+					if item.Status != model.VMStatusStopped {
+						return errs.New(errs.CodeVolumeError,
+							fmt.Sprintf("referencing VM '%s' must be stopped before removing the volume", item.Name),
+							errs.WithClass(errs.ClassConflict))
+					}
+				}
+			}
+			return nil
+		}, func(ctx context.Context, id string) error {
+			rootDispatched = true
+			if err := removeBacking(ctx, id); err != nil {
+				return err
+			}
+			rootAcknowledged = true
+			return nil
+		})
+	if err != nil && rootAcknowledged {
 		return errs.WrapMsg(errs.CodeDatabaseError,
 			"volume backing was removed. Retry the same removal to update the volume and VM records", err,
 			errs.WithClass(errs.ClassRetryable), errs.WithEntity(vol.ID), errs.WithDetails(map[string]any{
 				"backing_removed": true, "projection_failed": true,
 			}))
 	}
-	return nil
+	if err != nil && rootDispatched {
+		return errs.WrapMsg(errs.CodeVolumeError, "volume removal is pending. Retry removal for the same volume", err,
+			errs.WithClass(errs.ClassRetryable), errs.WithEntity(vol.ID))
+	}
+	return err
 }
 
 // VolumeInspect returns detailed volume info as a raw dictionary.
@@ -344,6 +343,9 @@ func (op *Operation) VolumeAttach(
 		return err
 	}
 	vol := volumes[0]
+	if err := op.Repos.Volume.RequireNoPendingRemoval(ctx, vol.ID); err != nil {
+		return err
+	}
 	alreadyAttachedHere := vol.Status == model.VolumeStatusAttached && vol.VMID != nil && *vol.VMID == vmItem.ID
 	if vol.Status == model.VolumeStatusAttached && !alreadyAttachedHere {
 		return errs.New(
@@ -403,7 +405,7 @@ func (op *Operation) VolumeAttach(
 			}
 		}
 	}
-	if err := op.attachVolumeToVM(ctx, vmItem, vol, controller, guest, guestErr); err != nil {
+	if err := op.attachVolumeToVM(ctx, vmItem, vol, controller, guest, guestErr, op.admitVolumeBacking); err != nil {
 		return err
 	}
 	op.AuditLog.LogOperation("vm.attach_volume", map[string]any{
@@ -425,9 +427,10 @@ type pciVolumeReadinessClient interface {
 func (op *Operation) attachVolumeToVM(
 	ctx context.Context, vmItem *model.VMItem, vol *model.VolumeItem,
 	controller volumeAttachmentController, guest pciVolumeReadinessClient, guestErr error,
+	admit func(context.Context, *model.VolumeItem) error,
 ) error {
 	if vmItem.Status != model.VMStatusRunning && vmItem.Status != model.VMStatusPaused {
-		return op.projectVolumeAttachment(ctx, vmItem, vol)
+		return op.Repos.Volume.AttachConfiguredVolumes(ctx, vmItem.ID, []string{vol.ID}, admit)
 	}
 	result, attachErr := controller.AttachManagedVolume(ctx, op.CacheDir, vol)
 	if attachErr != nil {
@@ -450,7 +453,7 @@ func (op *Operation) attachVolumeToVM(
 			}))
 	}
 	// Root completion is retained even if projection, guest discovery, or the caller's context fails.
-	if err := op.projectVolumeAttachment(ctx, vmItem, vol); err != nil {
+	if err := op.Repos.Volume.AttachConfiguredVolumes(ctx, vmItem.ID, []string{vol.ID}, admit); err != nil {
 		return errs.WrapMsg(errs.CodeDatabaseError,
 			"VMM volume is attached but local projection failed; retry the same attach", errors.Join(attachErr, err),
 			errs.WithEntity(vol.ID), errs.WithDetails(map[string]any{
@@ -509,34 +512,9 @@ func volumeAttachPending(vmID, volumeID, message string, cause error, deferred b
 		}))
 }
 
-func (op *Operation) projectVolumeAttachment(ctx context.Context, vmItem *model.VMItem, vol *model.VolumeItem) error {
-	volController := volume.NewController(vol, op.Repos.Volume)
-	if err := volController.Attach(ctx, vmItem.ID); err != nil {
-		slog.Warn("failed to attach volume to VM", "vm", vmItem.Name, "volume", vol.Name, "error", err)
-		return err
-	}
-	// Update VM's volume_ids
-	var vmVolumeIDs []string
-	if len(vmItem.VolumeIDs) > 0 {
-		vmVolumeIDs = append([]string(nil), vmItem.VolumeIDs...)
-	}
-	found := false
-	for _, id := range vmVolumeIDs {
-		if id == vol.ID {
-			found = true
-			break
-		}
-	}
-	if !found {
-		vmVolumeIDs = append(vmVolumeIDs, vol.ID)
-	}
-	updated := *vmItem
-	updated.VolumeIDs = vmVolumeIDs
-	if err := op.Repos.VM.Upsert(ctx, &updated); err != nil {
-		slog.Warn("failed to update VM volume IDs", "vm", vmItem.Name, "error", err)
-		return err
-	}
-	return nil
+func (op *Operation) admitVolumeBacking(ctx context.Context, current *model.VolumeItem) error {
+	_, err := op.Services.Volume.InspectDisk(ctx, current)
+	return err
 }
 
 // VolumeDetach detaches a volume from a VM.
@@ -560,6 +538,9 @@ func (op *Operation) VolumeDetach(
 		return errs.NotFound(errs.CodeVolumeNotFound, "Expected exactly one volume identifier")
 	}
 	vol := volumes[0]
+	if err := op.Repos.Volume.RequireNoPendingRemoval(ctx, vol.ID); err != nil {
+		return err
+	}
 	if vol.VMID != nil && *vol.VMID != vmItem.ID {
 		return errs.New(errs.CodeValidationFailed, "volume belongs to a different VM")
 	}
@@ -617,26 +598,8 @@ func (op *Operation) VolumeDetach(
 			return err
 		}
 	}
-	// VolumeController.Detach
-	volController := volume.NewController(vol, op.Repos.Volume)
-	if err := volController.Detach(ctx); err != nil {
+	if err := op.Repos.Volume.DetachConfiguredVolume(ctx, vmItem.ID, vol.ID); err != nil {
 		slog.Warn("failed to detach volume from VM", "vm", vmItem.Name, "volume", vol.Name, "error", err)
-		return err
-	}
-	// Update VM's volume_ids
-	var vmVolumeIDs []string
-	if len(vmItem.VolumeIDs) > 0 {
-		vmVolumeIDs = vmItem.VolumeIDs
-	}
-	newIDs := make([]string, 0, len(vmVolumeIDs))
-	for _, id := range vmVolumeIDs {
-		if id != vol.ID {
-			newIDs = append(newIDs, id)
-		}
-	}
-	vmItem.VolumeIDs = newIDs
-	if err := op.Repos.VM.Upsert(ctx, vmItem); err != nil {
-		slog.Warn("failed to update VM volume IDs", "vm", vmItem.Name, "error", err)
 		return err
 	}
 	op.AuditLog.LogOperation("vm.detach_volume", map[string]any{

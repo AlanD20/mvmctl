@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 // Controller manages volume operations for a specific volume instance.
@@ -23,24 +24,15 @@ func (c *Controller) Attach(ctx context.Context, vmID string) error {
 	if c.volume.IsShareable && c.volume.IsReadOnly {
 		return nil
 	}
-	updated := &model.VolumeItem{
-		ID:          c.volume.ID,
-		Name:        c.volume.Name,
-		SizeBytes:   c.volume.SizeBytes,
-		Format:      c.volume.Format,
-		Path:        c.volume.Path,
-		Status:      model.VolumeStatusAttached,
-		VMID:        &vmID,
-		CreatedAt:   c.volume.CreatedAt,
-		UpdatedAt:   c.volume.UpdatedAt,
-		IsReadOnly:  c.volume.IsReadOnly,
-		IsShareable: c.volume.IsShareable,
-		CacheType:   c.volume.CacheType,
+	if c.volume.VMID != nil && *c.volume.VMID != vmID {
+		return errs.New(errs.CodeVolumeError, "volume belongs to a different VM", errs.WithClass(errs.ClassConflict))
 	}
-	if err := c.repo.Upsert(ctx, updated); err != nil {
+	if err := c.repo.UpdateOwner(ctx, c.volume.ID, c.volume.VMID, &vmID, model.VolumeStatusAttached); err != nil {
 		return err
 	}
-	c.volume = updated
+	updated := *c.volume
+	updated.Status, updated.VMID = model.VolumeStatusAttached, &vmID
+	c.volume = &updated
 	return nil
 }
 
@@ -50,23 +42,11 @@ func (c *Controller) Detach(ctx context.Context) error {
 	if c.volume.IsShareable && c.volume.IsReadOnly {
 		return nil
 	}
-	updated := &model.VolumeItem{
-		ID:          c.volume.ID,
-		Name:        c.volume.Name,
-		SizeBytes:   c.volume.SizeBytes,
-		Format:      c.volume.Format,
-		Path:        c.volume.Path,
-		Status:      model.VolumeStatusAvailable,
-		VMID:        nil,
-		CreatedAt:   c.volume.CreatedAt,
-		UpdatedAt:   c.volume.UpdatedAt,
-		IsReadOnly:  c.volume.IsReadOnly,
-		IsShareable: c.volume.IsShareable,
-		CacheType:   c.volume.CacheType,
-	}
-	if err := c.repo.Upsert(ctx, updated); err != nil {
+	if err := c.repo.UpdateOwner(ctx, c.volume.ID, c.volume.VMID, nil, model.VolumeStatusAvailable); err != nil {
 		return err
 	}
-	c.volume = updated
+	updated := *c.volume
+	updated.Status, updated.VMID = model.VolumeStatusAvailable, nil
+	c.volume = &updated
 	return nil
 }

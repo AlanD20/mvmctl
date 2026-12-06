@@ -99,6 +99,11 @@ CREATE TABLE volumes (
 CREATE INDEX idx_volumes_vm ON volumes(vm_id);
 CREATE INDEX idx_volumes_name ON volumes(name);
 
+-- VOLUME REMOVALS: Keep publications fenced through an uncertain root outcome.
+CREATE TABLE volume_removals (
+    volume_id TEXT NOT NULL PRIMARY KEY REFERENCES volumes(id) ON DELETE RESTRICT
+);
+
 -- NETWORKS: Named network definitions
 CREATE TABLE networks (
     id TEXT PRIMARY KEY,

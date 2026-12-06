@@ -272,10 +272,10 @@ func (op *Operation) SnapshotRestore(
 	if projection.CloudInit {
 		item.CloudInitMode = string(model.CloudInitModeISO)
 	}
-	vmRecordAttempted = true
-	if err := op.Repos.VM.Upsert(ctx, item); err != nil {
+	if err := op.Repos.VM.Create(ctx, item); err != nil {
 		return nil, err
 	}
+	vmRecordAttempted = true
 	if projection.VsockCID != nil && snapshot.ExtraConfig != nil &&
 		snapshot.ExtraConfig.VsockCID == int(*projection.VsockCID) {
 		vsockRecordAttempted = true
@@ -307,7 +307,7 @@ func (op *Operation) SnapshotRestore(
 			"restore outcome requires inspection of VM "+vmID, err)
 	}
 	for _, volume := range restored.Volumes {
-		if err := op.Repos.Volume.Upsert(
+		if err := op.Repos.Volume.Create(
 			ctx,
 			&model.VolumeItem{
 				ID:   volume.ID,
