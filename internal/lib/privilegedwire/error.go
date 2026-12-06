@@ -65,19 +65,18 @@ func normalizeErrorDetails(details map[string]any) map[string]json.RawMessage {
 	if len(details) == 0 {
 		return map[string]json.RawMessage{}
 	}
-	_, includeFlag := details[omittedDetailsKey]
+	includeFlag := false
 	candidates := make([]string, 0, maxErrorDetailCount)
 	validDetailCount := 0
 	for key, value := range details {
-		if key == omittedDetailsKey {
-			continue
-		}
 		if !validErrorDetail(key, value) {
 			includeFlag = true
 			continue
 		}
 		validDetailCount++
-		candidates = retainErrorDetailCandidate(candidates, key)
+		var conflict bool
+		candidates, conflict = retainErrorDetailCandidate(candidates, key)
+		includeFlag = includeFlag || conflict
 	}
 	if validDetailCount > maxErrorDetailCount {
 		includeFlag = true
@@ -91,8 +90,8 @@ func normalizeErrorDetails(details map[string]any) map[string]json.RawMessage {
 	}
 	result := make(map[string]json.RawMessage, maxErrorDetailCount)
 	for _, key := range candidates {
-		encoded, ok := encodeErrorDetail(key, details[key])
-		if !ok {
+		encoded, err := json.Marshal(details[key])
+		if err != nil {
 			includeFlag = true
 			continue
 		}
@@ -104,38 +103,67 @@ func normalizeErrorDetails(details map[string]any) map[string]json.RawMessage {
 	return result
 }
 
-func retainErrorDetailCandidate(candidates []string, key string) []string {
+func retainErrorDetailCandidate(candidates []string, key string) ([]string, bool) {
+	conflict := false
+	for index, candidate := range candidates {
+		if !strings.EqualFold(candidate, key) {
+			continue
+		}
+		// Keep the lexically first admissible spelling independently of map iteration order.
+		if candidate < key {
+			return candidates, true
+		}
+		candidates = append(candidates[:index], candidates[index+1:]...)
+		conflict = true
+		break
+	}
 	index := sort.SearchStrings(candidates, key)
 	if len(candidates) < maxErrorDetailCount {
 		candidates = append(candidates, "")
 		copy(candidates[index+1:], candidates[index:len(candidates)-1])
 		candidates[index] = key
-		return candidates
+		return candidates, conflict
 	}
 	if index == maxErrorDetailCount {
-		return candidates
+		return candidates, conflict
 	}
 	copy(candidates[index+1:], candidates[index:len(candidates)-1])
 	candidates[index] = key
-	return candidates
+	return candidates, conflict
 }
 
-func encodeErrorDetail(key string, value any) (json.RawMessage, bool) {
-	if key == omittedDetailsKey {
-		flag, ok := value.(bool)
-		if !ok || !flag {
-			return nil, false
+func fitErrorDetails(details map[string]json.RawMessage, excessBytes int) {
+	available := -excessBytes
+	keys := make([]string, 0, len(details))
+	for key, value := range details {
+		if key != omittedDetailsKey {
+			keys = append(keys, key)
+			available += errorDetailEntryBytes(key, value)
 		}
-		return json.RawMessage("true"), true
 	}
-	if !validErrorDetail(key, value) {
-		return nil, false
+	if _, exists := details[omittedDetailsKey]; !exists {
+		flag := json.RawMessage("true")
+		available -= errorDetailEntryBytes(omittedDetailsKey, flag)
+		details[omittedDetailsKey] = flag
 	}
-	return marshalDetailValue(value)
+	sort.Strings(keys)
+	for _, key := range keys {
+		size := errorDetailEntryBytes(key, details[key])
+		if size > available {
+			delete(details, key)
+			continue
+		}
+		available -= size
+	}
+}
+
+func errorDetailEntryBytes(key string, value json.RawMessage) int {
+	// Accepted keys need no escaping. Account for two quotes, colon and comma.
+	return len(key) + len(value) + 4
 }
 
 func validErrorDetail(key string, value any) bool {
-	if key == omittedDetailsKey ||
+	if strings.EqualFold(key, omittedDetailsKey) ||
 		!validASCIIIdentifier(key, maxErrorDetailKeyBytes) || isSensitiveErrorDetailKey(key) {
 		return false
 	}
@@ -145,7 +173,7 @@ func validErrorDetail(key string, value any) bool {
 	case string:
 		return validWireText(typed, maxErrorDetailString, true)
 	case []string:
-		if len(typed) > maxErrorDetailArray {
+		if typed == nil || len(typed) > maxErrorDetailArray {
 			return false
 		}
 		for _, item := range typed {
@@ -185,14 +213,6 @@ func isSensitiveErrorDetailToken(token string) bool {
 		strings.EqualFold(token, "stacktrace") ||
 		strings.EqualFold(token, "stderr") ||
 		strings.EqualFold(token, "stdout")
-}
-
-func marshalDetailValue(value any) (json.RawMessage, bool) {
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return nil, false
-	}
-	return encoded, true
 }
 
 func decodeDomainError(raw json.RawMessage) (*errs.DomainError, error) {
@@ -266,9 +286,9 @@ func decodeErrorDetails(raw json.RawMessage) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if key == omittedDetailsKey {
+		if strings.EqualFold(key, omittedDetailsKey) {
 			flag, ok := decoded.(bool)
-			if !ok || !flag {
+			if key != omittedDetailsKey || !ok || !flag {
 				return nil, errs.New(errs.CodeValidationFailed, "invalid privileged detail omission flag")
 			}
 		}
@@ -288,19 +308,21 @@ func decodeErrorDetail(raw json.RawMessage) (any, error) {
 	case '"':
 		return decodeBoundedWireString(trimmed, "error detail", maxErrorDetailString, true)
 	case '[':
-		values, err := decodeJSONField[[]string](trimmed, "error detail string array")
+		values, err := decodeJSONField[[]*string](trimmed, "error detail string array")
 		if err != nil {
 			return nil, err
 		}
 		if len(values) > maxErrorDetailArray {
 			return nil, errs.New(errs.CodeValidationFailed, "privileged error detail array exceeds 32 items")
 		}
-		for _, value := range values {
-			if !validWireText(value, maxErrorDetailArrayItem, true) {
+		items := make([]string, len(values))
+		for index, value := range values {
+			if value == nil || !validWireText(*value, maxErrorDetailArrayItem, true) {
 				return nil, errs.New(errs.CodeValidationFailed, "invalid privileged error detail array item")
 			}
+			items[index] = *value
 		}
-		return values, nil
+		return items, nil
 	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 		value, err := strconv.ParseInt(string(trimmed), 10, 64)
 		if err != nil {

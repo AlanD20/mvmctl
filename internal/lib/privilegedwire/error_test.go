@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -393,10 +395,6 @@ func TestDomainErrorResponseRejectsUnicodeFormattingControls(t *testing.T) {
 }
 
 func TestDomainErrorResponseFallsBackWhenAuthorityFieldsCannotFit(t *testing.T) {
-	hugeDetails := make(map[string]any, 31)
-	for index := range 31 {
-		hugeDetails[fmt.Sprintf("detail_%02d", index)] = strings.Repeat("a", 4096)
-	}
 	tests := map[string]error{
 		"non_domain_error": errors.New("raw stderr must not cross the wire"),
 		"nil_error":        nil,
@@ -411,9 +409,6 @@ func TestDomainErrorResponseFallsBackWhenAuthorityFieldsCannotFit(t *testing.T) 
 		},
 		"terminal_control": &errs.DomainError{
 			Code: errs.CodeInternal, Class: errs.ClassInternal, Message: "failed\x1b[31m",
-		},
-		"frame_too_large": &errs.DomainError{
-			Code: errs.CodeInternal, Class: errs.ClassInternal, Message: "failed", Details: hugeDetails,
 		},
 	}
 
@@ -438,6 +433,53 @@ func TestDomainErrorResponseFallsBackWhenAuthorityFieldsCannotFit(t *testing.T) 
 			assert.Equal(t, "privileged", decoded.Op)
 			assert.Empty(t, decoded.Entity)
 			assert.Equal(t, map[string]any{"outcome_unknown": true}, decoded.Details)
+		})
+	}
+}
+
+func TestDomainErrorResponseOmitsUnrepresentableDetails(t *testing.T) {
+	tests := map[string]struct {
+		details map[string]any
+		want    map[string]any
+	}{
+		"nil array and case collisions": {
+			details: map[string]any{
+				"Phase": "published", "phase": "pending", "resources": []string(nil),
+				"record_replaced": true, "PRIVILEGED_DETAILS_OMITTED": false, "items": []string{},
+			},
+			want: map[string]any{
+				"Phase": "published", "record_replaced": true, "privileged_details_omitted": true, "items": []string{},
+			},
+		},
+		"frame budget": {
+			details: map[string]any{
+				"participants":    slices.Repeat([]string{strings.Repeat(">", 1024)}, 32),
+				"record_replaced": true,
+			},
+			want: map[string]any{
+				"record_replaced": true, "privileged_details_omitted": true,
+			},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			source := &errs.DomainError{
+				Code: errs.CodeProcessError, Class: errs.ClassConflict, Message: "operation partially completed",
+				Op: "vm.cleanup", Entity: "vm-id", Details: tc.details,
+			}
+			var encoded bytes.Buffer
+			require.NoError(t, privilegedwire.EncodeError(t.Context(), &encoded, "jailer-cleanup", source))
+			assert.LessOrEqual(t, encoded.Len(), 12+65536)
+			outcome, err := privilegedwire.DecodeResponse[cleanupResult](t.Context(), &encoded, "jailer-cleanup")
+			require.NoError(t, err)
+			decoded := outcome.OperationError()
+			require.NotNil(t, decoded)
+			assert.Equal(t, source.Code, decoded.Code)
+			assert.Equal(t, source.Class, decoded.Class)
+			assert.Equal(t, source.Message, decoded.Message)
+			assert.Equal(t, source.Op, decoded.Op)
+			assert.Equal(t, source.Entity, decoded.Entity)
+			assert.Empty(t, cmp.Diff(tc.want, decoded.Details))
 		})
 	}
 }
@@ -538,6 +580,14 @@ func TestDecodeDomainErrorRejectsUnsafeWireValues(t *testing.T) {
 		"details_null": {
 			errorJSON: strings.Replace(base, `"details":{}`, `"details":{"bad":null}`, 1),
 			wantErr:   "detail value",
+		},
+		"details_null_array_item": {
+			errorJSON: strings.Replace(base, `"details":{}`, `"details":{"items":[null]}`, 1),
+			wantErr:   "detail array item",
+		},
+		"case_folded_detail_key": {
+			errorJSON: strings.Replace(base, `"details":{}`, `"details":{"phase":"pending","Phase":"published"}`, 1),
+			wantErr:   "case-folded duplicate",
 		},
 		"omitted_flag_must_be_true": {
 			errorJSON: strings.Replace(
