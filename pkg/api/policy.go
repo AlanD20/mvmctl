@@ -162,19 +162,24 @@ func (op *Operation) ExecPolicyRemove(ctx context.Context, input inputs.VMToVMEx
 		}
 		resolved[match.ID] = match
 	}
+	targets := make([]firewall.ExecPolicyIntent, 0, len(resolved))
 	for _, policy := range policies {
-		if _, found := resolved[policy.ID]; !found {
-			continue
+		if _, found := resolved[policy.ID]; found {
+			targets = append(targets, policy)
 		}
+	}
+	return removePolicyTargets(ctx, targets, func(policy firewall.ExecPolicyIntent) string {
+		return policy.ID
+	}, func(ctx context.Context, policy firewall.ExecPolicyIntent) (results.MutationEffect, error) {
 		err := jailer.RemoveVMExecPolicy(ctx, jailer.VMExecPolicyRemoveRequest{
 			PolicyID: policy.ID, Incarnation: policy.Incarnation,
 		})
 		if err != nil {
-			return err
+			return remoteMutationFailure(err), err
 		}
 		op.AuditLog.LogOperation("policy.exec.remove", map[string]any{"id": policy.ID}, "")
-	}
-	return nil
+		return results.MutationAcknowledged, nil
+	})
 }
 
 func (op *Operation) execPolicyResult(

@@ -20,6 +20,7 @@ func (server *ManagedNetworkServer) removeManagedNetworkCascade(
 	}
 	result := ManagedNetworkRemovalResult{NetworkID: string(tx.key.networkID), RetiredInventory: tx.found}
 	if !tx.found || tx.removed {
+		result.AlreadyAbsent = true
 		if err := tx.completeNetworkAbsence(ctx, true); err != nil {
 			return ManagedNetworkRemovalResult{}, err
 		}

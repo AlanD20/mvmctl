@@ -726,7 +726,7 @@ func (op *Operation) vmRemoveResolved(
 		}
 		if err := repo.UpdateStatus(ctx, vmLocal.ID, model.VMStatusStopped); err != nil {
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
+				Status: "error", EffectAcknowledged: true, Code: string(errs.CodeDatabaseError), Item: vmLocal,
 				Message: fmt.Sprintf("record stopped state for '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
@@ -734,21 +734,21 @@ func (op *Operation) vmRemoveResolved(
 		vmLocal.Status = model.VMStatusStopped
 		if err := op.Repos.Lease.ReleaseByVM(ctx, vmLocal.ID); err != nil {
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
+				Status: "error", EffectAcknowledged: true, Code: string(errs.CodeDatabaseError), Item: vmLocal,
 				Message: fmt.Sprintf("release lease for '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
 		}
 		if err := op.Repos.TrafficPolicy.InvalidateByVM(ctx, vmLocal.ID); err != nil {
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
+				Status: "error", EffectAcknowledged: true, Code: string(errs.CodeDatabaseError), Item: vmLocal,
 				Message: fmt.Sprintf("invalidate traffic policies for '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
 		}
 		if err := authorityfs.RemoveVMCacheDirectory(ctx, op.CacheDir, vmLocal.ID); err != nil {
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: "vm.remove_failed", Item: vmLocal,
+				Status: "error", EffectAcknowledged: true, Code: "vm.remove_failed", Item: vmLocal,
 				Message: fmt.Sprintf("remove files for '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
@@ -757,7 +757,7 @@ func (op *Operation) vmRemoveResolved(
 		if err := repo.Delete(ctx, vmLocal.ID); err != nil {
 			slog.Warn("failed to delete VM from DB", "vm", vmLocal.Name, "error", err)
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
+				Status: "error", EffectAcknowledged: true, Code: string(errs.CodeDatabaseError), Item: vmLocal,
 				Message: fmt.Sprintf("failed to delete VM '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
@@ -774,34 +774,8 @@ func (op *Operation) vmRemoveResolved(
 // --- Prune ---
 // Prune prunes VMs.
 func (op *Operation) VMPrune(ctx context.Context, dryRun bool, includeAll bool) ([]string, error) {
-	allVMs, err := op.Repos.VM.ListAll(ctx)
-	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("Failed to list VMs: %v", err), err)
-	}
-	if err := op.refreshVMRuntimeStatus(ctx, allVMs, !dryRun); err != nil {
-		return nil, err
-	}
-	var removed []string
-	var failures []error
-	for _, vm := range allVMs {
-		if !includeAll && (vm.Status == model.VMStatusRunning || vm.Status == model.VMStatusStarting ||
-			vm.Status == model.VMStatusPaused) {
-			continue
-		}
-		if !dryRun {
-			result := op.VMRemove(ctx, inputs.VMInput{Identifiers: []string{vm.Name}, Force: true})
-			if result.HasErrors() {
-				for _, failure := range result.Errors() {
-					failures = append(failures, errs.WrapMsg(
-						errs.CodeCacheCleanFailed, "prune VM "+vm.Name, failure.ToError(), errs.WithEntity(vm.Name),
-					))
-				}
-				continue
-			}
-		}
-		removed = append(removed, vm.Name)
-	}
-	return removed, errors.Join(failures...)
+	removed, outcomes, err := op.pruneVMs(ctx, dryRun, includeAll)
+	return removed, outcomes.wrap(err)
 }
 
 // --- List / ToJSON ---

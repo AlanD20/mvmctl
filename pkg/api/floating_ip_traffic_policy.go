@@ -106,17 +106,19 @@ func (op *Operation) VMToFloatingIPTrafficPolicyRemove(
 	if err != nil {
 		return err
 	}
-	for _, intent := range intents {
+	return removePolicyTargets(ctx, intents, func(intent *model.VMToFloatingIPTrafficAllowIntent) string {
+		return intent.ID
+	}, func(ctx context.Context, intent *model.VMToFloatingIPTrafficAllowIntent) (results.MutationEffect, error) {
 		request := vmFloatingIPTrafficPolicyRequest(intent)
 		if request.PolicyID() != intent.ID {
-			return errs.New(
+			return results.MutationUnattempted, errs.New(
 				errs.CodePolicyRemoveFailed,
 				"local floating-IP policy identity is not canonical",
 				errs.WithEntity(intent.ID),
 			)
 		}
 		if _, err := op.trafficPolicyClient.RemoveVMFloatingIPTrafficPolicy(ctx, request); err != nil {
-			return err
+			return remoteMutationFailure(err), err
 		}
 		if err := op.Repos.TrafficPolicy.DeleteOwnedVMToFloatingIP(
 			ctx,
@@ -124,11 +126,11 @@ func (op *Operation) VMToFloatingIPTrafficPolicyRemove(
 			intent.ClaimID,
 			intent.Incarnation,
 		); err != nil {
-			return trafficPolicyProjectionError(intent.ID, true, err)
+			return results.MutationAcknowledged, trafficPolicyProjectionError(intent.ID, true, err)
 		}
 		op.AuditLog.LogOperation("policy.traffic.vm.floating_ip.remove", map[string]any{"id": intent.ID}, "")
-	}
-	return nil
+		return results.MutationAcknowledged, nil
+	})
 }
 func vmFloatingIPTrafficPolicyRequest(
 	intent *model.VMToFloatingIPTrafficAllowIntent,
@@ -255,17 +257,19 @@ func (op *Operation) NetworkToFloatingIPTrafficPolicyRemove(
 	if err != nil {
 		return err
 	}
-	for _, intent := range intents {
+	return removePolicyTargets(ctx, intents, func(intent *model.NetworkToFloatingIPTrafficAllowIntent) string {
+		return intent.ID
+	}, func(ctx context.Context, intent *model.NetworkToFloatingIPTrafficAllowIntent) (results.MutationEffect, error) {
 		request := networkFloatingIPTrafficPolicyRequest(intent)
 		if request.PolicyID() != intent.ID {
-			return errs.New(
+			return results.MutationUnattempted, errs.New(
 				errs.CodePolicyRemoveFailed,
 				"local floating-IP policy identity is not canonical",
 				errs.WithEntity(intent.ID),
 			)
 		}
 		if _, err := op.trafficPolicyClient.RemoveNetworkFloatingIPTrafficPolicy(ctx, request); err != nil {
-			return err
+			return remoteMutationFailure(err), err
 		}
 		if err := op.Repos.TrafficPolicy.DeleteOwnedNetworkToFloatingIP(
 			ctx,
@@ -273,11 +277,11 @@ func (op *Operation) NetworkToFloatingIPTrafficPolicyRemove(
 			intent.ClaimID,
 			intent.Incarnation,
 		); err != nil {
-			return trafficPolicyProjectionError(intent.ID, true, err)
+			return results.MutationAcknowledged, trafficPolicyProjectionError(intent.ID, true, err)
 		}
 		op.AuditLog.LogOperation("policy.traffic.network.floating_ip.remove", map[string]any{"id": intent.ID}, "")
-	}
-	return nil
+		return results.MutationAcknowledged, nil
+	})
 }
 func networkFloatingIPTrafficPolicyRequest(
 	intent *model.NetworkToFloatingIPTrafficAllowIntent,

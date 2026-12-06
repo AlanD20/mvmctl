@@ -8,6 +8,7 @@ import (
 	"mvmctl/internal/core/network"
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/model"
+	networkservice "mvmctl/internal/service/network"
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
@@ -71,13 +72,33 @@ func (op *Operation) NetworkRemove(ctx context.Context, input inputs.NetworkInpu
 	if err := op.Enr.EnrichNetwork(ctx, networks, "vm", "snapshots"); err != nil {
 		return err
 	}
+	outcomes := make(mutationOutcomes, 0, len(networks))
 	for _, item := range networks {
-		if err := op.Services.Network.Remove(ctx, item, force); err != nil {
-			return err
+		if err := ctx.Err(); err != nil {
+			return outcomes.failure(item.ID, results.MutationUnattempted, err)
 		}
+		effect, err := op.removeManagedNetwork(ctx, item, force)
+		if err != nil {
+			return outcomes.failure(item.ID, effect, err)
+		}
+		outcomes.record(item.ID, effect, nil)
 		op.AuditLog.LogOperation("network.remove", map[string]any{"id": item.ID, "name": item.Name}, "")
 	}
 	return nil
+}
+
+func (op *Operation) removeManagedNetwork(
+	ctx context.Context, item *model.NetworkItem, force bool,
+) (results.MutationEffect, error) {
+	receipt, err := op.Services.Network.RemoveWithResult(ctx, item, force)
+	switch {
+	case receipt.NetworkID == "":
+		return remoteMutationFailure(err), err
+	case receipt.AlreadyAbsent:
+		return results.MutationAbsent, err
+	default:
+		return results.MutationAcknowledged, err
+	}
 }
 
 // NetworkListAll returns networks with observed link presence and desired guest leases.
@@ -196,14 +217,32 @@ func (op *Operation) NetworkSync(ctx context.Context, input inputs.NetworkInput)
 	if err != nil {
 		return nil, err
 	}
+	return syncManagedNetworks(ctx, items, op.Services.Network.EnsureManagedNetworkWithResult)
+}
+
+func syncManagedNetworks(
+	ctx context.Context,
+	items []*model.NetworkItem,
+	ensure func(context.Context, *model.NetworkItem) (networkservice.ManagedNetworkResult, error),
+) (map[string]map[string]int, error) {
 	completed := make(map[string]map[string]int, len(items))
+	outcomes := make(mutationOutcomes, 0, len(items))
 	for _, item := range items {
 		if item.DeletedAt != nil {
 			continue
 		}
-		if err := op.Services.Network.EnsureManagedNetwork(ctx, item); err != nil {
-			return completed, err
+		if err := ctx.Err(); err != nil {
+			return completed, outcomes.failure(item.ID, results.MutationUnattempted, err)
 		}
+		receipt, err := ensure(ctx, item)
+		effect := results.MutationAcknowledged
+		if receipt.NetworkID == "" {
+			effect = remoteMutationFailure(err)
+		}
+		if err != nil {
+			return completed, outcomes.failure(item.ID, effect, err)
+		}
+		outcomes.record(item.ID, effect, nil)
 		completed[item.ID] = map[string]int{"verified": 1, "added": 0, "orphaned": 0}
 	}
 	return completed, nil
@@ -219,13 +258,14 @@ func (op *Operation) NetworkPrune(ctx context.Context, dryRun bool, includeAll b
 		return nil, err
 	}
 	removed := make([]string, 0)
+	outcomes := make(mutationOutcomes, 0, len(networks))
 	for _, item := range networks {
 		if !includeAll && (item.IsDefault || len(item.VMs) > 0 || len(item.Snapshots) > 0) {
 			continue
 		}
 		leases, err := op.Repos.Lease.ListAll(ctx, item.ID)
 		if err != nil {
-			return removed, err
+			return removed, outcomes.failure(item.ID, results.MutationUnattempted, err)
 		}
 		if !includeAll && len(leases) > 0 {
 			continue
@@ -233,15 +273,23 @@ func (op *Operation) NetworkPrune(ctx context.Context, dryRun bool, includeAll b
 		if !includeAll {
 			hasFloatingIPs, err := op.Services.Network.HasFloatingIPs(ctx, item.ID)
 			if err != nil && !errs.IsNotFound(err) {
-				return removed, err
+				return removed, outcomes.failure(item.ID, results.MutationUnattempted, err)
 			}
 			if hasFloatingIPs {
 				continue
 			}
 		}
 		if !dryRun {
-			if err := op.Services.Network.Remove(ctx, item, includeAll); err != nil {
-				return removed, err
+			if err := ctx.Err(); err != nil {
+				return removed, outcomes.failure(item.ID, results.MutationUnattempted, err)
+			}
+			effect, err := op.removeManagedNetwork(ctx, item, includeAll)
+			if err != nil {
+				return removed, outcomes.failure(item.ID, effect, err)
+			}
+			outcomes.record(item.ID, effect, nil)
+			if effect == results.MutationAbsent {
+				continue
 			}
 		}
 		removed = append(removed, item.Name)

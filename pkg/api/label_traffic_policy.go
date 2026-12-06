@@ -103,18 +103,23 @@ func (op *Operation) LabelTrafficPolicyRemove(ctx context.Context, input inputs.
 		}
 		resolved[match.ID] = match
 	}
+	targets := make([]firewall.LabelTrafficPolicy, 0, len(resolved))
 	for _, policy := range policies {
-		if _, found := resolved[policy.ID]; !found {
-			continue
+		if _, found := resolved[policy.ID]; found {
+			targets = append(targets, policy)
 		}
+	}
+	return removePolicyTargets(ctx, targets, func(policy firewall.LabelTrafficPolicy) string {
+		return policy.ID
+	}, func(ctx context.Context, policy firewall.LabelTrafficPolicy) (results.MutationEffect, error) {
 		request := labelTrafficPolicyRequest(policy)
 		request.Incarnation = policy.Incarnation
 		request.ClaimID = policy.ClaimID
 		if _, err := client.RemoveLabelTrafficPolicy(ctx, request); err != nil {
-			return err
+			return remoteMutationFailure(err), err
 		}
-	}
-	return nil
+		return results.MutationAcknowledged, nil
+	})
 }
 
 func labelTrafficPolicyRequest(policy firewall.LabelTrafficPolicy) network.LabelTrafficPolicyRequest {

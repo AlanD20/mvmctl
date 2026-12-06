@@ -161,29 +161,31 @@ func (op *Operation) NetworkToVMTrafficPolicyRemove(
 	if err != nil {
 		return err
 	}
-	for _, intent := range intents {
+	return removePolicyTargets(ctx, intents, func(intent *model.NetworkToVMTrafficAllowIntent) string {
+		return intent.ID
+	}, func(ctx context.Context, intent *model.NetworkToVMTrafficAllowIntent) (results.MutationEffect, error) {
 		request := networkTrafficPolicyRequest(intent)
 		if request.PolicyID() != intent.ID {
-			return errs.New(
+			return results.MutationUnattempted, errs.New(
 				errs.CodePolicyRemoveFailed,
 				"local traffic policy identity is not canonical",
 				errs.WithEntity(intent.ID),
 			)
 		}
 		if err := requireTrafficPolicyIncarnation(intent.ID, request.Incarnation); err != nil {
-			return err
+			return results.MutationUnattempted, err
 		}
 		if _, err := op.trafficPolicyClient.RemoveNetworkTrafficPolicy(ctx, request); err != nil {
-			return err
+			return remoteMutationFailure(err), err
 		}
 		if err := op.Repos.TrafficPolicy.DeleteOwnedNetworkToVM(
 			ctx, intent.ID, request.ClaimID, request.Incarnation,
 		); err != nil {
-			return trafficPolicyProjectionError(intent.ID, true, err)
+			return results.MutationAcknowledged, trafficPolicyProjectionError(intent.ID, true, err)
 		}
 		op.AuditLog.LogOperation("policy.traffic.network.remove", map[string]any{"id": intent.ID}, "")
-	}
-	return nil
+		return results.MutationAcknowledged, nil
+	})
 }
 
 // VMToVMTrafficPolicyRemove revokes each directional root grant before deleting its local projection.
@@ -192,29 +194,31 @@ func (op *Operation) VMToVMTrafficPolicyRemove(ctx context.Context, input inputs
 	if err != nil {
 		return err
 	}
-	for _, intent := range intents {
+	return removePolicyTargets(ctx, intents, func(intent *model.VMToVMTrafficAllowIntent) string {
+		return intent.ID
+	}, func(ctx context.Context, intent *model.VMToVMTrafficAllowIntent) (results.MutationEffect, error) {
 		request := vmTrafficPolicyRequest(intent)
 		if request.PolicyID() != intent.ID {
-			return errs.New(
+			return results.MutationUnattempted, errs.New(
 				errs.CodePolicyRemoveFailed,
 				"local traffic policy identity is not canonical",
 				errs.WithEntity(intent.ID),
 			)
 		}
 		if err := requireTrafficPolicyIncarnation(intent.ID, request.Incarnation); err != nil {
-			return err
+			return results.MutationUnattempted, err
 		}
 		if _, err := op.trafficPolicyClient.RemoveVMTrafficPolicy(ctx, request); err != nil {
-			return err
+			return remoteMutationFailure(err), err
 		}
 		if err := op.Repos.TrafficPolicy.DeleteOwnedVMToVM(
 			ctx, intent.ID, request.ClaimID, request.Incarnation,
 		); err != nil {
-			return trafficPolicyProjectionError(intent.ID, true, err)
+			return results.MutationAcknowledged, trafficPolicyProjectionError(intent.ID, true, err)
 		}
 		op.AuditLog.LogOperation("policy.traffic.vm.remove", map[string]any{"id": intent.ID}, "")
-	}
-	return nil
+		return results.MutationAcknowledged, nil
+	})
 }
 
 func networkTrafficPolicyRequest(

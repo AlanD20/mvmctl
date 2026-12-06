@@ -23,6 +23,9 @@ type OperationResult struct {
 	Exception error          `json:"-"`              // Optional exception — serialized via MarshalJSON
 	Metadata  map[string]any `json:"-"`              // Structured extra data — serialized via MarshalJSON
 	Warnings  []string       `json:"-"`              // Non-fatal warnings — serialized via MarshalJSON
+
+	// The authority confirmed the effect before a later failure.
+	EffectAcknowledged bool `json:"-"`
 }
 
 // MarshalJSON implements json.Marshaler for OperationResult.

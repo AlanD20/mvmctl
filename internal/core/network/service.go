@@ -34,25 +34,33 @@ func NewService(
 
 // EnsureManagedNetwork applies canonical intent and updates observed state only after root acknowledgement.
 func (service *Service) EnsureManagedNetwork(ctx context.Context, network *model.NetworkItem) error {
+	_, err := service.EnsureManagedNetworkWithResult(ctx, network)
+	return err
+}
+
+// EnsureManagedNetworkWithResult retains the root acknowledgement across a local projection failure.
+func (service *Service) EnsureManagedNetworkWithResult(
+	ctx context.Context, network *model.NetworkItem,
+) (networkservice.ManagedNetworkResult, error) {
 	result, err := service.managed.CreateManagedNetwork(ctx, networkservice.ManagedNetworkCreateRequest{
 		NetworkID: network.ID, Prefix: network.Subnet, Gateway: network.IPv4Gateway, NAT: network.NATEnabled,
 		Uplink: network.NATUplink, UplinkGateway: network.NATUplinkGateway,
 	})
 	if err != nil {
 		slog.Error("failed to configure root-owned managed network", "network_id", network.ID, "error", err)
-		return err
+		return result, err
 	}
 	network.Bridge, network.BridgeActive, network.IsPresent = result.Bridge, true, true
 	if err := service.repo.Upsert(ctx, network); err != nil {
 		slog.Error("failed to project configured managed network", "network_id", network.ID, "error", err)
-		return errs.WrapMsg(
+		return result, errs.WrapMsg(
 			errs.CodeDatabaseError,
 			"root network is configured but local projection failed; retry network sync",
 			err,
 			errs.WithDetails(map[string]any{"network_id": network.ID, "root_applied": true}),
 		)
 	}
-	return nil
+	return result, nil
 }
 
 // ListAll reads desired networks and optionally observes interface presence without granting mutation authority.
@@ -83,12 +91,21 @@ func (service *Service) ListAll(ctx context.Context, verify bool) ([]*model.Netw
 
 // Remove revokes root network state before invalidating desired policies and deleting the local projection.
 func (service *Service) Remove(ctx context.Context, network *model.NetworkItem, force bool) error {
+	_, err := service.RemoveWithResult(ctx, network, force)
+	return err
+}
+
+// RemoveWithResult retains the exact root acknowledgement through local cleanup.
+func (service *Service) RemoveWithResult(
+	ctx context.Context, network *model.NetworkItem, force bool,
+) (networkservice.ManagedNetworkRemovalResult, error) {
 	hasReferences := len(network.VMs) > 0 || len(network.Snapshots) > 0
 	if hasReferences && !force {
-		return errs.New(
+		return networkservice.ManagedNetworkRemovalResult{}, errs.New(
 			errs.CodeNetworkRemoveFailed,
 			"network is referenced by VMs or snapshots",
 			errs.WithClass(errs.ClassConflict),
+			errs.WithDetails(map[string]any{"process_started": false}),
 		)
 	}
 	result, err := service.managed.RemoveManagedNetwork(
@@ -97,7 +114,7 @@ func (service *Service) Remove(ctx context.Context, network *model.NetworkItem, 
 	)
 	if err != nil {
 		slog.Error("failed to remove root-owned network", "network_id", network.ID, "error", err)
-		return err
+		return result, err
 	}
 	if result.RetiredInventory {
 		if err := service.invalidateRetiredFloatingIPs(ctx, network.ID); err != nil {
@@ -105,7 +122,7 @@ func (service *Service) Remove(ctx context.Context, network *model.NetworkItem, 
 				"failed to invalidate retired network floating-IP policy projections",
 				"network_id", network.ID, "error", err,
 			)
-			return errs.WrapMsg(
+			return result, errs.WrapMsg(
 				errs.CodePolicyRemoveFailed,
 				"root network removed but floating-IP projection cleanup failed",
 				err,
@@ -114,16 +131,16 @@ func (service *Service) Remove(ctx context.Context, network *model.NetworkItem, 
 	}
 	if err := service.trafficRepo.InvalidateByNetwork(ctx, network.ID); err != nil {
 		slog.Error("failed to invalidate removed network policy projection", "network_id", network.ID, "error", err)
-		return errs.WrapMsg(
+		return result, errs.WrapMsg(
 			errs.CodePolicyRemoveFailed,
 			"root network removed but policy projection cleanup failed",
 			err,
 		)
 	}
 	if hasReferences {
-		return service.repo.SoftDelete(ctx, network.ID)
+		return result, service.repo.SoftDelete(ctx, network.ID)
 	}
-	return service.repo.Delete(ctx, network.ID)
+	return result, service.repo.Delete(ctx, network.ID)
 }
 
 // RemoveMany stops at the first failed exact network transaction.

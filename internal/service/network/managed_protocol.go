@@ -94,6 +94,7 @@ func (result ManagedNetworkResult) Validate(request ManagedNetworkCreateRequest)
 type ManagedNetworkRemovalResult struct {
 	NetworkID        string `json:"network_id"`
 	RetiredInventory bool   `json:"retired_inventory"`
+	AlreadyAbsent    bool   `json:"already_absent"`
 }
 
 // Validate binds removal acknowledgement to the exact requested network.

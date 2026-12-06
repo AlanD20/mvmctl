@@ -130,7 +130,7 @@ func pruneResource(
 		ids, err := cacheAPI.CachePruneImages(cmd.Context(), dryRun, allResources)
 		common.RecordResult(ids)
 		if err != nil {
-			if len(ids) > 0 {
+			if !dryRun && len(ids) > 0 {
 				common.RecordPartialResult(ids)
 			}
 			return err
@@ -140,7 +140,7 @@ func pruneResource(
 		ids, err := cacheAPI.CachePruneBinaries(cmd.Context(), dryRun, allResources)
 		common.RecordResult(ids)
 		if err != nil {
-			if len(ids) > 0 {
+			if !dryRun && len(ids) > 0 {
 				common.RecordPartialResult(ids)
 			}
 			return err
@@ -154,6 +154,9 @@ func pruneResource(
 				return nil
 			}
 			if common.StructuredOutput() {
+				if common.RecordMutationError(opResult.Exception) {
+					return opResult.Exception
+				}
 				return common.RecordBatch(&errs.BatchResult{Items: []errs.OperationResult{*opResult}})
 			}
 			if opResult.IsError() {
@@ -166,7 +169,7 @@ func pruneResource(
 			ids, err := cacheAPI.CachePruneNetworks(cmd.Context(), dryRun, allResources)
 			common.RecordResult(ids)
 			if err != nil {
-				if len(ids) > 0 {
+				if !common.RecordMutationError(err) && !dryRun && len(ids) > 0 {
 					common.RecordPartialResult(ids)
 				}
 				return err
@@ -176,7 +179,7 @@ func pruneResource(
 			ids, err := cacheAPI.CachePruneKernels(cmd.Context(), dryRun, allResources)
 			common.RecordResult(ids)
 			if err != nil {
-				if len(ids) > 0 {
+				if !dryRun && len(ids) > 0 {
 					common.RecordPartialResult(ids)
 				}
 				return err
@@ -299,7 +302,7 @@ func pruneAll(cacheAPI api.CacheAPI, cmd *cobra.Command, dryRun bool, force bool
 	pruneItem, err := cacheAPI.CachePruneAll(cmd.Context(), dryRun, true)
 	common.RecordResult(pruneItem)
 	if err != nil {
-		if pruneItem != nil && len(pruneItem.PrunedIDs) > 0 {
+		if !dryRun && pruneItem != nil && (pruneItem.EffectAcknowledged || len(pruneItem.PrunedIDs) > 0) {
 			common.RecordPartialResult(pruneItem)
 		}
 		return err
@@ -454,7 +457,8 @@ Examples:
 			cleanResult, err := cacheAPI.CacheClean(cmd.Context(), dryRun)
 			common.RecordResult(cleanResult)
 			if err != nil {
-				if cleanResult != nil && len(cleanResult.PruneResult.PrunedIDs) > 0 {
+				if !dryRun && cleanResult != nil && (cleanResult.PruneResult.EffectAcknowledged ||
+					len(cleanResult.PruneResult.PrunedIDs) > 0) {
 					common.RecordPartialResult(cleanResult)
 				}
 				return err

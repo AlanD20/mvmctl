@@ -309,7 +309,7 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 		if err := tx.completeAbsentRemoval(ctx); err != nil {
 			return ManagedNetworkRemovalResult{}, err
 		}
-		return ManagedNetworkRemovalResult{NetworkID: request.NetworkID}, nil
+		return ManagedNetworkRemovalResult{NetworkID: request.NetworkID, AlreadyAbsent: true}, nil
 	}
 	if tx.priorBoot != nil {
 		if err := tx.removePriorBootNetwork(ctx); err != nil {

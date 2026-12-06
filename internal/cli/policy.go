@@ -134,6 +134,7 @@ func newExecPolicyRemoveCmd(policyAPI api.PolicyAPI) *cobra.Command {
 			if err := policyAPI.ExecPolicyRemove(
 				cmd.Context(), inputs.VMToVMExecPolicyInput{Identifiers: args},
 			); err != nil {
+				common.RecordMutationError(err)
 				return err
 			}
 			if common.StructuredOutput() {
@@ -597,6 +598,7 @@ func newTrafficPolicyRemoveCmd(policyAPI api.PolicyAPI) *cobra.Command {
 					inputs.VMToVMTrafficPolicyInput{Identifiers: args})
 			}
 			if removeErr != nil {
+				common.RecordMutationError(removeErr)
 				return removeErr
 			}
 			if common.StructuredOutput() {
