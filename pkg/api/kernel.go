@@ -66,12 +66,13 @@ func (op *Operation) kernelPrune(
 		}
 	}
 	var removed []string
+	var outcomes mutationOutcomes
 	for _, item := range allKernels {
 		if item.ID == defaultID {
 			continue
 		}
 		if err := op.loadKernelRemovalReferences(ctx, item); err != nil {
-			return removed, err
+			return removed, outcomes.failure(item.ID, results.MutationUnattempted, err)
 		}
 		retainedSnapshot := slices.ContainsFunc(item.Snapshots, func(snapshot *model.SnapshotItem) bool {
 			return !plannedSnapshots.includes(snapshot)
@@ -80,12 +81,21 @@ func (op *Operation) kernelPrune(
 			continue
 		}
 		if !dryRun {
+			if err := ctx.Err(); err != nil {
+				return removed, outcomes.failure(item.ID, results.MutationUnattempted, err)
+			}
 			result := op.removeKernel(ctx, item, includeAll)
 			if result.IsError() {
-				failure := result.ToError()
-				failure.Entity = item.ID
-				return removed, failure
+				cause := operationFailure(result)
+				effect := remoteMutationFailure(cause)
+				if result.EffectAcknowledged {
+					effect = results.MutationAcknowledged
+				} else if result.Item == nil {
+					effect = results.MutationUnattempted
+				}
+				return removed, outcomes.failure(item.ID, effect, cause)
 			}
+			outcomes.record(item.ID, results.MutationAcknowledged, nil)
 		}
 		removed = append(removed, item.ID)
 	}
@@ -360,13 +370,14 @@ func (op *Operation) removeKernel(ctx context.Context, item *model.KernelItem, f
 			Exception: fmt.Errorf("kernel in use by %s", strings.Join(refs, ", ")),
 		}
 	}
-	if _, err := op.Services.Kernel.Remove(ctx, item, force); err != nil {
+	if _, acknowledged, err := op.Services.Kernel.RemoveWithResult(ctx, item, force); err != nil {
 		return errs.OperationResult{
-			Status:    "error",
-			Code:      "kernel.remove_failed",
-			Message:   fmt.Sprintf("Failed to remove kernel %s: %v", item.Name, err),
-			Exception: err,
-			Item:      item,
+			Status:             "error",
+			Code:               "kernel.remove_failed",
+			Message:            fmt.Sprintf("Failed to remove kernel %s: %v", item.Name, err),
+			Exception:          err,
+			Item:               item,
+			EffectAcknowledged: acknowledged,
 		}
 	}
 	op.AuditLog.LogOperation("kernel.remove", map[string]any{

@@ -598,6 +598,14 @@ func (s *Service) List(ctx context.Context) ([]*model.KernelItem, error) {
 // --- Kernel Remove ---
 
 func (s *Service) Remove(ctx context.Context, kernel *model.KernelItem, force bool) (*model.KernelItem, error) {
+	removed, _, err := s.RemoveWithResult(ctx, kernel, force)
+	return removed, err
+}
+
+// RemoveWithResult preserves an acknowledged retirement when caller-side cleanup or projection fails.
+func (s *Service) RemoveWithResult(
+	ctx context.Context, kernel *model.KernelItem, force bool,
+) (removed *model.KernelItem, acknowledged bool, err error) {
 	vms := kernel.VMs
 	hasVMs := len(vms) > 0
 	hasSnapshots := len(kernel.Snapshots) > 0
@@ -614,7 +622,7 @@ func (s *Service) Remove(ctx context.Context, kernel *model.KernelItem, force bo
 			}
 			refs = append(refs, fmt.Sprintf("%d snapshot(s): %s", len(kernel.Snapshots), strings.Join(names, ", ")))
 		}
-		return nil, errs.New(
+		return nil, false, errs.New(
 			errs.CodeKernelBuildFailed,
 			fmt.Sprintf("Kernel referenced by: %s", strings.Join(refs, ", ")),
 		)
@@ -622,26 +630,29 @@ func (s *Service) Remove(ctx context.Context, kernel *model.KernelItem, force bo
 
 	lock, err := kernelprojection.Lock(ctx, filepath.Dir(s.kernelsDir), kernel.ID)
 	if err != nil {
-		return nil, errs.WrapMsg("kernel.remove_failed", "lock kernel projection", err)
+		return nil, false, errs.WrapMsg("kernel.remove_failed", "lock kernel projection", err)
 	}
 	defer lock.Close()
 	if hasVMs || hasSnapshots {
-		return kernel, s.repo.SoftDelete(ctx, kernel.ID)
+		err := s.repo.SoftDelete(ctx, kernel.ID)
+		return kernel, err == nil, err
 	}
-	if _, err := s.protectedKernels.Remove(ctx, jailer.ProtectedKernelRemoveRequest{
+	receipt, err := s.protectedKernels.Remove(ctx, jailer.ProtectedKernelRemoveRequest{
 		CacheRoot: filepath.Dir(s.kernelsDir), KernelID: kernel.ID,
-	}); err != nil {
+	})
+	if err != nil {
 		slog.Error("failed to retire protected kernel", "kernel_id", kernel.ID, "error", err)
-		return nil, err
+		return nil, receipt.Removed, err
 	}
 	if err := s.removeManagedKernelFile(ctx, kernel); err != nil {
-		return nil, errs.WrapMsg(
+		return nil, receipt.Removed, errs.WrapMsg(
 			"kernel.remove_failed",
 			fmt.Sprintf("retired protected kernel but could not clean up caller file: %v", err),
 			err,
 		)
 	}
-	return kernel, s.repo.Delete(ctx, kernel.ID)
+	err = s.repo.Delete(ctx, kernel.ID)
+	return kernel, receipt.Removed || err == nil, err
 }
 
 func (s *Service) removeManagedKernelFile(ctx context.Context, item *model.KernelItem) error {

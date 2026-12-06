@@ -124,68 +124,35 @@ func pruneResource(
 	}
 
 	var removed []string
-
+	var err error
 	switch resource {
 	case "image":
-		ids, err := cacheAPI.CachePruneImages(cmd.Context(), dryRun, allResources)
-		common.RecordResult(ids)
-		if err != nil {
-			if !dryRun && len(ids) > 0 {
-				common.RecordPartialResult(ids)
-			}
-			return err
-		}
-		removed = ids
+		removed, err = cacheAPI.CachePruneImages(cmd.Context(), dryRun, allResources)
 	case "binary":
-		ids, err := cacheAPI.CachePruneBinaries(cmd.Context(), dryRun, allResources)
-		common.RecordResult(ids)
-		if err != nil {
-			if !dryRun && len(ids) > 0 {
-				common.RecordPartialResult(ids)
-			}
-			return err
+		removed, err = cacheAPI.CachePruneBinaries(cmd.Context(), dryRun, allResources)
+	case "network":
+		removed, err = cacheAPI.CachePruneNetworks(cmd.Context(), dryRun, allResources)
+	case "kernel":
+		removed, err = cacheAPI.CachePruneKernels(cmd.Context(), dryRun, allResources)
+	case "vm":
+		opResult := cacheAPI.CachePruneVMs(cmd.Context(), dryRun, allResources)
+		if opResult == nil {
+			return nil
 		}
-		removed = ids
-	default:
-		switch resource {
-		case "vm":
-			opResult := cacheAPI.CachePruneVMs(cmd.Context(), dryRun, allResources)
-			if opResult == nil {
-				return nil
+		if common.StructuredOutput() {
+			if common.RecordMutationError(opResult.Exception) {
+				return opResult.Exception
 			}
-			if common.StructuredOutput() {
-				if common.RecordMutationError(opResult.Exception) {
-					return opResult.Exception
-				}
-				return common.RecordBatch(&errs.BatchResult{Items: []errs.OperationResult{*opResult}})
-			}
-			if opResult.IsError() {
-				return opResult.ToError()
-			}
-			if item, ok := opResult.Item.([]string); ok {
-				removed = item
-			}
-		case "network":
-			ids, err := cacheAPI.CachePruneNetworks(cmd.Context(), dryRun, allResources)
-			common.RecordResult(ids)
-			if err != nil {
-				if !common.RecordMutationError(err) && !dryRun && len(ids) > 0 {
-					common.RecordPartialResult(ids)
-				}
-				return err
-			}
-			removed = ids
-		case "kernel":
-			ids, err := cacheAPI.CachePruneKernels(cmd.Context(), dryRun, allResources)
-			common.RecordResult(ids)
-			if err != nil {
-				if !dryRun && len(ids) > 0 {
-					common.RecordPartialResult(ids)
-				}
-				return err
-			}
-			removed = ids
+			return common.RecordBatch(&errs.BatchResult{Items: []errs.OperationResult{*opResult}})
 		}
+		if opResult.IsError() {
+			return opResult.ToError()
+		}
+		removed, _ = opResult.Item.([]string)
+	}
+	if err != nil {
+		common.RecordMutationError(err)
+		return err
 	}
 
 	if common.RecordResult(removed) {

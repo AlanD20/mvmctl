@@ -84,22 +84,16 @@ func (op *Operation) BinaryPrune(ctx context.Context, dryRun bool, force bool) (
 			}
 			continue
 		}
-		item := op.binaryRemoveSlot(ctx, slot, force, true)
-		if item.Status == string(errs.StatusError) {
+		item, effect := op.binaryRemoveSlot(ctx, slot, force, true)
+		if item.IsError() {
 			cause := operationFailure(item)
 			if jailer.TrustedReleaseIsInUse(cause) {
 				continue
 			}
-			effect := remoteMutationFailure(cause)
-			if item.EffectAcknowledged {
-				effect = results.MutationAcknowledged
-			} else if item.Item == nil {
-				effect = results.MutationUnattempted
-			}
 			return removed, outcomes.failure(slot.Version, effect, cause)
 		}
-		if item.EffectAcknowledged {
-			outcomes.record(slot.Version, results.MutationAcknowledged, nil)
+		if effect != results.MutationUnattempted {
+			outcomes.record(slot.Version, effect, nil)
 		}
 		if item.Status == string(errs.StatusSuccess) {
 			removed = append(removed, slot.Version)
@@ -176,20 +170,22 @@ func (op *Operation) BinaryRemove(ctx context.Context, input inputs.BinaryRemove
 	items := make([]errs.OperationResult, 0, len(versions))
 	for _, releaseVersion := range versions {
 		slot := jailer.ReleaseSlot{Version: releaseVersion, Architecture: architecture}
-		items = append(items, op.binaryRemoveSlot(ctx, slot, force, false))
+		item, _ := op.binaryRemoveSlot(ctx, slot, force, false)
+		items = append(items, item)
 	}
 	return &errs.BatchResult{Items: items}
 }
 
 func (op *Operation) binaryRemoveSlot(
 	ctx context.Context, slot jailer.ReleaseSlot, force, protectDefault bool,
-) errs.OperationResult {
+) (errs.OperationResult, results.MutationEffect) {
 	var warnings []string
 	if !force {
 		warnings = op.binaryReleaseAdvisoryWarnings(ctx, slot.Architecture, slot.Version)
 	}
 	if op.trustedReleaseClient == nil {
-		return binaryRemoveError(slot.Version, errs.New(errs.CodeInternal, "trusted release client is not configured"))
+		item := binaryRemoveError(slot.Version, errs.New(errs.CodeInternal, "trusted release client is not configured"))
+		return item, results.MutationUnattempted
 	}
 	request := jailer.TrustedReleaseRemoveRequest{Slot: slot}
 	var current *model.BinaryPair
@@ -214,9 +210,10 @@ func (op *Operation) binaryRemoveSlot(
 			if err != nil {
 				item := binaryRemoveError(slot.Version, err)
 				item.Item = nil
-				return item
+				return item, results.MutationUnattempted
 			}
-			return errs.OperationResult{Status: "skipped", Code: "binary.prune_default", Item: slot.Version}
+			item := errs.OperationResult{Status: "skipped", Code: "binary.prune_default", Item: slot.Version}
+			return item, results.MutationUnattempted
 		}
 	} else {
 		rootResult, rootErr = op.trustedReleaseClient.Remove(ctx, request)
@@ -231,14 +228,21 @@ func (op *Operation) binaryRemoveSlot(
 				domain.Details["durability_uncertain"] != true
 		}
 		item.Warnings = warnings
-		return item
+		if item.EffectAcknowledged {
+			return item, results.MutationAcknowledged
+		}
+		return item, remoteMutationFailure(rootErr)
+	}
+	effect := results.MutationAbsent
+	if rootResult.Removed {
+		effect = results.MutationAcknowledged
 	}
 	if err != nil {
 		projectionErr := releaseProjectionFailure("trusted release removal", rootResult.Removed, err)
 		item := binaryRemoveError(slot.Version, projectionErr)
 		item.EffectAcknowledged = rootResult.Removed
 		item.Warnings = warnings
-		return item
+		return item, effect
 	}
 	if op.AuditLog != nil {
 		_ = op.AuditLog.LogOperation("binary.remove", map[string]any{
@@ -261,7 +265,7 @@ func (op *Operation) binaryRemoveSlot(
 	return errs.OperationResult{
 		Status: status, Code: code, Message: message, Item: slot.Version, Warnings: warnings,
 		EffectAcknowledged: rootResult.Removed,
-	}
+	}, effect
 }
 
 func binaryRemoveError(version string, err error) errs.OperationResult {

@@ -17,6 +17,7 @@ import (
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/testutil"
 	"mvmctl/pkg/api/inputs"
+	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
 )
 
@@ -150,6 +151,14 @@ func TestKernelPruneReportsFailedRemovalAndCompletedIDs(t *testing.T) {
 	removed, err := op.KernelPrune(t.Context(), false, true)
 	require.ErrorContains(t, err, "test projection failure")
 	assert.Equal(t, []string{firstID}, removed)
+	var batch *results.MutationBatchError
+	require.ErrorAs(t, err, &batch)
+	require.Len(t, batch.Outcomes, 2)
+	assert.Equal(t, results.MutationOutcome{ID: firstID, Effect: results.MutationAcknowledged}, batch.Outcomes[0])
+	failure := batch.Outcomes[1]
+	assert.Equal(t, secondID, failure.ID)
+	assert.Equal(t, results.MutationUnknown, failure.Effect)
+	assert.ErrorContains(t, failure.Err, "test projection failure")
 	retained, err := repo.Get(t.Context(), secondID)
 	require.NoError(t, err)
 	require.NotNil(t, retained)

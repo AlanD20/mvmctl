@@ -620,6 +620,38 @@ func TestBinaryPruneStopsOnExactRootErrorAfterReconciledVersions(t *testing.T) {
 	assert.Equal(t, 2, removeCalls)
 }
 
+func TestBinaryPruneRetainsConfirmedAbsenceOnProjectionFailure(t *testing.T) {
+	architecture := system.RuntimeArch()
+	const releaseVersion = "1.16.1"
+	baseRepo := testutil.NewBinaryRepo()
+	pair := binaryPairFromTrustedRelease(trustedReleaseResult(jailer.TrustedReleaseInstallRequest{
+		Slot: jailer.ReleaseSlot{Version: releaseVersion, Architecture: architecture},
+	}, jailer.TrustedReleaseInstalled))
+	require.NoError(t, baseRepo.ReplaceReleaseProjection(t.Context(), architecture, releaseVersion, pair, false))
+	projectionErr := errors.New("projection unavailable")
+	repo := &orderedBinaryProjectionRepo{Repository: baseRepo, removeErr: projectionErr}
+	root := &fakeTrustedReleaseClient{
+		remove: func(context.Context, jailer.TrustedReleaseRemoveRequest) (jailer.TrustedReleaseRemoveResult, error) {
+			return jailer.TrustedReleaseRemoveResult{Removed: false}, nil
+		},
+	}
+	op := &Operation{Repos: Repos{Binary: repo}, trustedReleaseClient: root}
+
+	removed, err := op.BinaryPrune(t.Context(), false, false)
+	require.ErrorIs(t, err, projectionErr)
+	assert.Empty(t, removed)
+	var batch *results.MutationBatchError
+	require.ErrorAs(t, err, &batch)
+	require.Len(t, batch.Outcomes, 1)
+	outcome := batch.Outcomes[0]
+	assert.Equal(t, releaseVersion, outcome.ID)
+	assert.Equal(t, results.MutationAbsent, outcome.Effect)
+	var domain *errs.DomainError
+	require.ErrorAs(t, outcome.Err, &domain)
+	assert.Equal(t, errs.CodeDatabaseError, domain.Code)
+	assert.Equal(t, map[string]any{"root_outcome": false, "state_repair_required": true}, domain.Details)
+}
+
 func TestBinaryPruneRemovesEachReleaseSlotOnce(t *testing.T) {
 	architecture := system.RuntimeArch()
 	baseRepo := testutil.NewBinaryRepo()
