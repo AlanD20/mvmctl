@@ -243,11 +243,20 @@ func (op *Operation) cachePruneAll(
 	if err != nil {
 		return failed("VM prune failed before later cleanup")
 	}
+	var plannedSnapshots cacheSnapshotRetirements
 	if persistent != nil {
 		ids, err := op.retireCachePersistentData(ctx, persistent, dryRun)
 		collect("persistent data", ids, err)
 		if err != nil {
 			return failed("snapshot or volume retirement failed before later cleanup")
+		}
+		if dryRun {
+			// Project retirement of the exact snapshots selected before pruning. Later
+			// reference lookups still see snapshots outside this inventory.
+			plannedSnapshots = make(cacheSnapshotRetirements, len(persistent.snapshots))
+			for _, snapshot := range persistent.snapshots {
+				plannedSnapshots[snapshot.ID] = struct{}{}
+			}
 		}
 	}
 	for _, stage := range []struct {
@@ -255,8 +264,12 @@ func (op *Operation) cachePruneAll(
 		prune    func(context.Context, bool, bool) ([]string, error)
 	}{
 		{"network", op.CachePruneNetworks},
-		{"image", op.CachePruneImages},
-		{"kernel", op.CachePruneKernels},
+		{"image", func(ctx context.Context, dryRun, includeAll bool) ([]string, error) {
+			return op.imagePrune(ctx, dryRun, includeAll, plannedSnapshots)
+		}},
+		{"kernel", func(ctx context.Context, dryRun, includeAll bool) ([]string, error) {
+			return op.kernelPrune(ctx, dryRun, includeAll, plannedSnapshots)
+		}},
 		{"binary", op.CachePruneBinaries},
 	} {
 		ids, err := stage.prune(ctx, dryRun, includeAll)

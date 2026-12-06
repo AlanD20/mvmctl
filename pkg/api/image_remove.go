@@ -19,6 +19,7 @@ import (
 func (op *Operation) imageReferences(
 	ctx context.Context,
 	images []*model.ImageItem,
+	plannedSnapshots cacheSnapshotRetirements,
 ) (map[string][]*model.VMItem, map[string]int, error) {
 	if len(images) == 0 {
 		return nil, nil, nil
@@ -42,13 +43,15 @@ func (op *Operation) imageReferences(
 	}
 	snapshotRefs := make(map[string]int)
 	for _, snapshot := range snapshots {
-		snapshotRefs[snapshot.ImageID]++
+		if !plannedSnapshots.includes(snapshot) {
+			snapshotRefs[snapshot.ImageID]++
+		}
 	}
 	return vmsByImage, snapshotRefs, nil
 }
 
 func (op *Operation) retireReplacedImportedImage(ctx context.Context, image *model.ImageItem) error {
-	vms, snapshotRefs, err := op.imageReferences(ctx, []*model.ImageItem{image})
+	vms, snapshotRefs, err := op.imageReferences(ctx, []*model.ImageItem{image}, nil)
 	if err != nil {
 		return err
 	}
