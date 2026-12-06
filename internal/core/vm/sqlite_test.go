@@ -184,3 +184,40 @@ func TestRepositoryPersistsClosedVMNetworkPlacement(t *testing.T) {
 		})
 	}
 }
+
+func TestRepositoryFindBySSHKeyIDMatchesExactStoredValue(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	repo := vm.NewRepository(database)
+	item := &model.VMItem{
+		ID: "vm-id", Name: "test-vm", Status: model.VMStatusStopped,
+		NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID:          "image-id", KernelID: "kernel-id", BinaryID: "firecracker-id",
+		ConfigPath: "/config", CloudInitMode: "off", VCPUCount: 1, MemSizeMiB: 128, DiskSizeMiB: 64,
+		RootfsPath: "/rootfs", RootfsSuffix: ".ext4",
+		SSHKeys: []string{"testXkey", `old"key`, "SHA256:Reference"},
+	}
+	require.NoError(t, repo.Upsert(ctx, item))
+
+	for _, tc := range []struct {
+		selector string
+		wantIDs  []string
+	}{
+		{selector: "test_key"},
+		{selector: "SHA256:reference"},
+		{selector: `old"key`, wantIDs: []string{"vm-id"}},
+		{selector: "SHA256:Reference", wantIDs: []string{"vm-id"}},
+	} {
+		t.Run(tc.selector, func(t *testing.T) {
+			rows, err := repo.FindBySSHKeyID(ctx, tc.selector)
+			require.NoError(t, err)
+			var ids []string
+			for _, row := range rows {
+				ids = append(ids, row.ID)
+			}
+			assert.Equal(t, tc.wantIDs, ids)
+		})
+	}
+}

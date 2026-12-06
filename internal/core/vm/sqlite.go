@@ -248,8 +248,10 @@ func (r *sqliteRepo) FindByVolumeIDsBatch(ctx context.Context, volumeIDs []strin
 
 func (r *sqliteRepo) FindBySSHKeyID(ctx context.Context, keyID string) ([]*model.VMItem, error) {
 	var rows []*model.VMItem
-	like := `%"` + keyID + `"%`
-	if err := sqlx.SelectContext(ctx, r.db, &rows, vmBaseQuery+" WHERE ssh_keys LIKE ?", like); err != nil {
+	query := vmBaseQuery + ` WHERE EXISTS (
+		SELECT 1 FROM json_each(vm_instances.ssh_keys) WHERE type = 'text' AND value = ?
+	)`
+	if err := sqlx.SelectContext(ctx, r.db, &rows, query, keyID); err != nil {
 		return nil, fmt.Errorf("find vms by ssh key id: %w", err)
 	}
 	return rows, nil
