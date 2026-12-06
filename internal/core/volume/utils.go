@@ -5,14 +5,32 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
 
+	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/system"
+	"mvmctl/internal/service/jailer"
 	"mvmctl/pkg/errs"
 )
+
+// RemoveBacking requests exact, replayable removal of authoritative volume storage.
+func RemoveBacking(ctx context.Context, volumeID string) error {
+	cacheRoot, err := infra.GetCacheDir()
+	if err != nil {
+		return err
+	}
+	if _, err := jailer.NewProtectedVolumeClient().Remove(ctx, jailer.ProtectedVolumeRemoveRequest{
+		CacheRoot: cacheRoot, VolumeID: volumeID,
+	}); err != nil {
+		slog.Error("remove authoritative volume storage", "volume_id", volumeID, "error", err)
+		return err
+	}
+	return nil
+}
 
 // VolumesToDrives converts volume items to Firecracker drive configurations.
 // Each volume's CacheType is passed through verbatim; no default is applied.

@@ -94,15 +94,14 @@ func TestService_CreateDisk(t *testing.T) {
 	})
 }
 
-// --- Service.Remove ---
+// --- RemoveBacking ---
 // Rationale: A rejected authoritative removal must retain the local projection
 // and must not touch a caller-supplied path.
 
-func TestService_Remove(t *testing.T) {
+func TestRemoveBacking(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("MVM_CACHE_DIR", t.TempDir())
 	repo := testutil.NewVolumeRepo()
-	svc := volume.NewService(repo)
 	vol := &model.VolumeItem{
 		ID:   "invalid-volume-id",
 		Name: "remove-test",
@@ -112,7 +111,7 @@ func TestService_Remove(t *testing.T) {
 	require.NoError(t, repo.Upsert(ctx, vol))
 	require.NoError(t, os.WriteFile(vol.Path, content, 0o600))
 
-	err := svc.Remove(ctx, vol)
+	err := volume.RemoveBacking(ctx, vol.ID)
 	require.Error(t, err)
 	var de *errs.DomainError
 	require.ErrorAs(t, err, &de)
@@ -128,10 +127,10 @@ func TestService_Remove(t *testing.T) {
 	}
 }
 
-// --- Service.Remove (context cancellation) ---
+// --- RemoveBacking (context cancellation) ---
 // Rationale: A cancelled removal must fail before deleting the local projection.
 
-func TestService_Remove_ContextCancellation(t *testing.T) {
+func TestRemoveBacking_ContextCancellation(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("MVM_CACHE_DIR", t.TempDir())
 	vol := &model.VolumeItem{
@@ -140,11 +139,10 @@ func TestService_Remove_ContextCancellation(t *testing.T) {
 	}
 	repo := testutil.NewVolumeRepo()
 	require.NoError(t, repo.Upsert(ctx, vol))
-	svc := volume.NewService(repo)
 	cancelledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 
-	err := svc.Remove(cancelledCtx, vol)
+	err := volume.RemoveBacking(cancelledCtx, vol.ID)
 	require.ErrorIs(t, err, context.Canceled)
 	fromRepo, repoErr := repo.Get(ctx, vol.ID)
 	require.NoError(t, repoErr)

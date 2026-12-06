@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"time"
+
 	"mvmctl/internal/core/vm"
 	"mvmctl/internal/core/volume"
 	"mvmctl/internal/infra"
@@ -17,7 +20,6 @@ import (
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
-	"time"
 )
 
 // VolumeAPI defines the public interface for volume operations.
@@ -78,7 +80,7 @@ func (op *Operation) VolumeCreate(ctx context.Context, input inputs.VolumeCreate
 }
 
 // VolumeRemove removes volumes by name or ID.
-// Handles partial-match error reporting and stopped-VM volume_ids cleanup.
+// Forced removal requires authoritative stopped observations for configured VM references.
 func (op *Operation) VolumeRemove(ctx context.Context, input inputs.VolumeInput, force bool) *errs.BatchResult {
 	if err := input.Validate(); err != nil {
 		inputErr := errs.WrapMsg(errs.CodeVolumeNotFound, err.Error(), err, errs.WithClass(errs.ClassValidation))
@@ -129,73 +131,14 @@ func (op *Operation) VolumeRemove(ctx context.Context, input inputs.VolumeInput,
 		selectorVolumeIndexes[i] = index
 	}
 	results := make([]errs.OperationResult, 0, len(volumes))
-	// Batch-enrich with VM references for VM attachment check
-	if len(volumes) > 0 {
-		op.Enr.EnrichVolume(ctx, volumes, "vm")
-	}
 	for _, vol := range volumes {
-		// Shareable read-only volumes are treated as not attached
-		// since we can't track individual VM attachments for them.
-		isEffectivelyAttached := vol.Status == model.VolumeStatusAttached && !(vol.IsShareable && vol.IsReadOnly)
-		if isEffectivelyAttached && !force {
-			results = append(results, errs.OperationResult{
-				Status:  "error",
-				Code:    "volume.remove_failed",
-				Message: fmt.Sprintf("Volume '%s' is attached to a VM. Use --force to remove anyway.", vol.Name),
-				Item:    vol,
-			})
-			continue
-		}
-		// Force permits removal of an attached volume only after the authoritative
-		// runtime observation proves its VM stopped. It does not hot-unplug a guest.
-		if vol.Status == model.VolumeStatusAttached && force {
-			if vol.VMID == nil || *vol.VMID == "" {
-				results = append(results, errs.OperationResult{Status: "error", Code: "volume.remove_failed",
-					Message: "attached volume has no VM identity", Item: vol})
-				continue
-			}
-			vmItem, resolveErr := op.Repos.VM.Get(ctx, *vol.VMID)
-			if resolveErr != nil {
-				results = append(results, errs.OperationResult{Status: "error", Code: "volume.remove_failed",
-					Message: "failed to resolve attached VM", Item: vol, Exception: resolveErr})
-				continue
-			}
-			if vmItem == nil {
-				results = append(results, errs.OperationResult{Status: "error", Code: "volume.remove_failed",
-					Message: "attached VM is missing", Item: vol})
-				continue
-			}
-			if err := op.reconcileVMRuntimeStatus(ctx, []*model.VMItem{vmItem}); err != nil {
-				results = append(results, errs.OperationResult{Status: "error", Code: "volume.remove_failed",
-					Message: "failed to admit attached VM runtime", Item: vol, Exception: err})
-				continue
-			}
-			if vmItem.Status != model.VMStatusStopped {
-				results = append(results, errs.OperationResult{Status: "error", Code: "volume.remove_failed",
-					Message: fmt.Sprintf(
-						"volume '%s' is attached to a VM that is not stopped. Stop the VM before removing it.",
-						vol.Name,
-					),
-					Item: vol})
-				continue
-			}
-			if vmItem.VolumeIDs != nil {
-				// Remove this volume from VM's volume_ids
-				var newIDs []string
-				for _, vid := range vmItem.VolumeIDs {
-					if vid != vol.ID {
-						newIDs = append(newIDs, vid)
-					}
-				}
-				vmItem.VolumeIDs = newIDs
-				if err := op.Repos.VM.Upsert(ctx, vmItem); err != nil {
-					results = append(results, errs.OperationResult{Status: "error", Code: "volume.remove_failed",
-						Message: "failed to persist detached VM volume list", Item: vol, Exception: err})
-					continue
-				}
-			}
-		}
-		if err := op.Services.Volume.Remove(ctx, vol); err != nil {
+		if err := op.removeVolume(
+			ctx,
+			vol,
+			force,
+			op.refreshVMRuntimeStatus,
+			volume.RemoveBacking,
+		); err != nil {
 			results = append(results, errs.OperationResult{
 				Status:    "error",
 				Code:      "volume.remove_failed",
@@ -220,6 +163,68 @@ func (op *Operation) VolumeRemove(ctx context.Context, input inputs.VolumeInput,
 		selectorResults[i] = results[selectorVolumeIndexes[i]]
 	}
 	return &errs.BatchResult{Items: selectorResults}
+}
+
+// removeVolume checks configured references before asking root to remove the exact backing.
+func (op *Operation) removeVolume(
+	ctx context.Context,
+	vol *model.VolumeItem,
+	force bool,
+	observe func(context.Context, []*model.VMItem, bool) error,
+	removeBacking func(context.Context, string) error,
+) error {
+	references, err := op.Repos.VM.FindByVolumeID(ctx, vol.ID)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "read configured volume references", err)
+	}
+	hasOwner := vol.VMID != nil && *vol.VMID != ""
+	if !force && (len(references) > 0 || hasOwner) {
+		return errs.New(errs.CodeVolumeError,
+			"volume is attached to a VM. Stop the referencing VMs and retry with --force",
+			errs.WithClass(errs.ClassConflict))
+	}
+
+	referenceIDs := make([]string, 0, len(references))
+	for _, item := range references {
+		referenceIDs = append(referenceIDs, item.ID)
+	}
+	slices.Sort(referenceIDs)
+	if hasOwner && !slices.Contains(referenceIDs, *vol.VMID) {
+		// The writable-volume marker can survive an interrupted attachment projection.
+		owner, err := op.Repos.VM.Get(ctx, *vol.VMID)
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "read recorded volume owner", err)
+		}
+		if owner == nil {
+			return errs.New(errs.CodeVolumeError, "recorded volume owner is missing",
+				errs.WithClass(errs.ClassConflict))
+		}
+		references = append(references, owner)
+	}
+	if len(references) > 0 {
+		if err := observe(ctx, references, false); err != nil {
+			return errs.WrapMsg(errs.CodeVolumeError, "observe the runtime of referencing VMs", err)
+		}
+		for _, item := range references {
+			if item.Status != model.VMStatusStopped {
+				return errs.New(errs.CodeVolumeError,
+					fmt.Sprintf("referencing VM '%s' must be stopped before removing the volume", item.Name),
+					errs.WithClass(errs.ClassConflict))
+			}
+		}
+	}
+
+	if err := removeBacking(ctx, vol.ID); err != nil {
+		return err
+	}
+	if err := op.Repos.Volume.RemoveProjection(ctx, vol.ID, vol.VMID, referenceIDs); err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError,
+			"volume backing was removed. Retry the same removal to update the volume and VM records", err,
+			errs.WithClass(errs.ClassRetryable), errs.WithEntity(vol.ID), errs.WithDetails(map[string]any{
+				"backing_removed": true, "projection_failed": true,
+			}))
+	}
+	return nil
 }
 
 // VolumeInspect returns detailed volume info as a raw dictionary.

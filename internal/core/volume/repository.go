@@ -26,6 +26,10 @@ type Repository interface {
 	// Delete removes a volume by ID. No-op if not found.
 	Delete(ctx context.Context, id string) error
 
+	// RemoveProjection atomically clears the exact volume and its configured VM references.
+	// The expected VM IDs must be sorted and verified before authoritative storage removal.
+	RemoveProjection(ctx context.Context, volumeID string, expectedOwner *string, expectedVMIDs []string) error
+
 	// FindByIDs returns all volumes matching the given IDs.
 	FindByIDs(ctx context.Context, ids []string) ([]*model.VolumeItem, error)
 

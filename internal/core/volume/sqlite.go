@@ -3,12 +3,15 @@ package volume
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"slices"
 
 	"github.com/jmoiron/sqlx"
 
 	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 type sqliteRepo struct {
@@ -74,6 +77,82 @@ func (r *sqliteRepo) Upsert(ctx context.Context, v *model.VolumeItem) error {
 func (r *sqliteRepo) Delete(ctx context.Context, id string) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM volumes WHERE id = ?`, id)
 	return err
+}
+
+func (r *sqliteRepo) RemoveProjection(
+	ctx context.Context,
+	volumeID string,
+	expectedOwner *string,
+	expectedVMIDs []string,
+) (returnErr error) {
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "begin volume removal projection", err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			returnErr = errs.WrapMsg(errs.CodeDatabaseError, "roll back volume removal projection",
+				errors.Join(returnErr, err))
+		}
+	}()
+
+	// Acquire the SQLite writer with an exact owner check before reading the current membership.
+	deleted, err := tx.ExecContext(ctx, `DELETE FROM volumes WHERE id = ? AND vm_id IS ?`, volumeID, expectedOwner)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "delete exact volume projection", err)
+	}
+	count, err := deleted.RowsAffected()
+	if err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "read volume removal count", err)
+	}
+
+	const reference = `EXISTS (
+		SELECT 1 FROM json_each(NULLIF(vm_instances.volume_ids, '')) WHERE type = 'text' AND value = ?
+	)`
+	var currentVMIDs []string
+	if err := tx.SelectContext(ctx, &currentVMIDs,
+		`SELECT id FROM vm_instances WHERE `+reference+` ORDER BY id`, volumeID); err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "verify configured volume references", err)
+	}
+	if count == 0 && len(currentVMIDs) == 0 {
+		var present bool
+		if err := tx.GetContext(
+			ctx,
+			&present,
+			`SELECT EXISTS (SELECT 1 FROM volumes WHERE id = ?)`,
+			volumeID,
+		); err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "verify absent volume projection", err)
+		}
+		if !present {
+			// Another removal already committed the same exact projection.
+			return nil
+		}
+	}
+	if count != 1 || !slices.Equal(currentVMIDs, expectedVMIDs) {
+		return errs.New(errs.CodeDatabaseError, "volume ownership or configured VM references changed")
+	}
+
+	if len(currentVMIDs) > 0 {
+		updated, err := tx.ExecContext(ctx, `UPDATE vm_instances SET volume_ids = (
+			SELECT json_group_array(value ORDER BY key) FROM json_each(vm_instances.volume_ids)
+			WHERE NOT (type = 'text' AND value = ?)
+		), updated_at = CURRENT_TIMESTAMP WHERE `+reference, volumeID, volumeID)
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "clear configured volume references", err)
+		}
+		count, err := updated.RowsAffected()
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "read cleared volume reference count", err)
+		}
+		if count != int64(len(currentVMIDs)) {
+			return errs.New(errs.CodeDatabaseError, "volume removal projection did not clear every observed reference")
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "commit volume removal projection", err)
+	}
+	return nil
 }
 
 func (r *sqliteRepo) FindByIDs(ctx context.Context, ids []string) ([]*model.VolumeItem, error) {

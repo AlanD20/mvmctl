@@ -74,27 +74,6 @@ func (s *Service) CreateDisk(ctx context.Context, vol *model.VolumeItem) (*model
 	return vol, nil
 }
 
-// Remove deletes authoritative storage before removing its local database projection.
-func (s *Service) Remove(ctx context.Context, volume *model.VolumeItem) error {
-	cacheRoot, err := infra.GetCacheDir()
-	if err != nil {
-		return err
-	}
-	if _, err := jailer.NewProtectedVolumeClient().Remove(ctx, jailer.ProtectedVolumeRemoveRequest{
-		CacheRoot: cacheRoot, VolumeID: volume.ID,
-	}); err != nil {
-		slog.Error("remove authoritative volume storage", "volume_id", volume.ID, "error", err)
-		return err
-	}
-	if err := s.repo.Delete(ctx, volume.ID); err != nil {
-		slog.Error("delete removed volume projection", "volume_id", volume.ID, "error", err)
-		return errs.WrapMsg(errs.CodeVolumeError,
-			"volume storage was removed; retry to remove its local database record", err)
-	}
-
-	return nil
-}
-
 // ResizeDisk resizes a disk file and updates the DB record.
 func (s *Service) ResizeDisk(
 	ctx context.Context,
