@@ -20,8 +20,12 @@ type Repository interface {
 	// List returns all SSH keys ordered by created_at.
 	List(ctx context.Context) ([]*model.SSHKeyItem, error)
 
-	// Upsert inserts or replaces an SSH key record.
+	// Upsert inserts a key or updates its existing fingerprint.
 	Upsert(ctx context.Context, key *model.SSHKeyItem) error
+
+	// Replace publishes a key only if the expected name and file owner still match.
+	// A nil previous record requires an unused name and fingerprint.
+	Replace(ctx context.Context, previous, next *model.SSHKeyItem) error
 
 	// UpdateManyIsPresent bulk updates the is_present flag for multiple keys.
 	UpdateManyIsPresent(ctx context.Context, ids []string, present bool) error
@@ -37,4 +41,25 @@ type Repository interface {
 
 	// ClearDefaults clears all default SSH keys.
 	ClearDefaults(ctx context.Context) error
+}
+
+func sameCatalogKeyOwner(first, second *model.SSHKeyItem) bool {
+	if first == nil || second == nil {
+		return first == second
+	}
+	return first.ID == second.ID && first.Name == second.Name && first.Fingerprint == second.Fingerprint &&
+		first.PublicKeyPath == second.PublicKeyPath && first.ManagedKeyIdentity == second.ManagedKeyIdentity &&
+		sameNullablePath(first.PrivateKeyPath, second.PrivateKeyPath)
+}
+
+func keyReplacementRetiresReference(current, next *model.SSHKeyItem) bool {
+	return current.ID != next.ID || current.PublicKeyPath != next.PublicKeyPath ||
+		!sameNullablePath(current.PrivateKeyPath, next.PrivateKeyPath)
+}
+
+func sameNullablePath(first, second *string) bool {
+	if first == nil || second == nil {
+		return first == second
+	}
+	return *first == *second
 }

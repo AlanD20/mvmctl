@@ -74,7 +74,7 @@ func (op *Operation) KeyCreate(ctx context.Context, input inputs.KeyCreateInput)
 		Overwrite:  resolved.Overwrite,
 		SetDefault: resolved.SetDefault,
 	}
-	keyItem, err := op.Services.Key.CreateKeypair(ctx, params)
+	keyItem, err := op.Services.Key.CreateKeypair(ctx, params, op.checkKeyVMReferences)
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeKeyCreateFailed, fmt.Sprintf("Key creation failed: %v", err), err)
 	}
@@ -129,6 +129,7 @@ func (op *Operation) KeyImport(ctx context.Context, input inputs.KeyImportInput)
 		pubKeyContent,
 		input.Overwrite,
 		input.SetDefault,
+		op.checkKeyVMReferences,
 	)
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeKeyAddFailed, fmt.Sprintf("Failed to add key: %v", err), err)

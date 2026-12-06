@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"mvmctl/internal/core/key"
@@ -60,6 +61,31 @@ func (r *KeyRepo) Upsert(_ context.Context, k *model.SSHKeyItem) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.keys[k.ID] = k
+	return nil
+}
+
+func (r *KeyRepo) Replace(_ context.Context, previous, next *model.SSHKeyItem) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var current *model.SSHKeyItem
+	for _, item := range r.keys {
+		if item.Name == next.Name {
+			current = item
+			break
+		}
+	}
+	if current == nil && previous != nil || current != nil &&
+		(previous == nil || current.ID != previous.ID || current.ManagedKeyIdentity != previous.ManagedKeyIdentity) {
+		return fmt.Errorf("key catalog owner changed before replacement")
+	}
+	if other := r.keys[next.ID]; other != nil && other != current {
+		return fmt.Errorf("key fingerprint already exists")
+	}
+	if current != nil {
+		next.IsDefault = next.IsDefault || current.IsDefault
+		delete(r.keys, current.ID)
+	}
+	r.keys[next.ID] = next
 	return nil
 }
 
