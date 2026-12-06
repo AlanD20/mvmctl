@@ -164,7 +164,7 @@ def test_remote_source_drift_prevents_a_runtime_receipt(orchestrator, namespace,
         q._runtime_source(orchestrator,namespace,'/owned/task',dict(payload={'tests/system/test_fixture.py':'a'*64}))
 
 
-@pytest.mark.parametrize('fault',[None,'missing','malformed','deselected','wrong_nodes'])
+@pytest.mark.parametrize('fault',[None,'missing','malformed','deselected','wrong_nodes','junit_parse','junit_node'])
 def test_remote_pytest_needs_strict_literal_reports(orchestrator,namespace,monkeypatch,tmp_path,fault):
     q=orchestrator.qualification_vm
     evidence=__import__('system_test_evidence')
@@ -184,7 +184,9 @@ def test_remote_pytest_needs_strict_literal_reports(orchestrator,namespace,monke
     def fetch(o,ns,path):
         if path.endswith('nodes.json'):
             return _node_report(['tests/system/network/test_other.py::other'] if fault=='wrong_nodes' else nodes)
-        if path.endswith('pytest.xml'):return _junit(evidence,nodes)
+        if path.endswith('pytest.xml'):
+            if fault=='junit_parse':return b'<broken'
+            return _junit(evidence,[files[0]+'::other'] if fault=='junit_node' else nodes)
         if fault=='missing':raise RuntimeError('report missing')
         if fault=='malformed':return b'{}'
         raw=json.loads(_complete_pytest_outcome_report())
@@ -199,6 +201,8 @@ def test_remote_pytest_needs_strict_literal_reports(orchestrator,namespace,monke
     else:
         with pytest.raises(RuntimeError):q._pytest(*args,capture=capture)
         assert capture.report_cleanup is None and not any('unlink' in script for script in calls)
+        assert (task/'floating_ip.nodes.json').exists()
+        assert (task/'floating_ip.xml').exists()
 
 
 def test_absent_worker_fixture_cannot_start_fault_pytest(execution,monkeypatch):

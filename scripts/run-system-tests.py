@@ -1009,12 +1009,16 @@ _PYTEST_KILL_GRACE = 10
 
 
 class _PytestTimeout(subprocess.TimeoutExpired):
-    """A local pytest deadline always retains the host for reconciliation."""
+    """An interrupted local run retains the host for reconciliation."""
 
-    def __init__(self, cmd, timeout, result, shutdown):
+    def __init__(self, cmd, timeout, result, shutdown, *, interruption=None, group_stopped=False, reason=None):
         super().__init__(cmd, timeout, output=result.stdout, stderr=result.stderr)
+        self.result = result
         self.returncode = result.returncode
         self.shutdown = shutdown
+        self.interruption = interruption
+        self.group_stopped = group_stopped
+        self.reason = reason
         self.report_errors = []
 
     def __str__(self):
@@ -1029,7 +1033,10 @@ class _PytestTimeout(subprocess.TimeoutExpired):
             remaining = BUILDER_PULL_OUTPUT_LIMIT - len(marker)
             head = remaining // 2
             output = output[:head] + marker + output[-(remaining - head):]
-        return (f"{super().__str__()}\n{output}\n"
+        reason = self.reason or super().__str__()
+        if self.interruption is not None:
+            reason = f"Host-direct pytest interrupted by {self.interruption.name}"
+        return (f"{reason}\n{output}\n"
                 f"pytest caller rc: {self.returncode}; shutdown: {'; '.join(self.shutdown)}\n"
                 "Host retained for reconciliation; ordinary group shutdown does not prove privileged quiescence."
                 + ("\n" + "; ".join(self.report_errors) if self.report_errors else ""))
@@ -1064,6 +1071,8 @@ def _pytest_group_members(identity, deadline):
             continue
         if int(fields[3]) != pid or int(fields[19]) < started:
             raise RuntimeError(f"pytest group identity mismatch at PID {entry.name}")
+        if fields[0] in ("Z", "X"):
+            continue
         members.append((int(entry.name), int(fields[19]), fields[0]))
         if len(members) >= 64:
             raise RuntimeError(f"pytest group membership exceeds observation bound: {members}")
@@ -1095,14 +1104,11 @@ def _stop_timed_out_pytest(process, identity, startup_error):
             if sig == signal.SIGINT:
                 time.sleep(_PYTEST_INTERRUPT_GRACE)
     deadline = time.monotonic() + _PYTEST_KILL_GRACE
-    try:
-        process.wait(timeout=max(0, deadline - time.monotonic()))
-        shutdown.append(f"caller reaped: {process.returncode}")
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        shutdown.append(f"containment uncertain: bounded caller reap failed: {exc}")
+    group_stopped = False
     if identity is not None:
         members = None
         try:
+            # Keep the group number anchored until there are no live members.
             members = _pytest_group_members(identity, deadline)
             while members and time.monotonic() < deadline:
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
@@ -1110,10 +1116,30 @@ def _stop_timed_out_pytest(process, identity, startup_error):
             if members:
                 shutdown.append(f"containment uncertain: remaining group members: {members}")
             else:
-                shutdown.append("ordinary group observed absent")
+                shutdown.append("no live ordinary group members observed")
+                group_stopped = True
         except (OSError, ValueError, IndexError, RuntimeError) as exc:
             shutdown.append(f"containment uncertain: group observation unavailable: {exc}; last members: {members}")
-    return shutdown
+    try:
+        process.wait(timeout=max(0, deadline - time.monotonic()))
+        shutdown.append(f"caller reaped: {process.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        shutdown.append(f"containment uncertain: bounded caller reap failed: {exc}")
+        group_stopped = False
+    return shutdown, group_stopped
+
+
+def _wait_unreaped_pytest(process, timeout, cancelled):
+    deadline = time.monotonic() + timeout
+    while not cancelled():
+        completed = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if completed is not None:
+            return not cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+    return False
 
 
 def _run_pytest(
@@ -1136,40 +1162,76 @@ def _run_pytest(
     env.setdefault("MVM_ASSET_MIRROR", ASSET_MIRROR_HOST)
     if extra_env:
         env.update(extra_env)
-    # Files permit bounded snapshots even if a detached descendant keeps an fd.
-    with tempfile.TemporaryFile(mode="w+") as stdout, tempfile.TemporaryFile(mode="w+") as stderr:
-        process = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=True, env=env, start_new_session=True)
-        identity = startup_error = None
-        try:
-            identity = _pytest_process_identity(process.pid)
-        except (OSError, ValueError, IndexError, RuntimeError) as exc:
-            startup_error = exc
-        shutdown = None
-        try:
-            process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            shutdown = _stop_timed_out_pytest(process, identity, startup_error)
-        captured = []
-        for stream in (stdout, stderr):
+    interruption = None
+
+    def cancel(signum, _frame):
+        nonlocal interruption
+        if interruption is None:
+            interruption = signal.Signals(signum)
+
+    previous = {}
+    try:
+        # Tier 3 runs on the orchestrator main thread. Latch cancellation from
+        # before launch through reaping so a second signal cannot interrupt cleanup.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, cancel)
+        if interruption is not None:
+            result = subprocess.CompletedProcess(cmd, None, "", "")
+            raise _PytestTimeout(cmd, timeout, result, [], interruption=interruption, group_stopped=True)
+
+        # Files permit bounded snapshots even if a detached descendant keeps an fd.
+        with tempfile.TemporaryFile(mode="w+") as stdout, tempfile.TemporaryFile(mode="w+") as stderr:
+            process = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=True, env=env, start_new_session=True)
+            identity = startup_error = None
             try:
-                size = os.fstat(stream.fileno()).st_size
-                if shutdown is not None and size > 2 * BUILDER_PULL_OUTPUT_LIMIT:
-                    raw = (os.pread(stream.fileno(), BUILDER_PULL_OUTPUT_LIMIT, 0)
-                           + b"\n... local pytest timeout output truncated ...\n"
-                           + os.pread(stream.fileno(), BUILDER_PULL_OUTPUT_LIMIT, size - BUILDER_PULL_OUTPUT_LIMIT))
-                else:
-                    raw = os.pread(stream.fileno(), size, 0)
-            except OSError as exc:
-                if shutdown is None:
-                    raise
-                shutdown.append(f"timeout output snapshot failed: {exc}")
-                raw = b""
-            captured.append(raw.decode(stream.encoding, errors="replace" if shutdown is not None else stream.errors)
-                            .replace("\r\n", "\n").replace("\r", "\n"))
-        result = subprocess.CompletedProcess(cmd, process.returncode, *captured)
-    if shutdown is not None:
-        raise _PytestTimeout(cmd, timeout, result, shutdown)
-    return result
+                identity = _pytest_process_identity(process.pid)
+            except (OSError, ValueError, IndexError, RuntimeError) as exc:
+                startup_error = exc
+            shutdown, group_stopped, reason = None, False, None
+            try:
+                finished = _wait_unreaped_pytest(process, timeout, lambda: interruption is not None)
+                if finished:
+                    if identity is None:
+                        raise RuntimeError(f"startup identity unavailable: {startup_error}")
+                    finished = not _pytest_group_members(identity, time.monotonic() + _PYTEST_KILL_GRACE)
+                    if not finished:
+                        reason = "Host-direct pytest exited with live ordinary group members"
+            except (OSError, ValueError, IndexError, RuntimeError) as exc:
+                finished = False
+                reason = f"Host-direct pytest supervision failed: {exc}"
+            if finished and interruption is None:
+                process.wait()
+                group_stopped = True
+            else:
+                shutdown, group_stopped = _stop_timed_out_pytest(process, identity, startup_error)
+            captured = []
+            for stream in (stdout, stderr):
+                try:
+                    size = os.fstat(stream.fileno()).st_size
+                    if (shutdown is not None or interruption is not None) and size > 2 * BUILDER_PULL_OUTPUT_LIMIT:
+                        raw = (os.pread(stream.fileno(), BUILDER_PULL_OUTPUT_LIMIT, 0)
+                               + b"\n... local pytest timeout output truncated ...\n"
+                               + os.pread(stream.fileno(), BUILDER_PULL_OUTPUT_LIMIT, size - BUILDER_PULL_OUTPUT_LIMIT))
+                    else:
+                        raw = os.pread(stream.fileno(), size, 0)
+                except OSError as exc:
+                    if shutdown is None:
+                        raise
+                    shutdown.append(f"timeout output snapshot failed: {exc}")
+                    raw = b""
+                captured.append(raw.decode(stream.encoding, errors="replace")
+                                .replace("\r\n", "\n").replace("\r", "\n"))
+            result = subprocess.CompletedProcess(cmd, process.returncode, *captured)
+        if shutdown is not None or interruption is not None:
+            if shutdown is None:
+                shutdown = ["no live ordinary group members observed before normal reap"]
+            raise _PytestTimeout(
+                cmd, timeout, result, shutdown, interruption=interruption, group_stopped=group_stopped, reason=reason,
+            )
+        return result
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 # ============================================================================
@@ -2512,43 +2574,29 @@ def _run_remote_pytest(
             check=False,
             timeout=timeout,
         )
-        if evidence is not None:
-            evidence.record_native(pytest_result)
-        retrieve_result = mvm(
-            "exec",
-            vm_name,
-            "--user",
-            "runner",
-            "--timeout",
-            "10",
-            "--",
-            f"head -c {MAX_PYTEST_OUTCOME_REPORT_BYTES + 1} -- "
-            f"{shlex.quote(report_path)}",
-            check=False,
-            timeout=30,
-        )
-        if retrieve_result.returncode != 0:
-            detail = (retrieve_result.stderr or "").strip() or "report read failed"
-            raise RuntimeError(
-                f"remote pytest outcome report is missing: {detail}"
+
+        def read_report(name):
+            if name == "outcomes.json":
+                path, limit = report_path, MAX_PYTEST_OUTCOME_REPORT_BYTES
+            else:
+                path, limit = node_directory + "/" + name, MAX_OUTPUT_BYTES
+            retrieved = mvm(
+                "exec", vm_name, "--user", "runner", "--timeout", "10", "--",
+                f"head -c {limit + 1} -- {shlex.quote(path)}", check=False, timeout=30,
             )
+            if retrieved.returncode != 0:
+                detail = (retrieved.stderr or "").strip() or "report read failed"
+                kind = "outcome report" if name == "outcomes.json" else "literal node/JUnit report"
+                raise RuntimeError(f"remote pytest {kind} is missing: {detail}")
+            return retrieved.stdout.encode()
+
         if evidence is not None:
-            evidence.record_outcomes(retrieve_result.stdout.encode())
-        raw_nodes = None
-        if evidence is not None:
-            for name, retain in (("nodes.json", evidence.record_nodes), ("pytest.xml", evidence.record_junit)):
-                retrieved = mvm("exec", vm_name, "--user", "runner", "--timeout", "10", "--",
-                                f"head -c {MAX_OUTPUT_BYTES + 1} -- {shlex.quote(node_directory + '/' + name)}", check=False, timeout=30)
-                if retrieved.returncode != 0:
-                    raise RuntimeError(f"remote literal node/JUnit report is missing: {name}")
-                retain(retrieved.stdout.encode())
-                if name == "nodes.json":
-                    raw_nodes = retrieved.stdout.encode()
-        outcomes = require_complete_pytest_outcomes(
-            retrieve_result.stdout.encode(), process_returncode=pytest_result.returncode,
-        )
-        if evidence is not None:
-            evidence.require_nodes(raw_nodes, pytest_result.returncode, outcomes)
+            reports = evidence.retain_reports(pytest_result, read_report)
+            evidence.require_reports(pytest_result.returncode, reports)
+        else:
+            require_complete_pytest_outcomes(
+                read_report("outcomes.json"), process_returncode=pytest_result.returncode,
+            )
     except Exception as exc:
         execution_error = exc
     finally:
@@ -2610,61 +2658,63 @@ def _run_local_pytest(
     evidence: DomainEvidence | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str | None]:
     """Run host-direct pytest with a private report and checked cleanup."""
-    report_directory = tempfile.TemporaryDirectory(
-        prefix=f"mvmctl-pytest-{domain}-",
-        **({"dir": evidence.task} if evidence is not None else {}),
-    )
-    report_path = Path(report_directory.name) / "outcomes.json"
+    # Retained reconciliation scratch must stay outside the sealed evidence task.
+    report_directory = Path(tempfile.mkdtemp(prefix=f"mvmctl-pytest-{domain}-"))
+    report_path = report_directory / "outcomes.json"
     pytest_result: subprocess.CompletedProcess[str] | None = None
     validation_failures: list[str] = []
     execution_error: Exception | None = None
     try:
+        extra_env = {PYTEST_OUTCOME_REPORT_ENV: str(report_path), "TMPDIR": str(report_directory / "tmp")}
+        (report_directory / "tmp").mkdir(mode=0o700)
+        node_path = None
         if evidence is not None:
             expected = {path: digest for path, digest in evidence.source_payload.items()
                         if path.startswith("tests/system/") or path in ("scripts/system_test_evidence.py", "scripts/system_test_outcomes.py")}
             observed = {path: _sha256_runner_input(_REPO_ROOT / path) for path in expected}
             evidence.record_runtime_source(json.dumps(observed, sort_keys=True).encode(), expected)
-        node_path = Path(report_directory.name) / "nodes.json" if evidence is not None else None
-        if node_path is not None:
-            (node_path.parent / "tmp").mkdir(mode=0o700)
+            node_path = report_directory / "nodes.json"
+            extra_env.update({NODE_REPORT_ENV: str(node_path), "PYTHONPATH": str(_REPO_ROOT / "scripts"),
+                              "PYTHONDONTWRITEBYTECODE": "1"})
         pytest_result = _run_pytest(
-            test_files,
-            timeout=timeout,
-            extra_env={PYTEST_OUTCOME_REPORT_ENV: str(report_path), **({NODE_REPORT_ENV: str(node_path),
-                "PYTHONPATH": str(_REPO_ROOT / "scripts"), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(node_path.parent / "tmp")} if evidence is not None else {})},
-            **({"node_report": node_path} if evidence is not None else {}),
+            test_files, timeout=timeout, extra_env=extra_env,
+            **({"node_report": node_path} if node_path is not None else {}),
         )
         if evidence is not None:
-            evidence.record_native(pytest_result)
-        payload = read_pytest_outcome_report(report_path)
-        if evidence is not None:
-            evidence.record_outcomes(payload)
-            raw_nodes = evidence.record_local_node_reports(node_path)
-        outcomes = require_complete_pytest_outcomes(
-            payload,
-            process_returncode=pytest_result.returncode,
-        )
-        if evidence is not None:
-            evidence.require_nodes(raw_nodes, pytest_result.returncode, outcomes)
+            reports = evidence.retain_local_reports(pytest_result, report_directory)
+            evidence.require_reports(pytest_result.returncode, reports)
+        else:
+            require_complete_pytest_outcomes(
+                read_pytest_outcome_report(report_path), process_returncode=pytest_result.returncode,
+            )
     except subprocess.TimeoutExpired as exc:
         execution_error = exc if isinstance(exc, _PytestTimeout) else _PytestTimeout(
             exc.cmd, exc.timeout,
             subprocess.CompletedProcess(exc.cmd, None, exc.stdout, exc.stderr),
             ["containment uncertain: no owned group shutdown receipt"],
         )
+        if evidence is not None:
+            native = exc.result if isinstance(exc, _PytestTimeout) else None
+            try:
+                evidence.retain_local_reports(native, report_directory)
+            except Exception as error:
+                validation_failures.append(f"local interrupted report retention incomplete: {error}")
     except Exception as exc:
         execution_error = exc
     finally:
-        try:
-            report_directory.cleanup()
-            if evidence is not None:
-                evidence.report_cleanup = True
-        except Exception as exc:
+        if isinstance(execution_error, _PytestTimeout) and not execution_error.group_stopped:
             if evidence is not None:
                 evidence.report_cleanup = False
-            validation_failures.append(
-                f"local outcome report cleanup failed: {exc}"
-            )
+            validation_failures.append(f"local pytest scratch retained for reconciliation: {report_directory}")
+        else:
+            try:
+                shutil.rmtree(report_directory)
+                if evidence is not None:
+                    evidence.report_cleanup = True
+            except Exception as exc:
+                if evidence is not None:
+                    evidence.report_cleanup = False
+                validation_failures.append(f"local outcome report cleanup failed: {exc}")
 
     if isinstance(execution_error, _PytestTimeout):
         execution_error.report_errors.extend(validation_failures)
@@ -4724,7 +4774,7 @@ def main() -> None:
     if evidence is not None:
         evidence.close(all_results, source_identity(_REPO_ROOT))
     if requires_reconciliation:
-        log("HOST RETAINED FOR RECONCILIATION / RELEASE VERDICT INCOMPLETE: pytest timed out; scheduling stopped")
+        log("HOST RETAINED FOR RECONCILIATION / RELEASE VERDICT INCOMPLETE: pytest did not finish normally; scheduling stopped")
         print_summary(all_results)
         sys.exit(1)
     if args.release_qualification:

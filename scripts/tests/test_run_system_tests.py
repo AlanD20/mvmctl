@@ -2527,7 +2527,9 @@ def test_tier3_timeout_preserves_bounded_captured_output(
         if output_kind == "bytes":
             assert "\ufffd\n[stderr]" in output
     assert len(report_directories) == 1
-    assert not report_directories[0].exists()
+    assert report_directories[0].is_dir()
+    assert str(report_directories[0]) in result["output"]
+    orchestrator.shutil.rmtree(report_directories[0])
 
 
 @pytest.mark.parametrize("returncode", [0, 7])
@@ -2551,9 +2553,10 @@ def test_local_pytest_normal_result_preserves_launch_and_does_not_signal(
     assert kwargs["env"]["EXPLICIT"] == "yes" and kwargs["env"]["NO_COLOR"] == "1"
 
 
+@pytest.mark.parametrize("interruption", [None, signal.SIGINT, signal.SIGTERM])
 @pytest.mark.parametrize("leader_exits", [False, True], ids=["leader-ignores", "leader-exits-zero"])
-def test_local_pytest_timeout_holds_leader_and_kills_live_descendant(
-    orchestrator, monkeypatch, tmp_path, leader_exits,
+def test_local_pytest_interruption_holds_leader_and_kills_live_descendant(
+    orchestrator, monkeypatch, tmp_path, leader_exits, interruption,
 ):
     ready, release, marker = (tmp_path / name for name in ("ready", "release", "late-marker"))
     script = (
@@ -2592,11 +2595,16 @@ def test_local_pytest_timeout_holds_leader_and_kills_live_descendant(
             waits.append(tuple(signals))
             return original_wait(**wait_kwargs)
         process.wait = wait
+        if interruption is not None:
+            os.kill(os.getpid(), interruption)
         return process
 
     def signal_group(pid, sig):
         if sig == signal.SIGKILL:
-            assert waits == [()], "leader was reaped or waited during interrupt grace"
+            assert waits == [], "leader was reaped or waited during interrupt grace"
+            if interruption is not None:
+                # A repeated cancellation must leave shutdown under our supervision.
+                os.kill(os.getpid(), interruption)
             assert processes[0].returncode is None
             state = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             if leader_exits:
@@ -2614,6 +2622,8 @@ def test_local_pytest_timeout_holds_leader_and_kills_live_descendant(
         assert signals == [signal.SIGINT, signal.SIGKILL]
         assert captured.value.returncode == (0 if leader_exits else -signal.SIGKILL)
         assert captured.value.stdout == "setup ready\n"
+        assert captured.value.interruption == interruption
+        assert captured.value.group_stopped is True
         assert "Host retained for reconciliation" in str(captured.value)
         for fd in owned_fds:
             poller = select.poll()
@@ -2648,8 +2658,6 @@ def test_local_pytest_timeout_preserves_shutdown_diagnostics(orchestrator, monke
         kwargs["stdout"].flush()
         def wait(**_kwargs):
             waits.append(True)
-            if len(waits) == 1:
-                raise subprocess.TimeoutExpired(cmd, 0.01)
             if fault == "reap":
                 raise OSError("injected reap refusal")
             process.returncode = 0
@@ -2670,6 +2678,7 @@ def test_local_pytest_timeout_preserves_shutdown_diagnostics(orchestrator, monke
     monkeypatch.setattr(orchestrator, "_pytest_process_identity", read_identity)
     monkeypatch.setattr(orchestrator.os, "killpg", send)
     monkeypatch.setattr(orchestrator, "_pytest_group_members", observe)
+    monkeypatch.setattr(orchestrator, "_wait_unreaped_pytest", lambda *_args: False)
     monkeypatch.setattr(orchestrator, "_PYTEST_INTERRUPT_GRACE", 0)
     with pytest.raises(orchestrator._PytestTimeout) as captured:
         orchestrator._run_pytest(["unused"], timeout=0.01)
@@ -2685,9 +2694,9 @@ def test_local_pytest_timeout_preserves_shutdown_diagnostics(orchestrator, monke
         assert "containment uncertain" in text and "injected" in text
 
 
-@pytest.mark.parametrize("timed_out", [True, False], ids=["timeout-stops", "ordinary-failure-continues"])
-def test_local_pytest_timeout_stops_domains_and_later_tiers_and_closes_failed_evidence(
-    orchestrator, monkeypatch, tmp_path, capsys, timed_out,
+@pytest.mark.parametrize("stop", ["timeout", "interrupt", "uncertain", None])
+def test_local_pytest_interruption_stops_domains_and_later_tiers_and_closes_failed_evidence(
+    orchestrator, monkeypatch, tmp_path, capsys, stop,
 ):
     tier1 = {"cli": ["tests/system/cli/test_cli.py"]}
     tier3 = {"env": ["tests/system/env/test_env.py"], "fresh_env": ["tests/system/vm/test_vm_fresh_env.py"]}
@@ -2719,14 +2728,20 @@ def test_local_pytest_timeout_stops_domains_and_later_tiers_and_closes_failed_ev
     monkeypatch.setattr(orchestrator, "source_identity", lambda _root: source)
     monkeypatch.setattr(orchestrator.sys, "argv", ["run-system-tests.py", "--tier", "3,1", "--host-direct",
                                                  "--record-evidence", str(task)])
-    executed = []
-    error = orchestrator._PytestTimeout(["pytest"], 600,
-        subprocess.CompletedProcess(["pytest"], 0, "shutdown output\n", ""),
-        ["SIGINT attempted", "SIGKILL attempted", "ordinary group observed absent"])
+    executed, scratch = [], []
     def pytest_domain(files, **kwargs):
         executed.append(files)
-        if files == tier3["env"] and timed_out:
-            raise error
+        if files == tier3["env"] and stop:
+            path = Path(kwargs["extra_env"][orchestrator.PYTEST_OUTCOME_REPORT_ENV])
+            path.write_bytes(_complete_pytest_outcome_report())
+            kwargs["node_report"].write_bytes(b"partial node report")
+            scratch.append(path.parent)
+            raise orchestrator._PytestTimeout(
+                ["pytest"], 600, subprocess.CompletedProcess(["pytest"], 0, "shutdown output\n", ""),
+                ["SIGINT attempted", "SIGKILL attempted"],
+                interruption=signal.SIGINT if stop == "interrupt" else None,
+                group_stopped=stop != "uncertain",
+            )
         return subprocess.CompletedProcess(["pytest"], 1, "ordinary failure\n", "")
     monkeypatch.setattr(orchestrator, "_run_pytest", pytest_domain)
     def batch(domains, *_args, **_kwargs):
@@ -2741,9 +2756,16 @@ def test_local_pytest_timeout_stops_domains_and_later_tiers_and_closes_failed_ev
     terminal = json.loads((task / "terminal.json").read_text())
     assert terminal["passed"] is False
     failed = json.loads((task / "env.result.json").read_text())
-    assert failed["passed"] is False and failed["report_cleanup"] is True
-    assert (task / "env.native.json").exists() is (not timed_out)
-    if timed_out:
+    assert failed["passed"] is False and failed["report_cleanup"] is (stop != "uncertain")
+    assert (task / "env.native.json").exists()
+    if stop:
+        assert (task / "env.stdout").read_text() == "shutdown output\n"
+        assert (task / "env.outcomes.json").read_bytes() == _complete_pytest_outcome_report()
+        assert (task / "env.nodes.json").read_bytes() == b"partial node report"
+        assert scratch[0].exists() is (stop == "uncertain")
+        if stop == "uncertain":
+            assert str(scratch[0]) in failed["output"]
+            orchestrator.shutil.rmtree(scratch[0])
         assert executed == [tier3["env"]]
         assert terminal["domains"] == ["env"]
         assert not (task / "fresh_env.result.json").exists()
@@ -2764,14 +2786,9 @@ def test_tier3_domain_preserves_pytest_output_when_report_cleanup_fails(
     report_directory = tmp_path / "mvmctl-pytest-env-fixed"
     report_directory.mkdir()
 
-    class FailingTemporaryDirectory:
-        name = str(report_directory)
-
-        def __init__(self, *, prefix: str) -> None:
-            assert prefix == "mvmctl-pytest-env-"
-
-        def cleanup(self) -> None:
-            raise OSError("synthetic local cleanup refusal")
+    def refuse_cleanup(directory):
+        assert directory == report_directory
+        raise OSError("synthetic local cleanup refusal")
 
     def fake_pytest(
         _test_files: list[str],
@@ -2783,7 +2800,7 @@ def test_tier3_domain_preserves_pytest_output_when_report_cleanup_fails(
         if timed_out:
             raise orchestrator._PytestTimeout(["pytest"], timeout,
                 subprocess.CompletedProcess(["pytest"], 0, "useful pytest stdout\n", "useful pytest stderr\n"),
-                ["ordinary group observed absent"])
+                ["ordinary group observed absent"], group_stopped=True)
         Path(extra_env[orchestrator.PYTEST_OUTCOME_REPORT_ENV]).write_bytes(
             _complete_pytest_outcome_report()
         )
@@ -2794,11 +2811,8 @@ def test_tier3_domain_preserves_pytest_output_when_report_cleanup_fails(
             stderr="useful pytest stderr\n",
         )
 
-    monkeypatch.setattr(
-        orchestrator.tempfile,
-        "TemporaryDirectory",
-        FailingTemporaryDirectory,
-    )
+    monkeypatch.setattr(orchestrator.tempfile, "mkdtemp", lambda **_kwargs: str(report_directory))
+    monkeypatch.setattr(orchestrator.shutil, "rmtree", refuse_cleanup)
     monkeypatch.setattr(orchestrator, "_run_pytest", fake_pytest)
 
     result = orchestrator.run_tier3_domain(

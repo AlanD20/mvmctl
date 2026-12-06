@@ -165,11 +165,15 @@ def require_node_report(
         not isinstance(report["phases"], dict)
         or set(report["phases"]) != set(nodes)
         or any(
-            phases
-            != {
-                phase: dict(outcome="passed", wasxfail=False)
-                for phase in ("setup", "call", "teardown")
-            }
+            not isinstance(phases, dict)
+            or set(phases) != {"setup", "call", "teardown"}
+            or any(
+                not isinstance(report, dict)
+                or set(report) != {"outcome", "wasxfail"}
+                or report["outcome"] != "passed"
+                or report["wasxfail"] is not False
+                for report in phases.values()
+            )
             for phases in report["phases"].values()
         )
     ):
@@ -210,7 +214,7 @@ def _private_directory(path: Path) -> None:
 
 
 def _read(path: Path, limit: int = MAX_RECEIPT_BYTES) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     try:
         before = os.fstat(fd)
         if (
@@ -337,8 +341,14 @@ class DomainEvidence:
 
     def record_native(self, result: subprocess.CompletedProcess) -> None:
         self._retain("native.json", _encode(dict(returncode=result.returncode)))
-        self._retain("stdout", (result.stdout or "").encode(), MAX_OUTPUT_BYTES)
-        self._retain("stderr", (result.stderr or "").encode(), MAX_OUTPUT_BYTES)
+        errors = []
+        for name in ("stdout", "stderr"):
+            try:
+                self._retain(name, (getattr(result, name) or "").encode(), MAX_OUTPUT_BYTES)
+            except Exception as exc:
+                errors.append(f"{name}: {exc}")
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
     def record_outcomes(self, outcomes: bytes) -> None:
         self._retain("outcomes.json", outcomes, MAX_PYTEST_OUTCOME_REPORT_BYTES + 1)
@@ -354,21 +364,40 @@ class DomainEvidence:
     def record_nodes(self, raw: bytes) -> None:
         self._retain("nodes.json", raw, MAX_OUTPUT_BYTES)
 
-    def record_local_node_reports(self, node_path: Path) -> bytes:
-        raw = _read(node_path, MAX_OUTPUT_BYTES)
-        self.record_nodes(raw)
-        self.record_junit(_read(node_path.parent / "pytest.xml", MAX_OUTPUT_BYTES))
-        return raw
+    def retain_reports(self, result: subprocess.CompletedProcess | None, read) -> dict[str, bytes]:
+        """Retain every available literal report before evaluating their agreement."""
+        reports, errors = {}, []
+        if result is not None:
+            try:
+                self.record_native(result)
+            except Exception as exc:
+                errors.append(f"native pytest evidence: {exc}")
+        for name, retain in (("outcomes.json", self.record_outcomes),
+                             ("nodes.json", self.record_nodes), ("pytest.xml", self.record_junit)):
+            try:
+                raw = read(name)
+                retain(raw)
+                reports[name] = raw
+            except Exception as exc:
+                errors.append(f"{name}: {exc}")
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        return reports
 
-    def require_nodes(self, raw: bytes, native: int, outcome) -> list[str]:
-        nodes = require_node_report(raw, native=native, outcome=outcome)
-        selected = self.files
-        if any("::" in item for item in selected):
-            if set(nodes) != set(_nodes(selected)):
-                raise RuntimeError("executed nodes differ from declared remainder")
-        elif {node.split("::", 1)[0] for node in nodes} != set(selected):
-            raise RuntimeError("executed nodes differ from selected files")
-        return nodes
+    def retain_local_reports(self, result: subprocess.CompletedProcess | None, directory: Path) -> dict[str, bytes]:
+        return self.retain_reports(
+            result,
+            lambda name: _read(
+                directory / name,
+                MAX_PYTEST_OUTCOME_REPORT_BYTES + 1 if name == "outcomes.json" else MAX_OUTPUT_BYTES,
+            )
+        )
+
+    def require_reports(self, native: int, reports: dict[str, bytes]) -> None:
+        outcome = require_complete_pytest_outcomes(reports["outcomes.json"], process_returncode=native)
+        nodes = require_node_report(reports["nodes.json"], native=native, outcome=outcome)
+        _require_selected_nodes(nodes, self.files, any("::" in item for item in self.files))
+        _require_junit(reports["pytest.xml"], outcome.collected, nodes)
 
     def close(self, result: dict[str, Any]) -> None:
         self._retain(
@@ -625,36 +654,14 @@ def verify_matrix_task(
                 native=native["returncode"],
                 outcome=outcome,
             )
-            if node_selection and set(nodes) != set(files):
-                raise RuntimeError("actual nodes differ from selected remainder")
-            if not node_selection and {node.split("::", 1)[0] for node in nodes} != set(
-                files
-            ):
-                raise RuntimeError("actual nodes differ from selected files")
+            _require_selected_nodes(nodes, files, node_selection)
             expected_files.add(f"{domain}.nodes.json")
         elif node_selection:
             raise RuntimeError("selected remainder has no actual node receipt")
+        else:
+            nodes = None
         if (task / f"{domain}.xml").exists():
-            xml = ET.fromstring(_read(task / f"{domain}.xml", MAX_OUTPUT_BYTES))
-            cases = list(xml.iter("testcase"))
-            if len(cases) != outcome.collected or any(
-                list(case.iter(tag))
-                for case in cases
-                for tag in ("error", "failure", "skipped")
-            ):
-                raise RuntimeError("matrix JUnit differs from strict outcomes")
-            if (task / f"{domain}.nodes.json").exists():
-                expected_cases = {_junit_identity(node) for node in nodes}
-                actual_cases = [
-                    (case.get("classname"), case.get("name")) for case in cases
-                ]
-                if (
-                    len(set(actual_cases)) != len(actual_cases)
-                    or set(actual_cases) != expected_cases
-                ):
-                    raise RuntimeError(
-                        "matrix JUnit node identities differ from actual node receipt"
-                    )
+            _require_junit(_read(task / f"{domain}.xml", MAX_OUTPUT_BYTES), outcome.collected, nodes)
             expected_files.add(f"{domain}.xml")
         elif (task / f"{domain}.nodes.json").exists():
             raise RuntimeError("actual node receipt has no literal JUnit proof")
@@ -679,11 +686,46 @@ def verify_matrix_task(
     )
 
 
+def _require_selected_nodes(nodes: list[str], selected: list[str], exact: bool) -> None:
+    if exact:
+        if set(nodes) != set(_nodes(selected)):
+            raise RuntimeError("executed nodes differ from declared remainder")
+    elif {node.split("::", 1)[0] for node in nodes} != set(selected):
+        raise RuntimeError("executed nodes differ from selected files")
+
+
+def _require_junit(raw: bytes, collected: int, nodes: list[str] | None) -> None:
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        raise RuntimeError("malformed pytest JUnit report") from exc
+    suites = list(root) if root.tag == "testsuites" else [root]
+    if len(suites) != 1 or suites[0].tag != "testsuite":
+        raise RuntimeError("pytest JUnit report must contain one test suite")
+    suite = suites[0]
+    cases = suite.findall("testcase")
+    if (
+        len(cases) != collected
+        or any(suite.get(key) != str(value) for key, value in
+               (("tests", collected), ("failures", 0), ("errors", 0), ("skipped", 0)))
+        or len(list(root.iter("testcase"))) != len(cases)
+        or any(next(root.iter(tag), None) is not None for tag in ("error", "failure", "skipped"))
+    ):
+        raise RuntimeError("matrix JUnit differs from strict outcomes")
+    if nodes is not None:
+        actual = [(case.get("classname"), case.get("name")) for case in cases]
+        expected = {_junit_identity(node) for node in nodes}
+        if len(set(actual)) != len(actual) or set(actual) != expected:
+            raise RuntimeError("matrix JUnit node identities differ from actual node receipt")
+
+
 def _junit_identity(node: str) -> tuple[str, str]:
-    path, *parts = node.split("::")
+    # Pytest leaves the entire parameter suffix attached to the test name.
+    address, bracket, params = node.partition("[")
+    path, *parts = address.split("::")
     return (
         ".".join([path.removesuffix(".py").replace("/", "."), *parts[:-1]]),
-        parts[-1],
+        parts[-1] + bracket + params,
     )
 
 
