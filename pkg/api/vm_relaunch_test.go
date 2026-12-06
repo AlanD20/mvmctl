@@ -185,21 +185,25 @@ func TestVMRebootRejectsCorruptRelaunchCIDBeforeStop(t *testing.T) {
 func TestVMRebootRejectsUnsupportedOrMissingVolumesBeforeStop(t *testing.T) {
 	for name, tc := range map[string]struct {
 		format model.VolumeFormat
+		size   int64
 		ids    []string
 		code   errs.Code
 	}{
-		"qcow2":            {model.VolumeFormatQCOW2, []string{relaunchTestVolumeID}, errs.CodeValidationFailed},
-		"unknown":          {"unknown", []string{relaunchTestVolumeID}, errs.CodeValidationFailed},
-		"empty format":     {"", []string{relaunchTestVolumeID}, errs.CodeValidationFailed},
-		"missing":          {model.VolumeFormatRaw, []string{relaunchMissingID}, errs.CodeVolumeNotFound},
-		"partial":          {model.VolumeFormatRaw, []string{relaunchTestVolumeID, relaunchMissingID}, errs.CodeVolumeNotFound},
-		"name collision":   {model.VolumeFormatRaw, []string{"data"}, errs.CodeVolumeNotFound},
-		"prefix collision": {model.VolumeFormatRaw, []string{"aaaaaaaa"}, errs.CodeVolumeNotFound},
+		"qcow2":        {model.VolumeFormatQCOW2, 4096, []string{relaunchTestVolumeID}, errs.CodeValidationFailed},
+		"unknown":      {"unknown", 4096, []string{relaunchTestVolumeID}, errs.CodeValidationFailed},
+		"empty format": {"", 4096, []string{relaunchTestVolumeID}, errs.CodeValidationFailed},
+		"missing":      {model.VolumeFormatRaw, 4096, []string{relaunchMissingID}, errs.CodeVolumeNotFound},
+		"partial": {
+			model.VolumeFormatRaw, 4096, []string{relaunchTestVolumeID, relaunchMissingID}, errs.CodeVolumeNotFound,
+		},
+		"name collision":   {model.VolumeFormatRaw, 4096, []string{"data"}, errs.CodeVolumeNotFound},
+		"unaligned":        {model.VolumeFormatRaw, 4097, []string{relaunchTestVolumeID}, errs.CodeValidationFailed},
+		"prefix collision": {model.VolumeFormatRaw, 4096, []string{"aaaaaaaa"}, errs.CodeVolumeNotFound},
 	} {
 		t.Run(name, func(t *testing.T) {
 			volumeRepo := testutil.NewVolumeRepo()
 			require.NoError(t, volumeRepo.Upsert(t.Context(), &model.VolumeItem{
-				ID: relaunchTestVolumeID, Name: "data", Format: tc.format,
+				ID: relaunchTestVolumeID, Name: "data", Format: tc.format, SizeBytes: tc.size,
 			}))
 			vmItem := &model.VMItem{
 				ID: relaunchTestVMID, Name: "vm-volumes", Status: model.VMStatusRunning,
@@ -239,7 +243,7 @@ func TestVMRebootRejectsUnsupportedOrMissingVolumesBeforeStop(t *testing.T) {
 func TestLoadVMRelaunchStateCarriesResolvedRawVolumesToConfig(t *testing.T) {
 	volumeRepo := testutil.NewVolumeRepo()
 	raw := &model.VolumeItem{
-		ID: relaunchTestVolumeID, Name: "data", Format: model.VolumeFormatRaw,
+		ID: relaunchTestVolumeID, Name: "data", Format: model.VolumeFormatRaw, SizeBytes: 4096,
 		Path:       "/managed/" + relaunchTestVolumeID + ".raw",
 		IsReadOnly: true, IsShareable: true, CacheType: model.CacheTypeWriteback,
 	}

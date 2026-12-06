@@ -3,14 +3,18 @@ package jailer
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 
 	"golang.org/x/sys/unix"
+
+	"mvmctl/internal/lib/model"
 )
 
 func (authority *volumeHotplugAuthority) openVolumeTransaction(
 	ctx context.Context,
 	volumeID string,
+	attach *VMLaunchVolume,
 ) (_ *volumeHotplugTransaction, _ []volumeHotplugRecord, _ vmLaunchDeviceAuthority, returnErr error) {
 	instance := authority.locked.record
 	inventory, err := readVMLaunchDeviceAuthority(ctx, instance, authority.root)
@@ -20,11 +24,29 @@ func (authority *volumeHotplugAuthority) openVolumeTransaction(
 	if err := inventory.admitVolumeCount(0); err != nil {
 		return nil, nil, vmLaunchDeviceAuthority{}, err
 	}
-	volumes, err := openVolumeHotplugDirectory(ctx, authority.root, "volumes", 0755, true)
+	// An unaligned capacity is admitted only as an exact retry of a launch or journaled attach.
+	var capacityErr error
+	var initialRetry bool
+	if attach != nil {
+		capacityErr = model.ValidateRawVolumeCapacity(attach.ExpectedBytes)
+		if capacityErr != nil {
+			initialRetry = slices.ContainsFunc(inventory.Volumes, func(volume launchDeviceVolume) bool {
+				return volume.Selection == *attach
+			})
+		}
+	}
+	create := capacityErr == nil || initialRetry
+	volumes, err := openVolumeHotplugDirectory(ctx, authority.root, "volumes", 0755, create)
+	if errors.Is(err, unix.ENOENT) && !create {
+		return nil, nil, vmLaunchDeviceAuthority{}, capacityErr
+	}
 	if err != nil {
 		return nil, nil, vmLaunchDeviceAuthority{}, err
 	}
-	journal, err := openVolumeHotplugDirectory(ctx, volumes, volumeHotplugJournalDirectory, 0700, true)
+	journal, err := openVolumeHotplugDirectory(ctx, volumes, volumeHotplugJournalDirectory, 0700, create)
+	if errors.Is(err, unix.ENOENT) && !create {
+		err = capacityErr
+	}
 	if err != nil {
 		return nil, nil, vmLaunchDeviceAuthority{}, errors.Join(err, unix.Close(volumes))
 	}
@@ -35,6 +57,16 @@ func (authority *volumeHotplugAuthority) openVolumeTransaction(
 			returnErr = errors.Join(returnErr, transaction.close())
 		}
 	}()
+	if capacityErr != nil {
+		prior, found, err := readVolumeHotplugRecord(ctx, journal, volumeID+".json")
+		if err != nil {
+			return nil, nil, vmLaunchDeviceAuthority{}, err
+		}
+		if (found && (prior.Volume != *attach || (prior.State != "mounting" && prior.State != "attached"))) ||
+			(!found && !initialRetry) {
+			return nil, nil, vmLaunchDeviceAuthority{}, capacityErr
+		}
+	}
 	records, err := listVolumeHotplugRecords(ctx, journal, instance)
 	if err != nil {
 		return nil, nil, vmLaunchDeviceAuthority{}, err

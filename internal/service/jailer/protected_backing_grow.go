@@ -6,6 +6,8 @@ import (
 	"math"
 
 	"golang.org/x/sys/unix"
+
+	"mvmctl/internal/lib/model"
 )
 
 type protectedBackingGrowthDeps struct {
@@ -69,6 +71,11 @@ func (lease *protectedBackingLease) grow(ctx context.Context, target uint64, dep
 	if target == uint64(before) {
 		// Ready admission already proved the exact extent. Seal before acknowledging a retry.
 		return deps.sealRecord(ctx, lease.metadataFD)
+	}
+	if lease.record.Kind == protectedBackingVolume {
+		if err := model.ValidateRawVolumeCapacity(target); err != nil {
+			return err
+		}
 	}
 	lease.record.Phase = "growing"
 	lease.record.GrowBytes = target

@@ -172,7 +172,13 @@ func TestInitialRawVolumeGrowthRetriesFileSyncAtTarget(t *testing.T) {
 	raw, err := f.storage.openInitialRaw(t.Context(), f.input.ID, true)
 	require.NoError(t, err)
 	original := raw.identity
-	target := original.size + 4096
+	const target uint64 = 4096
+	require.Less(t, original.size, target)
+	_, err = raw.grow(t.Context(), f.storage.cache, target+1, syncGrownBacking)
+	require.Error(t, err)
+	initial, err := os.Stat(f.rawPath)
+	require.NoError(t, err)
+	assert.Equal(t, int64(original.size), initial.Size())
 	fault := errors.New("injected raw volume file sync failure")
 	failSync := func(_ context.Context, fd int) error {
 		pinned, err := protectedIdentity(fd)

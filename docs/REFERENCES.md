@@ -938,6 +938,9 @@ Existing non-raw volume records remain available for inspection and removal, but
 by VM create, start, reboot, or restore. Every selected volume must resolve successfully. Persisted VM volume IDs must
 resolve exactly; a matching name or ID prefix cannot replace a missing referenced volume.
 
+Raw volume sizes must be a whole number of 512-byte sectors. If an existing volume has an unaligned size, stop its VM
+and detach the volume or grow it to an aligned size before starting the VM again.
+
 #### Selectors
 
 The volume resolver tries selectors in priority order:

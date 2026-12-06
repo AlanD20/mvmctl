@@ -45,7 +45,7 @@ func (server *VMLifecycleServer) AttachVolume(
 			"volume cache differs from committed launch authority",
 		)
 	}
-	transaction, records, inventory, err := authority.openVolumeTransaction(ctx, request.Volume.ID)
+	transaction, records, inventory, err := authority.openVolumeTransaction(ctx, request.Volume.ID, &request.Volume)
 	if err != nil {
 		return VMVolumeResult{}, err
 	}
@@ -67,7 +67,12 @@ func (server *VMLifecycleServer) AttachVolume(
 	if transaction.record.State == "detaching" {
 		return VMVolumeResult{}, instanceStateError(request.VMID, "pending volume detach must finish before attach")
 	}
-	backing, err := cache.protectVMVolume(ctx, request.Volume.private())
+	var backing *protectedBackingLease
+	if model.ValidateRawVolumeCapacity(request.Volume.ExpectedBytes) != nil {
+		backing, err = reopenProtectedBacking(ctx, transaction.record.backingBinding(authority.locked.record))
+	} else {
+		backing, err = cache.protectVMVolume(ctx, request.Volume.private())
+	}
 	if err != nil {
 		return VMVolumeResult{}, err
 	}
@@ -208,7 +213,7 @@ func (server *VMLifecycleServer) DetachVolume(
 			Attached:         false,
 		}, nil
 	}
-	transaction, _, _, err := authority.openVolumeTransaction(ctx, request.VolumeID)
+	transaction, _, _, err := authority.openVolumeTransaction(ctx, request.VolumeID, nil)
 	if err != nil {
 		return VMVolumeResult{}, err
 	}

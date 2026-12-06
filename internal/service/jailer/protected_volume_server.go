@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
 )
 
@@ -149,6 +150,9 @@ func (raw *initialRawVolume) grow(
 		return ProtectedVolumeInspectResult{}, err
 	}
 	if target > raw.identity.size {
+		if err := model.ValidateRawVolumeCapacity(target); err != nil {
+			return ProtectedVolumeInspectResult{}, err
+		}
 		if err := ctx.Err(); err != nil {
 			return ProtectedVolumeInspectResult{}, err
 		}

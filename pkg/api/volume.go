@@ -12,7 +12,6 @@ import (
 	"mvmctl/internal/core/volume"
 	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/crypto"
-	"mvmctl/internal/lib/disk"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/version"
 	jailersvc "mvmctl/internal/service/jailer"
@@ -281,16 +280,16 @@ func (op *Operation) VolumeInspect(ctx context.Context, input inputs.VolumeInput
 
 // VolumeResize grows an unattached volume or one attached to a stopped VM.
 func (op *Operation) VolumeResize(ctx context.Context, input inputs.VolumeCreateInput) error {
+	sizeBytes, err := input.ResolveSize()
+	if err != nil {
+		return err
+	}
 	volInput := inputs.VolumeInput{Identifiers: []string{input.Name}}
 	volumes, err := volInput.ResolveRaw(ctx, op.Repos.Volume)
 	if err != nil {
 		return err
 	}
 	vol := volumes[0]
-	sizeBytes, err := disk.ParseDiskSizeToBytes(input.Size)
-	if err != nil {
-		return errs.New(errs.CodeValidationFailed, fmt.Sprintf("Invalid size: %v", err))
-	}
 	_, err = op.Services.Volume.ResizeDisk(ctx, vol, sizeBytes, func(
 		ctx context.Context, references []*model.VMItem,
 	) error {
@@ -407,7 +406,11 @@ func (op *Operation) VolumeAttach(
 				if err := op.requireStoppedVolumeConfiguration(ctx, vmItem.ID); err != nil {
 					return err
 				}
-				return op.admitVolumeBacking(ctx, current)
+				info, err := op.Services.Volume.InspectDisk(ctx, current)
+				if err != nil {
+					return err
+				}
+				return model.ValidateRawVolumeCapacity(info.LogicalBytes)
 			})
 	} else {
 		err = op.attachVolumeToVM(ctx, vmItem, vol, controller, guest, guestErr, op.admitVolumeBacking)
@@ -508,6 +511,9 @@ func (op *Operation) attachVolumeToVM(
 				"vm_id": vmItem.ID, "vmm_attached": true, "guest_ready": false, "projection_failed": true,
 			}))
 	}
+	if err := model.ValidateRawVolumeCapacity(observed.ExpectedBytes); err != nil {
+		return legacyLiveVolumeCapacityConflict(observed, err)
+	}
 	if attachErr != nil {
 		return volumeAttachPending(vmItem.ID, vol.ID,
 			"VMM volume is attached but attachment acknowledgment failed; retry the same attach", attachErr, false)
@@ -567,6 +573,13 @@ func volumeAttachUnconfirmed(vmID, volumeID string, cause error) error {
 		errs.WithClass(errs.ClassRetryable), errs.WithEntity(volumeID), errs.WithDetails(map[string]any{
 			"vm_id": vmID, "vmm_outcome_unknown": true, "guest_ready": false,
 		}))
+}
+
+func legacyLiveVolumeCapacityConflict(observed jailersvc.VMVolumeObservation, cause error) error {
+	return errs.WrapMsg(errs.CodeVMStateInvalid,
+		"attached volume has an unaligned capacity; stop the VM before detaching or growing the volume",
+		cause, errs.WithClass(errs.ClassConflict), errs.WithEntity(observed.VolumeID),
+		errs.WithDetails(map[string]any{"vm_id": observed.VMID, "vmm_attached": true, "guest_ready": false}))
 }
 
 func volumeAttachPending(vmID, volumeID, message string, cause error, deferred bool) error {
@@ -649,6 +662,9 @@ func (op *Operation) VolumeDetach(
 			return err
 		}
 		if observed.Attached {
+			if err := model.ValidateRawVolumeCapacity(observed.ExpectedBytes); err != nil {
+				return legacyLiveVolumeCapacityConflict(observed, err)
+			}
 			if vmItem.Status == model.VMStatusPaused {
 				return errs.New(
 					errs.CodeVMStateInvalid,

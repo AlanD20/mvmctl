@@ -122,6 +122,38 @@ func TestVolumeAttachCancellationAfterGuestAckRetainsBinding(t *testing.T) {
 	}
 }
 
+func TestVolumeAttachLegacyCapacityRetainsBinding(t *testing.T) {
+	op, vmItem, vol, observed, _ := volumeAttachFixture(t, model.VMStatusRunning)
+	vol.SizeBytes = 4097
+	observed.ExpectedBytes = 4097
+	require.NoError(t, op.Repos.Volume.Upsert(t.Context(), vol))
+	authority := &volumeAttachAuthority{
+		result: jailer.VMVolumeResult{
+			VMID: vmItem.ID, VolumeID: vol.ID, LaunchGeneration: observed.LaunchGeneration, Attached: true,
+		},
+		observations: []jailer.VMVolumeObservation{observed, observed},
+	}
+	guest := &volumeReadyGuest{forbidden: true}
+
+	err := op.attachVolumeToVM(t.Context(), vmItem, vol, authority, guest, nil, acceptVolumeAdmission)
+
+	require.Error(t, err)
+	de := errs.AsDomainError(err)
+	require.NotNil(t, de)
+	assert.Equal(t, errs.CodeVMStateInvalid, de.Code)
+	assert.Equal(t, errs.ClassConflict, de.Class)
+	assert.Zero(t, guest.calls)
+	stored, err := op.Repos.Volume.Get(t.Context(), vol.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored.VMID)
+	assert.Equal(t, vmItem.ID, *stored.VMID)
+	assert.Equal(t, model.VolumeStatusAttached, stored.Status)
+	assert.Equal(t, int64(4097), stored.SizeBytes)
+	storedVM, err := op.Repos.VM.Get(t.Context(), vmItem.ID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"prior-volume", vol.ID}, []string(storedVM.VolumeIDs))
+}
+
 func acceptVolumeAdmission(context.Context, *model.VolumeItem) error { return nil }
 
 // volumeAttachFixture supplies distinct caller labels and root-derived guest identity.

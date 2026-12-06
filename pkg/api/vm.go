@@ -978,6 +978,12 @@ func (op *Operation) loadVMRelaunchState(ctx context.Context, vmItem *model.VMIt
 	if err != nil {
 		return nil, err
 	}
+	for _, vol := range volumes {
+		if err := model.ValidateRawVolumeCapacity(uint64(vol.SizeBytes)); err != nil {
+			return nil, errs.WrapMsg(errs.CodeValidationFailed,
+				fmt.Sprintf("volume %q has an unaligned capacity; detach it or grow it before launch", vol.Name), err)
+		}
+	}
 	row, err := op.Repos.Vsock.GetByVMID(ctx, vmItem.ID)
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeDatabaseError, "failed to load VM vsock relaunch state", err)

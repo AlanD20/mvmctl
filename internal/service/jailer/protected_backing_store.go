@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
 )
 
@@ -283,6 +284,11 @@ func (admission *protectedBackingAdmission) protect(
 				return nil, managedVMResourceValidationError("never-protected kernel retirement record conflicts")
 			}
 			newObject = true
+		}
+	}
+	if newObject && kind == protectedBackingVolume {
+		if err := model.ValidateRawVolumeCapacity(expectedBytes); err != nil {
+			return nil, err
 		}
 	}
 	newKernelObject := kind == protectedBackingKernel && kernelProducer && kernelLogical.Kernel.Pending != nil &&

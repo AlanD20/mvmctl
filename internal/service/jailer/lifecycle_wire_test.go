@@ -31,6 +31,32 @@ func validVMLaunchRequest() VMLaunchRequest {
 	}
 }
 
+func TestVMLaunchRequiresWholeSectorsForNewVolumes(t *testing.T) {
+	request := validVMLaunchRequest()
+	volume := VMLaunchVolume{
+		ID: strings.Repeat("d", 64), Format: model.VolumeFormatRaw, CacheType: model.CacheTypeUnsafe,
+		ExpectedBytes: 513,
+	}
+	// The same selection is still decoded when reading old launch metadata and hotplug journals.
+	raw, err := json.Marshal(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retained VMLaunchVolume
+	if err := json.Unmarshal(raw, &retained); err != nil || retained != volume {
+		t.Fatalf("legacy volume identity was not preserved: %+v, %v", retained, err)
+	}
+
+	request.Volumes = []VMLaunchVolume{volume}
+	if err := request.Validate(); err == nil {
+		t.Fatal("new launch admitted an unaligned volume")
+	}
+	request.Volumes[0].ExpectedBytes = 512
+	if err := request.Validate(); err != nil {
+		t.Fatalf("new launch rejected a whole sector: %v", err)
+	}
+}
+
 func TestVMLaunchRequestRequiresAdmittedNetworkPlacement(t *testing.T) {
 	request := validVMLaunchRequest()
 	if err := request.Validate(); err != nil {

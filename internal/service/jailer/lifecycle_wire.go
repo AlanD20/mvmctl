@@ -230,6 +230,9 @@ func (request VMLaunchRequest) Validate() error {
 		if err := volume.Validate(); err != nil {
 			return err
 		}
+		if err := model.ValidateRawVolumeCapacity(volume.ExpectedBytes); err != nil {
+			return err
+		}
 		volumes = append(volumes, volume.private())
 	}
 	if err := validateVMVolumeResourceSelection(volumes); err != nil {

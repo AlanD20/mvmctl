@@ -590,6 +590,12 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 	if err != nil {
 		return nil, err
 	}
+	for _, vol := range vols {
+		if err := model.ValidateRawVolumeCapacity(uint64(vol.SizeBytes)); err != nil {
+			return nil, errs.WrapMsg(errs.CodeValidationFailed,
+				fmt.Sprintf("volume %q has an unaligned capacity; grow it before launch", vol.Name), err)
+		}
+	}
 	// Resolve writeback from config, CLI flag overrides
 	writeback := false
 	if cfgVal, cfgErr := r.cfg.GetString(ctx, "defaults.firecracker", "drive_cache_type"); cfgErr == nil {

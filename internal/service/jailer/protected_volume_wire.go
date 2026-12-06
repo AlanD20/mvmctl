@@ -1,6 +1,10 @@
 package jailer
 
-import "math"
+import (
+	"math"
+
+	"mvmctl/internal/lib/model"
+)
 
 const (
 	// ProtectedVolumeInspectAction selects authoritative raw-volume accounting.
@@ -57,15 +61,12 @@ func (request ProtectedVolumeInspectRequest) Validate() error {
 	return validateProtectedVolumeSelection(request.CacheRoot, request.VolumeID)
 }
 
-// Validate rejects nonrepresentable file extents without imposing a product storage quota.
+// Validate requires a raw volume capacity representable in whole sectors.
 func (request ProtectedVolumeGrowRequest) Validate() error {
 	if err := validateProtectedVolumeSelection(request.CacheRoot, request.VolumeID); err != nil {
 		return err
 	}
-	if request.TargetBytes == 0 || request.TargetBytes > math.MaxInt64 {
-		return managedVMResourceValidationError("volume growth requires a positive representable logical size")
-	}
-	return nil
+	return model.ValidateRawVolumeCapacity(request.TargetBytes)
 }
 
 // Validate checks the complete closed removal selection.
