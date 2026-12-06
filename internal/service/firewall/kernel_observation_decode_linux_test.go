@@ -24,7 +24,7 @@ const (
 	testNFTAChainFlags         = uint16(10)
 	testNFTChainBase           = uint32(1)
 	testNFTBaseSequence        = uint16(0x1234)
-	testKernelGenerationID     = "07c0e3b69bf265ac7da563b951e72d2b288aaedba62978cd1fe2d922d30fbbd3"
+	testKernelGenerationID     = "3aeb32783f720689e5813176b6d9309b71543775780855b4c3380a79adb4dbab"
 )
 
 // Rationale: A hand-built dump fixture is independent of google/nftables marshaling and locks the Linux reply shape
@@ -1049,8 +1049,15 @@ func capturedKernelObservationFixture(t *testing.T) (kernelObservationMessages, 
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: slices.Clone(interfaceData)},
 		}
 	}
-	established := func(key expr.MetaKey) []expr.Any {
-		return append(interfaceMatch(key),
+	established := func(key expr.MetaKey, replyOnly bool) []expr.Any {
+		expressions := interfaceMatch(key)
+		if replyOnly {
+			expressions = append(expressions,
+				&expr.Ct{Register: 1, Key: expr.CtKeyDIRECTION},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{1}},
+			)
+		}
+		return append(expressions,
 			&expr.Ct{Register: 1, Key: expr.CtKeySTATE},
 			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4,
 				Mask: slices.Clone(stateMask), Xor: make([]byte, 4)},
@@ -1120,11 +1127,11 @@ func capturedKernelObservationFixture(t *testing.T) (kernelObservationMessages, 
 					rule(managedINetForwardChainName, "inet.forward.default-deny."+networkID,
 						denied(expr.MetaKeyIIFNAME)),
 					rule(managedINetForwardChainName, "inet.forward.established."+networkID,
-						established(expr.MetaKeyOIFNAME)),
+						established(expr.MetaKeyOIFNAME, false)),
 					rule(managedINetForwardChainName, "inet.forward.default-deny-inbound."+networkID,
 						denied(expr.MetaKeyOIFNAME)),
 					rule(managedINetInputChainName, "inet.input.established."+networkID,
-						established(expr.MetaKeyIIFNAME)),
+						established(expr.MetaKeyIIFNAME, true)),
 					rule(managedINetInputChainName, "inet.input.default-deny."+networkID,
 						denied(expr.MetaKeyIIFNAME)),
 				},

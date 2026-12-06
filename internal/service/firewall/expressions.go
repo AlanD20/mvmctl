@@ -177,6 +177,13 @@ func matchPortInterval(ports portInterval, first []byte) []expr.Any {
 	return []expr.Any{&expr.Range{Op: expr.CmpOpEq, Register: 1, FromData: first, ToData: last}}
 }
 
+func matchConntrackDirection(direction trafficDirection) []expr.Any {
+	return []expr.Any{
+		&expr.Ct{Register: 1, Key: expr.CtKeyDIRECTION},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{byte(direction)}},
+	}
+}
+
 func acceptEstablishedRelated() []expr.Any {
 	mask := binaryutil.NativeEndian.PutUint32(expr.CtStateBitESTABLISHED | expr.CtStateBitRELATED)
 	return []expr.Any{

@@ -448,7 +448,7 @@ func TestCompileGenerationCanonicalDigestGoldenVectors(t *testing.T) {
 		},
 		"complete managed generation": {
 			intent: compatibilityIntent(),
-			wantID: "9bb7d1fa8bb92b3b3a6253e67af3f9135863123b33ac736887e3617d1c472744",
+			wantID: "1c9c19857f605f59ea4a7d3d39d8abbffa64b122526ac5fe312e3b1fe3e1808b",
 		},
 	}
 
