@@ -765,26 +765,30 @@ func (op *Operation) VMPrune(ctx context.Context, dryRun bool, includeAll bool) 
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("Failed to list VMs: %v", err), err)
 	}
-	if err := op.reconcileVMRuntimeStatus(ctx, allVMs); err != nil {
+	if err := op.refreshVMRuntimeStatus(ctx, allVMs, !dryRun); err != nil {
 		return nil, err
 	}
 	var removed []string
+	var failures []error
 	for _, vm := range allVMs {
-		if vm.Status == model.VMStatusRunning || vm.Status == model.VMStatusStarting {
-			if !includeAll {
-				continue
-			}
+		if !includeAll && (vm.Status == model.VMStatusRunning || vm.Status == model.VMStatusStarting ||
+			vm.Status == model.VMStatusPaused) {
+			continue
 		}
 		if !dryRun {
 			result := op.VMRemove(ctx, inputs.VMInput{Identifiers: []string{vm.Name}, Force: true})
 			if result.HasErrors() {
-				slog.Warn("Failed to remove VM", "name", vm.Name, "error", infra.JoinStringsPtrs(result))
+				for _, failure := range result.Errors() {
+					failures = append(failures, errs.WrapMsg(
+						errs.CodeCacheCleanFailed, "prune VM "+vm.Name, failure.ToError(), errs.WithEntity(vm.Name),
+					))
+				}
 				continue
 			}
 		}
 		removed = append(removed, vm.Name)
 	}
-	return removed, nil
+	return removed, errors.Join(failures...)
 }
 
 // --- List / ToJSON ---
