@@ -183,12 +183,15 @@ func sameStagedPlan(left, right loopmountsvc.ImageOptimizePlan) bool {
 		(left.DeblobOS == nil || *left.DeblobOS == *right.DeblobOS)
 }
 
-func (stage *stagedImage) loadRecovery(ctx context.Context) (returnErr error) {
+func (stage *stagedImage) loadRecovery(ctx context.Context) error {
 	record, identity, err := readStagedRecovery(ctx, stage.root)
 	if err != nil {
 		return err
 	}
 	if err := stage.admitRecovery(*record); err != nil {
+		return err
+	}
+	if err := stage.sealRecovery(ctx, identity); err != nil {
 		return err
 	}
 	stage.recovery = record
@@ -198,6 +201,38 @@ func (stage *stagedImage) loadRecovery(ctx context.Context) (returnErr error) {
 	stage.directoryMade = true
 	stage.request.Filesystem = record.SourceFilesystem
 	stage.request.ExpectedImageBytes = uint64(record.Source.Size)
+	return nil
+}
+
+// Recovery may see a rename whose directory sync failed. Seal the exact manifest under the staging lock
+// before its phase can drive another receiver request, an image exchange, or terminal cleanup.
+func (stage *stagedImage) sealRecovery(ctx context.Context, expected stagedImageIdentity) (returnErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	file, err := stage.root.OpenFile(stagedRecoveryLeaf, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "open exact image recovery record for sync", err)
+	}
+	defer func() { returnErr = errors.Join(returnErr, file.Close()) }()
+	identity, err := stagedFileIdentity(file)
+	if err != nil || identity != expected {
+		return errs.WrapMsg(errs.CodeImageError, "image recovery record changed before sync", err)
+	}
+	if err := file.Sync(); err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "sync reopened image recovery record", err)
+	}
+	if err := syncStagedDirectory(ctx, stage.root); err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "sync reopened image recovery publication", err)
+	}
+	info, err := stage.root.Lstat(stagedRecoveryLeaf)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "reinspect synced image recovery record", err)
+	}
+	identity, err = stagedInfoIdentity(info)
+	if err != nil || identity != expected {
+		return errs.WrapMsg(errs.CodeImageError, "image recovery record changed during sync", err)
+	}
 	return nil
 }
 
