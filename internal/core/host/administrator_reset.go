@@ -216,12 +216,20 @@ func loadResetEnrollments(
 				}
 				continue
 			}
-			if record.UID == journal.UID && record.GID == journal.GID && record.Operator == journal.Operator &&
-				record.MemberExisted == journal.MemberExisted && (record.Completed || record.Reverted) {
-				seenInitial = !record.Reverted || journal.ResetState == "restoring"
+			if record.UID == journal.UID {
+				if !record.matchesInitial(journal) || !record.Completed {
+					return nil, errors.New("initial operator enrollment contradicts administrator journal")
+				}
+				seenInitial = true
 			}
 			if record.Reverted {
+				if journal.ResetState == "" || journal.ResetStep < 1 {
+					return nil, errors.New("operator enrollment was reverted before membership restoration")
+				}
 				continue
+			}
+			if journal.ResetStep > 1 {
+				return nil, errors.New("operator enrollment is active after membership restoration")
 			}
 			account, err := user.LookupId(record.UID)
 			if err != nil {

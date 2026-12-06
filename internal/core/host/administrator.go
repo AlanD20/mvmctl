@@ -83,11 +83,11 @@ func AdministratorInit(
 		if !journal.Initialized {
 			return nil, incompleteInitialEnrollment()
 		}
-		record, err := loadAdministratorEnrollment(dir, initial)
+		record, err := readAdministratorEnrollment(dir, initial.uid)
 		if err != nil {
 			return result, administratorFailure("read initial operator enrollment", err)
 		}
-		if !record.activeFor(journal) || !record.Completed || record.MemberExisted != journal.MemberExisted {
+		if !record.matchesInitial(journal) || !record.Completed || record.Reverted {
 			return result, incompleteInitialEnrollment()
 		}
 		member, err := requireAdministratorMembership(initial, journal)

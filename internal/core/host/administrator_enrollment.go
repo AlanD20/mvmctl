@@ -37,8 +37,14 @@ func enrollAdministratorOperator(
 	if err != nil {
 		return result, administratorFailure("read operator enrollment", err)
 	}
-	if record != nil && !record.Reverted && (!record.activeFor(journal) || !record.belongsTo(operator)) {
-		return result, errs.New(errs.CodeHostInitFailed, "operator enrollment identity changed")
+	if record != nil {
+		if !record.Reverted && (!record.activeFor(journal) || !record.belongsTo(operator)) {
+			return result, errs.New(errs.CodeHostInitFailed, "operator enrollment identity changed")
+		}
+		if record.EnrollmentID == journal.EnrollmentID &&
+			(record.Reverted || operator.uid == journal.UID && !record.matchesInitial(journal)) {
+			return result, errs.New(errs.CodeHostInitFailed, "operator enrollment contradicts administrator journal")
+		}
 	}
 	memberExists, err := requireAdministratorMembership(operator, journal)
 	if err != nil {
@@ -105,12 +111,10 @@ func (record *administratorEnrollment) belongsTo(operator AdministratorOperator)
 	return record.UID == operator.uid && record.GID == operator.gid && record.Operator == operator.name
 }
 
-func loadAdministratorEnrollment(dir *os.File, operator AdministratorOperator) (*administratorEnrollment, error) {
-	record, err := readAdministratorEnrollment(dir, operator.uid)
-	if err == nil && record != nil && !record.Reverted && !record.belongsTo(operator) {
-		return nil, errors.New("operator enrollment identity mismatch")
-	}
-	return record, err
+func (record *administratorEnrollment) matchesInitial(journal *administratorJournal) bool {
+	initial := AdministratorOperator{name: journal.Operator, uid: journal.UID, gid: journal.GID}
+	return record != nil && record.EnrollmentID == journal.EnrollmentID && record.belongsTo(initial) &&
+		record.MemberExisted == journal.MemberExisted
 }
 
 func readAdministratorEnrollment(dir *os.File, uid string) (*administratorEnrollment, error) {
