@@ -88,11 +88,18 @@ func TestGuestControlWorkerResponseUsesClosedProjectionAndConservativeUnknownOut
 			require.NotContains(t, string(raw), "/var/lib")
 		})
 	}
-	for _, ownership := range []network.FloatingIPGuestOwnership{network.FloatingIPGuestUnassociated,
-		network.FloatingIPGuestSelf, network.FloatingIPGuestOther} {
+	for _, tc := range []struct {
+		ownership   network.FloatingIPGuestOwnership
+		expiredSelf bool
+	}{
+		{network.FloatingIPGuestUnassociated, false},
+		{network.FloatingIPGuestUnassociated, true},
+		{network.FloatingIPGuestSelf, false},
+		{network.FloatingIPGuestOther, false},
+	} {
 		result := network.FloatingIPGuestResult{ResourceID: request.Input.ResourceID, IPv4: "10.0.0.100", Generation: 3,
-			Ownership: ownership}
-		if ownership != network.FloatingIPGuestUnassociated {
+			Ownership: tc.ownership, ExpiredSelf: tc.expiredSelf}
+		if tc.ownership != network.FloatingIPGuestUnassociated {
 			result.LeaseRemainingMillis = 1000
 			result.Lifetime = "finite"
 		}
@@ -100,10 +107,10 @@ func TestGuestControlWorkerResponseUsesClosedProjectionAndConservativeUnknownOut
 		require.NoError(t, response.ValidateFor(request))
 		require.NotNil(t, response.Result)
 		want := guestcontrolwire.FloatingIPResult{ResourceID: request.Input.ResourceID,
-			IPv4: "10.0.0.100", Generation: 3,
-			Ownership: guestcontrolwire.Ownership(
-				ownership,
-			), LeaseRemainingMillis: result.LeaseRemainingMillis, Lifetime: guestcontrolwire.Lifetime(result.Lifetime)}
+			IPv4: "10.0.0.100", Generation: 3, Ownership: guestcontrolwire.Ownership(tc.ownership),
+			LeaseRemainingMillis: result.LeaseRemainingMillis, Lifetime: guestcontrolwire.Lifetime(result.Lifetime),
+			ExpiredSelf: tc.expiredSelf,
+		}
 		if diff := cmp.Diff(want, *response.Result); diff != "" {
 			t.Errorf("public result (-want +got):\n%s", diff)
 		}
@@ -115,6 +122,16 @@ func TestGuestControlWorkerResponseUsesClosedProjectionAndConservativeUnknownOut
 	require.NotNil(t, rejected.Failure)
 	require.Equal(t, guestcontrolwire.FailureInternal, rejected.Failure.Code)
 
+	release := request
+	release.Operation = guestcontrolwire.Release
+	release.Input.ExpectedGeneration = 2
+	released := guestControlWorkerResponse(release, network.FloatingIPGuestResult{
+		ResourceID: release.Input.ResourceID, IPv4: "10.0.0.100", Generation: 3,
+		Ownership: network.FloatingIPGuestUnassociated, ExpiredSelf: true,
+	}, false, nil)
+	require.NoError(t, released.ValidateFor(release))
+	require.NotNil(t, released.Result)
+	require.False(t, released.Result.ExpiredSelf)
 }
 
 func TestGuestControlWorkerCompositorRejectsMalformedRequestBeforeAdmission(t *testing.T) {

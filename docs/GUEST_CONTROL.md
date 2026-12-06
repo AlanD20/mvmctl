@@ -105,6 +105,10 @@ can claim an unowned address but cannot evict a healthy owner. Renewal retains t
 exact finite owner, incarnation and grant. It cannot convert or extend persistent ownership. Ownership changes
 advance the generation. A paused guest cannot renew.
 
+An unassociated inspection can report `expired_self: true` when an expired finite lease belongs to the calling
+VM's current incarnation. A controller can request renewal for that generation. The host still checks the renewal
+delegation and current ownership. Use a matching host and guest agent for this result.
+
 Inspect before each decision. Renew only while the local service is healthy, and stop renewal when it is not.
 A generation conflict requires another inspection. A timeout or `outcome_unknown` means the effect may have
 committed: inspect before deciding on another mutation. Blindly replaying an old request is not recovery.

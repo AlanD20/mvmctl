@@ -35,6 +35,8 @@ type FloatingIPResult struct {
 	Generation           uint64    `json:"generation"`
 	Ownership            Ownership `json:"ownership"`
 	LeaseRemainingMillis uint64    `json:"lease_remaining_ms"`
+	// ExpiredSelf identifies a retained finite lease of this caller without reporting live packet authority.
+	ExpiredSelf bool `json:"expired_self,omitempty"`
 }
 
 // FailureCode is the closed public projection of a failed host operation.
@@ -117,6 +119,9 @@ func (response Response) ValidateFor(request Request) error {
 	default:
 		return invalid("unsupported floating-IP ownership state")
 	}
+	if result.ExpiredSelf && (request.Operation != Inspect || result.Ownership != Unassociated) {
+		return invalid("expired self ownership requires an unassociated inspection result")
+	}
 	if request.Operation != Inspect && result.Generation < request.Input.ExpectedGeneration {
 		return invalid("floating-IP response regressed the observed ownership generation")
 	}
@@ -167,14 +172,17 @@ func DecodeResponse(ctx context.Context, reader io.Reader, request Request) (Res
 	}
 	arm := "result"
 	nested := []string{"lifetime", "resource_id", "ipv4", "generation", "ownership", "lease_remaining_ms"}
+	var optional []string
 	if envelope.Failure != nil {
 		arm, nested = "error", []string{"code"}
+	} else if request.Operation == Inspect {
+		optional = []string{"expired_self"}
 	}
 	fields, err := closedObject(body, []string{"schema_version", "request_id", "feature", "operation", arm})
 	if err != nil {
 		return Response{}, err
 	}
-	if _, err := closedObject(fields[arm], nested); err != nil {
+	if _, err := closedObject(fields[arm], nested, optional...); err != nil {
 		return Response{}, err
 	}
 	if envelope.SchemaVersion != 1 || envelope.Feature != "floating_ip" {

@@ -132,6 +132,8 @@ A result reports the resource ID, private IPv4 address, generation, ownership re
 (`unassociated`, `self` or `other`) and remaining lease milliseconds. Lease time is measured at the host's
 observation; receiving a response does not restart it. Association and renewal success require self ownership;
 renewal retains the generation, while release reports an unassociated resource with no remaining lease.
+An unassociated inspection may include `expired_self: true` for a retained finite lease tied to the caller's exact
+VM incarnation. The receiver checks the current generation, ownership and renewal grant on each renewal request.
 Errors contain only a closed public code: `invalid`, `denied`, `conflict`, `unavailable`, `internal` or
 `outcome_unknown`. The host must select that projection explicitly rather than serialize an internal error.
 These codecs do not establish a session, authorize an operation or configure a guest address.
