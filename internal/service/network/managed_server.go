@@ -758,8 +758,18 @@ func (tx *managedNetworkTransaction) checkOwnerPrefixes(
 	if err != nil {
 		return networkAuthorityEffectError("enumerate managed network records", err)
 	}
+	names, err = recoverManagedNetworkStages(ctx, store, names, maxNetworkAuthorityRecordBytes)
+	if err != nil {
+		return err
+	}
 	for _, name := range names {
-		if name == "topologies" || name == "removed" || name == "cancelled" || name == "networkless" ||
+		if name == "cancelled" {
+			if err := recoverManagedCancellationInventory(ctx, store); err != nil {
+				return err
+			}
+			continue
+		}
+		if name == "topologies" || name == "removed" || name == "networkless" ||
 			name == managedNetworkRetirementDirectory || name == floatingIPDirectory ||
 			name == floatingIPDelegationDirectory {
 			continue
@@ -1351,11 +1361,7 @@ func (tx *managedNetworkTransaction) checkNetworkTopologyClaims(
 	return nil
 }
 
-func readManagedCancellationReceipt(
-	ctx context.Context,
-	owner *networkStoreUID,
-	id NetworkID,
-) (found bool, returnErr error) {
+func openManagedCancellationStore(ctx context.Context, owner *networkStoreUID) (*networkStoreUID, error) {
 	fd, err := owner.deps.openAt2(
 		ctx,
 		owner.stateFD,
@@ -1363,32 +1369,38 @@ func readManagedCancellationReceipt(
 		&unix.OpenHow{Flags: networkStoreDirectoryFlags, Resolve: networkStoreResolve},
 	)
 	if errors.Is(err, unix.ENOENT) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, networkAuthorityEffectError("open network cancellation receipts", err)
+		return nil, networkAuthorityEffectError("open network cancellation receipts", err)
+	}
+	if err := verifyNetworkStoreDirectory(
+		ctx, owner.deps, fd, "cancelled", owner.policy, networkStoreDirectoryMode, true,
+	); err != nil {
+		return nil, closeRejectedNetworkStoreFD(ctx, owner.deps, fd, err)
+	}
+	return &networkStoreUID{deps: owner.deps, policy: owner.policy, uid: owner.uid, stateFD: fd}, nil
+}
+
+func readManagedCancellationReceipt(
+	ctx context.Context,
+	owner *networkStoreUID,
+	id NetworkID,
+) (found bool, returnErr error) {
+	store, err := openManagedCancellationStore(ctx, owner)
+	if err != nil || store == nil {
+		return false, err
 	}
 	defer func() {
 		returnErr = appendNetworkAuthorityError(
 			returnErr,
 			"close network cancellation receipts",
-			owner.deps.close(context.WithoutCancel(ctx), fd),
+			store.Release(context.WithoutCancel(ctx)),
 		)
 	}()
-	if err := verifyNetworkStoreDirectory(
-		ctx,
-		owner.deps,
-		fd,
-		"cancelled",
-		owner.policy,
-		networkStoreDirectoryMode,
-		true,
-	); err != nil {
-		return false, err
-	}
 	leaf, err := owner.deps.openAt2(
 		ctx,
-		fd,
+		store.stateFD,
 		string(id)+".json",
 		&unix.OpenHow{Flags: networkStoreReadFlags, Resolve: networkStoreResolve},
 	)
@@ -1418,16 +1430,24 @@ func readManagedCancellationReceipt(
 		return false, networkAuthorityCorruptError("network cancellation receipt changed while reading", err)
 	}
 	// Exact canonical bytes reject unknown, missing, repeated, case-colliding and trailing JSON fields.
-	expected, err := json.Marshal(
-		managedNetworkCancellationReceipt{SchemaVersion: 1, OwnerUID: owner.uid, NetworkID: string(id)},
-	)
+	expected, err := encodeManagedNetworkCancellationReceipt(owner.uid, id)
 	if err != nil {
-		return false, networkAuthorityCorruptError("encode expected network cancellation receipt", err)
+		return false, err
 	}
 	if !bytes.Equal(raw, expected) {
 		return false, networkAuthorityCorruptError("network cancellation receipt identity or schema differs", nil)
 	}
 	return true, nil
+}
+
+func encodeManagedNetworkCancellationReceipt(owner uint32, id NetworkID) ([]byte, error) {
+	raw, err := json.Marshal(
+		managedNetworkCancellationReceipt{SchemaVersion: 1, OwnerUID: owner, NetworkID: string(id)},
+	)
+	if err != nil {
+		return nil, networkAuthorityCorruptError("encode network cancellation receipt", err)
+	}
+	return raw, nil
 }
 
 func (tx *managedNetworkTransaction) findCancellationClaim(ctx context.Context) (uint32, error) {
@@ -1509,15 +1529,9 @@ func (tx *managedNetworkTransaction) writeCancellationReceipt(ctx context.Contex
 	}()
 	store := &networkStoreUID{deps: tx.store.deps, policy: tx.store.policy, uid: tx.store.uid, stateFD: fd}
 	if !found {
-		raw, err := json.Marshal(
-			managedNetworkCancellationReceipt{
-				SchemaVersion: 1,
-				OwnerUID:      store.uid,
-				NetworkID:     string(tx.key.networkID),
-			},
-		)
+		raw, err := encodeManagedNetworkCancellationReceipt(store.uid, tx.key.networkID)
 		if err != nil {
-			return networkAuthorityCorruptError("encode network cancellation receipt", err)
+			return err
 		}
 		tempName, tempFD, err := createNetworkAuthorityTemp(ctx, store)
 		if err != nil {

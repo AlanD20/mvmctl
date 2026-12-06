@@ -148,6 +148,10 @@ func (inventory *hostResetNetworkInventory) readOwner(ctx context.Context, owner
 	if err != nil {
 		return networkAuthorityEffectError("enumerate host reset network records", err)
 	}
+	names, err = recoverManagedNetworkStages(ctx, owner, names, maxNetworkAuthorityRecordBytes)
+	if err != nil {
+		return err
+	}
 	for _, name := range names {
 		switch name {
 		case floatingIPDelegationDirectory:
@@ -212,6 +216,12 @@ func (inventory *hostResetNetworkInventory) readHistory(
 		return networkAuthorityCorruptError("host reset requires all pending network removals to complete", nil)
 	}
 	store := &networkStoreUID{deps: owner.deps, policy: owner.policy, uid: owner.uid, stateFD: fd}
+	if name == "cancelled" {
+		names, err = recoverManagedCancellationRecordStages(ctx, store, names)
+		if err != nil {
+			return err
+		}
+	}
 	for _, leaf := range names {
 		id := strings.TrimSuffix(leaf, ".json")
 		validID := networkIDPattern.MatchString(id)
