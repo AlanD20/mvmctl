@@ -92,12 +92,14 @@ def installation(monkeypatch, tmp_path):
     original_read = tool.read
     monkeypatch.setattr(tool, "directory", lambda path, **kwargs: Path(path).stat())
     monkeypatch.setattr(tool, "read", lambda path, **kwargs: original_read(
-        path, root_owned=False, mode=kwargs.get("mode"), links=kwargs.get("links", (1,))))
+        path, root_owned=False, mode=kwargs.get("mode"), links=kwargs.get("links", (1,)),
+        retain_identity=kwargs.get("retain_identity", False)))
     monkeypatch.setattr(tool, "visudo", lambda path=None: None)
     source = tmp_path / "source.py"
     source.write_bytes(b"# reviewed self-contained observer\n")
     args = SimpleNamespace(source=source, source_sha256=tool.digest(source.read_bytes()), tool_sha256="a" * 64,
-                           boot_id="11111111-1111-4111-8111-111111111111")
+                           boot_id="11111111-1111-4111-8111-111111111111",
+                           installed_boot_id=None, installed_tool_sha256=None)
     operator = dict(user="runner", uid=1001, gid=1002, home="/home/runner")
     return args, operator, enrollment.read_bytes()
 
@@ -112,6 +114,105 @@ def test_install_and_remove_preserve_normal_enrollment(installation):
     assert tool.uninstall(args, operator, enrollment)["removed"] is True
     assert not any(path.exists() for path in (tool.STATE, tool.POLICY, tool.EXECUTABLE))
     assert tool.ENROLLMENT.read_bytes() == enrollment
+
+
+@pytest.mark.parametrize("phase", ["record", "policy", "visudo", "payload", "manifest", "state", "closed"])
+def test_removal_recovers_after_interruption(installation, monkeypatch, phase):
+    args, operator, enrollment = installation
+    tool.install(args, operator, enrollment)
+    record = tool.removal_record()
+    sync_directory = tool.sync_directory
+    def interrupt(path):
+        if ((phase == "record" and path == record.parent and tool.POLICY.exists()) or
+            (phase == "policy" and path == tool.POLICY.parent) or
+            (phase == "payload" and path == tool.EXECUTABLE.parent) or
+            (phase == "manifest" and path == tool.STATE) or
+            (phase == "state" and path == record.parent and not tool.STATE.exists() and record.exists()) or
+            (phase == "closed" and path == record.parent and not record.exists())):
+            raise OSError("interrupted removal")
+        sync_directory(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(tool, "sync_directory", interrupt)
+        if phase == "visudo":
+            def failed_visudo():
+                assert not tool.POLICY.exists()
+                raise OSError("interrupted removal")
+            fault.setattr(tool, "visudo", failed_visudo)
+        with pytest.raises(OSError, match="interrupted removal"):
+            tool.uninstall(args, operator, enrollment)
+    assert record.exists() is (phase != "closed")
+    assert tool.POLICY.exists() is (phase == "record")
+    if phase != "closed":
+        with pytest.raises(ValueError, match="unfinished removal"):
+            tool.install(args, operator, enrollment)
+    monkeypatch.setattr(tool, "visudo", lambda: None if not tool.POLICY.exists() else pytest.fail("rule reappeared"))
+    outcome = tool.uninstall(args, operator, enrollment)
+    assert outcome["removed"] is (phase != "closed")
+    assert not any(path.exists() for path in (tool.STATE, tool.POLICY, tool.EXECUTABLE, record))
+    assert tool.ENROLLMENT.read_bytes() == enrollment
+
+
+def test_removal_after_reboot_requires_distinct_installed_provenance(installation):
+    args, operator, enrollment = installation
+    manifest = tool.install(args, operator, enrollment)
+    args.boot_id = "33333333-3333-4333-8333-333333333333"
+    args.tool_sha256 = "f" * 64
+    for mismatch in ("boot", "installer"):
+        with pytest.raises(ValueError, match="namespace differs" if mismatch == "boot" else "provenance"):
+            tool.uninstall(args, operator, enrollment)
+        assert tool.POLICY.exists()
+        args.installed_boot_id = manifest["boot_id"]
+    args.installed_tool_sha256 = manifest["tool_sha256"]
+    result = tool.uninstall(args, operator, enrollment)
+    assert result["boot_id"] == args.boot_id and result["installed_boot_id"] == manifest["boot_id"]
+    assert not tool.POLICY.exists()
+
+
+def test_partial_fixture_without_removal_record_has_no_recovery_authority(installation):
+    args, operator, enrollment = installation
+    tool.install(args, operator, enrollment)
+    tool.POLICY.unlink()
+    with pytest.raises(FileNotFoundError):
+        tool.uninstall(args, operator, enrollment)
+    assert tool.EXECUTABLE.exists() and tool.MANIFEST.exists()
+    assert not tool.removal_record().exists()
+
+
+@pytest.mark.parametrize("replaced", ["POLICY", "EXECUTABLE", "MANIFEST", "STATE"])
+def test_recovery_leaves_foreign_replacements_even_with_identical_contents(installation, monkeypatch, replaced):
+    args, operator, enrollment = installation
+    tool.install(args, operator, enrollment)
+    policy = tool.POLICY.read_bytes()
+    def interrupted():
+        assert not tool.POLICY.exists()
+        raise OSError("interrupted removal")
+    with monkeypatch.context() as fault:
+        fault.setattr(tool, "visudo", interrupted)
+        with pytest.raises(OSError, match="interrupted removal"):
+            tool.uninstall(args, operator, enrollment)
+    path = getattr(tool, replaced)
+    aside = path.with_name(path.name + ".original")
+    if replaced == "STATE":
+        path.rename(aside)
+        path.mkdir(mode=0o755)
+    else:
+        if path.exists():
+            # Keep the original inode alive away from the fixture state.
+            aside = tool.STATE.parent / aside.name
+            mode = path.stat().st_mode & 0o777
+            path.rename(aside)
+            raw = aside.read_bytes()
+        else:
+            mode, raw = 0o440, policy
+        path.write_bytes(raw)
+        path.chmod(mode)
+    identity = path.stat().st_ino
+    with pytest.raises(ValueError, match="changed/foreign"):
+        tool.uninstall(args, operator, enrollment)
+    assert path.stat().st_ino == identity and tool.removal_record().exists()
+    if replaced != "POLICY":
+        assert not tool.POLICY.exists()
 
 
 @pytest.mark.parametrize("phase", ["staged", "published"])
@@ -181,7 +282,9 @@ def test_administrator_namespace_requires_current_enrolled_operator(monkeypatch,
     tool_raw = b"reviewed administrator tool"
     args = SimpleNamespace(boot_id="11111111-1111-4111-8111-111111111111", operator_user="runner",
                            operator_uid=1001, operator_gid=1002, operator_home="/home/runner",
-                           source_sha256="a" * 64, tool_sha256=tool.digest(tool_raw))
+                           source_sha256="a" * 64, tool_sha256=tool.digest(tool_raw),
+                           installed_boot_id="22222222-2222-4222-8222-222222222222",
+                           installed_tool_sha256="b" * 64)
     account = SimpleNamespace(pw_uid=1001, pw_gid=1002, pw_dir="/home/runner", pw_name="runner")
     if fault == "account":account.pw_uid = 1003
     if fault == "tool_hash":args.tool_sha256 = "0" * 64

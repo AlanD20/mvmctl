@@ -101,14 +101,21 @@ def _wait_exits(handles, timeout, *, poll_factory=select.poll, clock=time.monoto
             remaining = timeout - (clock() - started)
             if not remaining > 0:
                 raise TimeoutError("exact retained process exit deadline expired")
-            for fd, flags in poller.poll(min(250, max(1, int(remaining * 1000)))):
+            ready = poller.poll(min(250, max(1, int(remaining * 1000))))
+            if not ready:
+                continue
+            # Poll returns readiness, not exit timestamps. Descriptors received
+            # together are one observation regardless of their iteration order.
+            observed = clock() - started
+            for fd, flags in ready:
                 assert flags & select.POLLIN and not flags & (select.POLLERR | select.POLLNVAL), "invalid pidfd event"
                 name = next(key for key, value in handles.items() if value == fd)
                 assert name not in events, "duplicate exit event"
-                events[name] = clock() - started
+                events[name] = observed
                 poller.unregister(fd)
     except Exception as error:
-        diagnostic = dict(reason=str(error), exited=events, pending=sorted(set(handles) - set(events)))
+        diagnostic = dict(reason=str(error), exit_observed_elapsed_seconds=events,
+                          pending=sorted(set(handles) - set(events)))
         raise AssertionError("exact retained process exit observation failed: " +
                              json.dumps(diagnostic, sort_keys=True)) from error
     return events
@@ -162,7 +169,8 @@ def observe(expected):
         print(json.dumps(dict(event="ARMED", vm_id=vm_id)), flush=True)
         exits = _wait_exits(handles, 60)
         assert boot() == ready["boot_id"]
-        print(json.dumps(dict(event="EXITED", admission=ready, exit_elapsed_seconds=exits), sort_keys=True), flush=True)
+        print(json.dumps(dict(event="EXITS_OBSERVED", admission=ready, exit_observed_elapsed_seconds=exits),
+                         sort_keys=True), flush=True)
     finally:
         for fd in handles.values():
             os.close(fd)
@@ -207,6 +215,16 @@ def test_exit_wait_requires_both_handles_without_ordering():
     assert set(_wait_exits(dict(vmm=1, worker=2), 1, poll_factory=Poll)) == {"vmm", "worker"}
 
 
+def test_exit_wait_records_a_single_observation_for_a_poll_batch():
+    class Poll:
+        def register(self, fd, flags): pass
+        def unregister(self, fd): pass
+        def poll(self, timeout): return [(22, select.POLLIN), (11, select.POLLIN)]
+    ticks = iter((0.0, 0.0, 1.25))
+    observed = _wait_exits(dict(vmm=11, worker=22), 60, poll_factory=Poll, clock=lambda: next(ticks))
+    assert observed == dict(vmm=1.25, worker=1.25)
+
+
 def test_exit_wait_rejects_timeout_and_invalid_descriptor():
     import pytest
     class Poll:
@@ -229,7 +247,7 @@ def test_exit_timeout_identifies_observed_and_pending_bound_processes():
         _wait_exits(dict(vmm=11, worker=22), 60, poll_factory=Poll, clock=lambda: next(ticks))
     diagnostic = json.loads(str(caught.value).split(": ", 1)[1])
     assert diagnostic == dict(reason="exact retained process exit deadline expired",
-                              exited=dict(vmm=1.25), pending=["worker"])
+                              exit_observed_elapsed_seconds=dict(vmm=1.25), pending=["worker"])
 
 
 def test_vmm_observation_checks_live_start_credentials_and_executable(tmp_path):
