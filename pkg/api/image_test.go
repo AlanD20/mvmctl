@@ -107,3 +107,35 @@ func TestImageImportCachedDefaultResult(t *testing.T) {
 		})
 	}
 }
+
+func TestImageSetDefaultRetiredSelectionKeepsPreviousDefault(t *testing.T) {
+	ctx := t.Context()
+	repo := image.NewRepository(testutil.NewInMemoryDB(t))
+	previous := &model.ImageItem{ID: "previous", IsPresent: true}
+	target := &model.ImageItem{ID: "selected-image", Name: "local-image", IsPresent: true}
+	require.NoError(t, repo.Upsert(ctx, previous))
+	require.NoError(t, repo.Upsert(ctx, target))
+	require.NoError(t, repo.SetDefault(ctx, previous.ID))
+
+	op := &api.Operation{Repos: api.Repos{Image: retiringDefaultImageRepo{Repository: repo}}}
+	var domainErr *errs.DomainError
+	err := op.ImageSetDefault(ctx, inputs.ImageInput{Identifiers: []string{target.Name}})
+	require.ErrorAs(t, err, &domainErr)
+	assert.Equal(t, errs.CodeImageNotFound, domainErr.Code)
+
+	current, err := repo.GetDefault(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, previous.ID, current.ID)
+}
+
+type retiringDefaultImageRepo struct {
+	image.Repository
+}
+
+func (r retiringDefaultImageRepo) SetDefault(ctx context.Context, id string) error {
+	if err := r.Repository.SoftDelete(ctx, id); err != nil {
+		return err
+	}
+	return r.Repository.SetDefault(ctx, id)
+}

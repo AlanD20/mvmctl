@@ -15,7 +15,7 @@ type Repository interface {
 	Count(ctx context.Context) (int, error)
 	// ListAll returns all non-deleted kernels ordered by created_at.
 	ListAll(ctx context.Context) ([]*model.KernelItem, error)
-	// Upsert inserts or replaces a kernel record.
+	// Upsert saves a kernel record, preserving the active row’s default selection and reflecting it on kernel.
 	Upsert(ctx context.Context, kernel *model.KernelItem) error
 	// SoftDelete sets deleted_at and is_present=0.
 	SoftDelete(ctx context.Context, id string) error

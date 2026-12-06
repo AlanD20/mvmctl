@@ -12,6 +12,7 @@ import (
 	"mvmctl/internal/core/vm"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/testutil"
+	"mvmctl/pkg/errs"
 )
 
 func TestKeyL1_List(t *testing.T) {
@@ -114,6 +115,28 @@ func TestKeyL1_Defaults(t *testing.T) {
 	require.Len(t, defaults, 1)
 	assert.Equal(t, "primary-key", defaults[0].Name)
 	assert.Equal(t, "ed25519", defaults[0].Algorithm)
+
+	require.NoError(t, repo.SetDefault(ctx, k2.ID))
+	require.NoError(t, repo.SetDefault(ctx, k2.ID))
+
+	missingKey := *k2
+	missingKey.ID, missingKey.Name = "missing-key", "retired-key"
+	require.NoError(t, repo.Upsert(ctx, &missingKey))
+	removed, err := repo.GetByName(ctx, missingKey.Name)
+	require.NoError(t, err)
+	require.NotNil(t, removed)
+	require.NoError(t, repo.UpdateManyIsPresent(ctx, []string{removed.ID}, false))
+	var domainErr *errs.DomainError
+	require.ErrorAs(t, repo.SetDefault(ctx, removed.ID), &domainErr)
+	assert.Equal(t, errs.CodeKeyNotFound, domainErr.Code)
+	require.NoError(t, repo.Delete(ctx, removed.ID))
+	require.ErrorAs(t, repo.SetDefault(ctx, removed.ID), &domainErr)
+	assert.Equal(t, errs.CodeKeyNotFound, domainErr.Code)
+
+	defaults, err = repo.GetDefaults(ctx)
+	require.NoError(t, err)
+	require.Len(t, defaults, 2)
+	assert.ElementsMatch(t, []string{k1.ID, k2.ID}, []string{defaults[0].ID, defaults[1].ID})
 }
 
 func TestReplaceKeyGuardsCatalogOwnerAndRetainedVMReferences(t *testing.T) {

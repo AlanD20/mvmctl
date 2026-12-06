@@ -252,6 +252,9 @@ func (op *Operation) KeySetDefaults(ctx context.Context, input inputs.KeyInput) 
 	}
 	// Pass resolved key items directly — SetDefaultKeys no longer re-lists the DB.
 	if err := op.Services.Key.SetDefaults(ctx, keys); err != nil {
+		if errs.IsNotFound(err) {
+			return err
+		}
 		return errs.WrapMsg(errs.CodeKeyDefaultSetFailed, fmt.Sprintf("Failed to set default key: %v", err), err)
 	}
 	for _, k := range keys {

@@ -253,7 +253,7 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 	}
 	kernelItem, err = op.Services.Kernel.PublishPulledKernel(ctx, fetchResult.Path, kernelItem, resolved.SetDefault)
 	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, "publish pulled kernel", err)
+		return kernelItem, errs.WrapMsg(errs.CodeKernelPullFailed, "publish pulled kernel", err)
 	}
 	op.AuditLog.LogOperation("kernel.pull", map[string]any{
 		"id": kernelItem.ID, "type": kernelItem.Type,
@@ -282,9 +282,9 @@ func (op *Operation) KernelImport(ctx context.Context, input inputs.KernelImport
 	)
 	if err != nil {
 		if domainErr := errs.AsDomainError(err); domainErr != nil && domainErr.Code == errs.CodeKernelImportFailed {
-			return nil, err
+			return kernelItem, err
 		}
-		return nil, errs.WrapMsg(errs.CodeKernelImportFailed, fmt.Sprintf("Kernel import failed: %v", err), err)
+		return kernelItem, errs.WrapMsg(errs.CodeKernelImportFailed, fmt.Sprintf("Kernel import failed: %v", err), err)
 	}
 	op.AuditLog.LogOperation("kernel.import", map[string]any{
 		"name": kernelItem.Name, "version": kernelItem.Version, "arch": kernelItem.Arch,
@@ -486,6 +486,9 @@ func (op *Operation) KernelSetDefault(ctx context.Context, identifier string) er
 	kItem := kernels[0]
 	ctrl := kernel.NewController(kItem, op.Repos.Kernel)
 	if err := ctrl.SetDefault(ctx); err != nil {
+		if errs.IsNotFound(err) {
+			return err
+		}
 		return errs.WrapMsg(errs.CodeKernelDefaultSetFailed, fmt.Sprintf("Failed to set default kernel: %v", err), err)
 	}
 	op.AuditLog.LogOperation("kernel.set_default", map[string]any{"name": kItem.Name}, "")

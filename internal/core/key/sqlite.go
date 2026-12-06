@@ -185,12 +185,22 @@ func (r *sqliteRepo) Delete(ctx context.Context, id string) error {
 }
 
 func (r *sqliteRepo) SetDefault(ctx context.Context, id string) error {
-	_, err := r.db.ExecContext(
+	result, err := r.db.ExecContext(
 		ctx,
-		`UPDATE ssh_keys SET is_default = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		`UPDATE ssh_keys SET is_default = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND is_present = 1`,
 		id,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return errs.NotFound(errs.CodeKeyNotFound, "default key target unavailable: "+id)
+	}
+	return nil
 }
 
 func (r *sqliteRepo) List(ctx context.Context) ([]*model.SSHKeyItem, error) {

@@ -11,6 +11,7 @@ import (
 	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 type sqliteRepo struct {
@@ -135,20 +136,28 @@ func (r *sqliteRepo) SetDefault(ctx context.Context, networkID string) error {
 	defer tx.Rollback()
 
 	_, err = tx.ExecContext(ctx,
-		`UPDATE networks SET is_default = 0 WHERE deleted_at IS NULL`)
+		`UPDATE networks SET is_default = 0 WHERE deleted_at IS NULL AND is_default = 1`)
 	if err != nil {
 		return err
 	}
 
-	_, err = tx.ExecContext(
+	result, err := tx.ExecContext(
 		ctx,
-		`UPDATE networks SET is_default = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND deleted_at IS NULL`,
+		`UPDATE networks SET is_default = 1, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND deleted_at IS NULL AND is_present = 1`,
 		networkID,
 	)
 	if err != nil {
 		return err
 	}
 
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return errs.NotFound(errs.CodeNetworkNotFound, "default network target unavailable: "+networkID)
+	}
 	return tx.Commit()
 }
 

@@ -1364,14 +1364,14 @@ func (s *Service) ImportKernel(
 		Version:   version,
 		Arch:      arch,
 		Type:      "custom",
-		IsDefault: setDefault,
 		IsPresent: true,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
 	stagingOwned = false
-	if _, err := s.publishKernel(ctx, stagingPath, kernelItem, setDefault, false); err != nil {
-		return nil, err
+	published, err := s.publishKernel(ctx, stagingPath, kernelItem, setDefault, false)
+	if err != nil {
+		return published, err
 	}
 	shortID, _ := crypto.ShortenID(kernelItem.ID)
 	slog.Info("Imported kernel", "name", kernelItem.Name, "version", version, "arch", arch, "id", shortID)
@@ -1423,18 +1423,19 @@ func (s *Service) publishKernel(
 	}
 	if setDefault {
 		if err := s.repo.SetDefault(ctx, id); err != nil {
-			return nil, err
+			return item, err
 		}
+		item.IsDefault = true
 	}
 	if !reloadDefault {
 		return item, nil
 	}
 	published, err := s.repo.Get(ctx, id)
 	if err != nil {
-		return nil, err
+		return item, err
 	}
 	if published == nil {
-		return nil, errs.New(errs.CodeKernelPullFailed, "pulled kernel is missing after setting default")
+		return item, errs.New(errs.CodeKernelPullFailed, "pulled kernel is missing after setting default")
 	}
 	return published, nil
 }

@@ -15,6 +15,7 @@ import (
 
 	"mvmctl/internal/core/binary"
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/logging"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/system"
 	"mvmctl/internal/service/jailer"
@@ -653,5 +654,58 @@ func trustedReleaseResult(
 		Jailer: jailer.TrustedReleaseExecutableResult{
 			SHA256: strings.Repeat("c", 64), SizeBytes: 1 << 20,
 		},
+	}
+}
+
+func TestBinarySetDefaultPublishesExactSelectionInItsScope(t *testing.T) {
+	ctx := t.Context()
+	repo := binary.NewRepository(testutil.NewInMemoryDB(t))
+	arch := system.RuntimeArch()
+	otherArch := "aarch64"
+	if arch == otherArch {
+		otherArch = "x86_64"
+	}
+	previous := model.BinaryItem{ID: "previous", Type: "firecracker", Architecture: arch, Version: "1.0", IsPresent: true}
+	next := model.BinaryItem{ID: "selected", Type: "firecracker", Architecture: arch, Version: "1.1", IsPresent: true}
+	other := model.BinaryItem{
+		ID: "other-arch", Type: next.Type, Architecture: otherArch, Version: next.Version, IsPresent: true,
+	}
+	jailerBinary := model.BinaryItem{
+		ID: "jailer", Type: "jailer", Architecture: arch, Version: next.Version, IsPresent: true,
+	}
+	for _, item := range []*model.BinaryItem{&previous, &next, &other, &jailerBinary} {
+		require.NoError(t, repo.Upsert(ctx, item))
+	}
+	for _, item := range []model.BinaryItem{previous, other, jailerBinary} {
+		require.NoError(t, repo.SetDefault(ctx, item.Type, item.Architecture, item.ID))
+	}
+
+	require.NoError(t, repo.UpdateManyIsPresent(ctx, []string{next.ID}, false))
+	for _, unavailable := range []model.BinaryItem{next, other, jailerBinary} {
+		var domainErr *errs.DomainError
+		err := repo.SetDefault(ctx, previous.Type, previous.Architecture, unavailable.ID)
+		require.ErrorAs(t, err, &domainErr)
+		assert.Equal(t, errs.CodeBinaryNotFound, domainErr.Code)
+		stored, err := repo.GetDefault(ctx, previous.Type, previous.Architecture)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, previous.ID, stored.ID)
+	}
+	require.NoError(t, repo.UpdateManyIsPresent(ctx, []string{next.ID}, true))
+
+	op := &Operation{Repos: Repos{Binary: repo}, AuditLog: &logging.AuditLog{}}
+	input := inputs.BinaryInput{Identifiers: []string{next.Type + ":" + next.Version}}
+	for range 2 {
+		item, err := op.BinarySetDefault(ctx, input)
+		require.NoError(t, err)
+		require.NotNil(t, item)
+		assert.Equal(t, next.ID, item.ID)
+		assert.True(t, item.IsDefault)
+	}
+	for _, item := range []model.BinaryItem{next, other, jailerBinary} {
+		stored, err := repo.GetDefault(ctx, item.Type, item.Architecture)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, item.ID, stored.ID)
 	}
 }

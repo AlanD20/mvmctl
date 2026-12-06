@@ -11,6 +11,7 @@ import (
 	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 type sqliteRepo struct {
@@ -74,7 +75,7 @@ func (r *sqliteRepo) GetDefault(ctx context.Context) (*model.KernelItem, error) 
 }
 
 func (r *sqliteRepo) Upsert(ctx context.Context, k *model.KernelItem) error {
-	_, err := r.db.ExecContext(ctx,
+	return r.db.GetContext(ctx, &k.IsDefault,
 		`INSERT INTO kernels (
 			id, name, base_name, version, arch, type, path,
 			is_default, is_present, created_at, updated_at, deleted_at, features
@@ -86,16 +87,16 @@ func (r *sqliteRepo) Upsert(ctx context.Context, k *model.KernelItem) error {
 			arch = excluded.arch,
 			type = excluded.type,
 			path = excluded.path,
-			is_default = excluded.is_default,
+			is_default = CASE WHEN kernels.deleted_at IS NULL THEN kernels.is_default ELSE excluded.is_default END,
 			is_present = excluded.is_present,
 			updated_at = CURRENT_TIMESTAMP,
 			deleted_at = excluded.deleted_at,
-			features = excluded.features`,
+			features = excluded.features
+		RETURNING is_default`,
 		k.ID, k.Name, k.BaseName, k.Version, k.Arch, k.Type, k.Path,
 		infra.BoolToInt(k.IsDefault), infra.BoolToInt(k.IsPresent),
 		k.CreatedAt, k.UpdatedAt, k.DeletedAt, k.Features,
 	)
-	return err
 }
 
 func (r *sqliteRepo) Delete(ctx context.Context, id string) error {
@@ -148,17 +149,25 @@ func (r *sqliteRepo) SetDefault(ctx context.Context, id string) error {
 	defer tx.Rollback()
 
 	_, err = tx.ExecContext(ctx,
-		`UPDATE kernels SET is_default = 0 WHERE deleted_at IS NULL`)
+		`UPDATE kernels SET is_default = 0 WHERE deleted_at IS NULL AND is_default = 1`)
 	if err != nil {
 		return err
 	}
 
-	_, err = tx.ExecContext(ctx,
-		`UPDATE kernels SET is_default = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND deleted_at IS NULL`, id)
+	result, err := tx.ExecContext(ctx,
+		`UPDATE kernels SET is_default = 1, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND deleted_at IS NULL AND is_present = 1`, id)
 	if err != nil {
 		return err
 	}
 
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return errs.NotFound(errs.CodeKernelNotFound, "default kernel target unavailable: "+id)
+	}
 	return tx.Commit()
 }
 

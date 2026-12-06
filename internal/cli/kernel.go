@@ -175,11 +175,12 @@ Examples:
 					prog.UpdateText(e.Message)
 				}
 			})
-			common.RecordResult(kernelItem)
 			prog.Stop()
 			if err != nil {
+				recordKernelPublicationOnError(kernelItem)
 				return err
 			}
+			common.RecordResult(kernelItem)
 			if kernelItem != nil {
 				common.Cli.Success(
 					fmt.Sprintf("Pulled: %s (ID: %s)", kernelItem.Name, common.Cli.FormatID(kernelItem.ID)),
@@ -202,6 +203,17 @@ Examples:
 	cmd.Flags().BoolVar(&skipChecksum, "skip-checksum", false, "Skip SHA256 checksum verification")
 
 	return cmd
+}
+
+func recordKernelPublicationOnError(kernel *model.KernelItem) {
+	if kernel == nil {
+		return
+	}
+	if common.StructuredOutput() {
+		common.RecordPartialResult(kernel)
+		return
+	}
+	common.Cli.Info("Published kernel ID: " + kernel.ID)
 }
 
 func newKernelRemoveCmd(kernelAPI api.KernelAPI) *cobra.Command {
@@ -344,10 +356,11 @@ Examples:
 				SetDefault: setDefault,
 			}
 			kernelItem, err := kernelAPI.KernelImport(cmd.Context(), importInput)
-			common.RecordResult(kernelItem)
 			if err != nil {
+				recordKernelPublicationOnError(kernelItem)
 				return err
 			}
+			common.RecordResult(kernelItem)
 			common.Cli.Success(fmt.Sprintf("Imported: %s", kernelItem.Name))
 			common.Cli.Info(fmt.Sprintf("  ID:   %s", common.Cli.FormatID(kernelItem.ID)))
 			if setDefault {

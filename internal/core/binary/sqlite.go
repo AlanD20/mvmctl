@@ -12,6 +12,7 @@ import (
 	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 type sqliteRepo struct {
@@ -137,15 +138,23 @@ func (r *sqliteRepo) SetDefault(ctx context.Context, typ, architecture, id strin
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx,
 		`UPDATE binaries SET is_default = 0
-		 WHERE type = ? AND architecture = ? AND deleted_at IS NULL`, typ, architecture)
+		 WHERE type = ? AND architecture = ? AND deleted_at IS NULL AND is_default = 1`, typ, architecture)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx,
+	result, err := tx.ExecContext(ctx,
 		`UPDATE binaries SET is_default = 1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = ? AND type = ? AND architecture = ? AND deleted_at IS NULL`, id, typ, architecture)
+		WHERE id = ? AND type = ? AND architecture = ? AND deleted_at IS NULL AND is_present = 1`,
+		id, typ, architecture)
 	if err != nil {
 		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return errs.NotFound(errs.CodeBinaryNotFound, "default binary target unavailable: "+id)
 	}
 	return tx.Commit()
 }

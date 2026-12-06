@@ -332,8 +332,12 @@ func (op *Operation) BinarySetDefault(ctx context.Context, input inputs.BinaryIn
 	// Use BinaryController for the default-setting operation.
 	ctrl := binary.NewController(bin, op.Repos.Binary)
 	if err := ctrl.SetDefault(ctx); err != nil {
+		if errs.IsNotFound(err) {
+			return nil, err
+		}
 		return nil, errs.WrapMsg(errs.CodeBinaryDefaultSetFailed, fmt.Sprintf("Failed to set default: %v", err), err)
 	}
+	bin.IsDefault = true
 	op.AuditLog.LogOperation("binary.set_default", map[string]any{
 		"id":      bin.ID,
 		"type":    bin.Type,
@@ -382,6 +386,7 @@ func (op *Operation) BinaryEnsureDefault(ctx context.Context) (*model.BinaryItem
 			err,
 		)
 	}
+	latest.IsDefault = true
 	op.AuditLog.LogOperation("binary.ensure_default", map[string]any{
 		"id":      latest.ID,
 		"type":    latest.Type,

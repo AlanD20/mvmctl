@@ -829,7 +829,10 @@ func (op *Operation) ImageSetDefault(ctx context.Context, input inputs.ImageInpu
 	}
 	img := images[0]
 	if err := op.Repos.Image.SetDefault(ctx, img.ID); err != nil {
-		return errs.WrapMsg(errs.CodeImageNotFound, fmt.Sprintf("Failed to set default: %v", err), err)
+		if errs.IsNotFound(err) {
+			return err
+		}
+		return errs.WrapMsg(errs.CodeImageError, fmt.Sprintf("Failed to set default: %v", err), err)
 	}
 	op.AuditLog.LogOperation("image.set_default", map[string]any{"id": img.ID}, "")
 	return nil
