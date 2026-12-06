@@ -120,10 +120,10 @@ func newKernelPullCmd(kernelAPI api.KernelAPI) *cobra.Command {
 	var skipChecksum bool
 
 	cmd := &cobra.Command{
-		Use:               "pull [type:version]",
+		Use:               "pull [TYPE[:VERSION]]",
 		Short:             "Pull or build a kernel",
 		ValidArgsFunction: completeKernelIDs,
-		Long: `Pull or build a kernel.
+		Long: `Pull or build a kernel with TYPE[:VERSION] or --type TYPE [--version VERSION].
 
 Examples:
   mvm kernel pull official:6.19.9
@@ -131,24 +131,9 @@ Examples:
   mvm kernel pull --type official --version 6.19.9`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			effectiveType := kernelType
-			effectiveVersion := version
-
-			if len(args) > 0 {
-				selector := args[0]
-				if strings.Contains(selector, ":") {
-					// Split from the right (last colon) so "a:b:c" → type="a:b", version="c"
-					// so "a:b:c" → type="a:b", version="c"
-					idx := strings.LastIndex(selector, ":")
-					effectiveType = selector[:idx]
-					effectiveVersion = selector[idx+1:]
-				} else {
-					effectiveType = selector
-				}
-			}
-
-			if effectiveType == "" {
-				return fmt.Errorf("kernel type is required")
+			effectiveType, effectiveVersion, err := parsePullSelector(cmd, args, kernelType, version)
+			if err != nil {
+				return err
 			}
 
 			// Parse features string into a slice

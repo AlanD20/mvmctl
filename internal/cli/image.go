@@ -151,15 +151,21 @@ func newImagePullCmd(imageAPI api.ImageAPI) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "pull <selector>",
-		Short: "Download an image by its ID. Run 'mvm image ls -r' to list available image IDs.",
-		Long: `Download an image by its ID. Run 'mvm image ls -r' to list available image IDs.
+		Use:   "pull [TYPE[:VERSION]]",
+		Short: "Download an image by type and optional version.",
+		Long: `Download an image with TYPE[:VERSION] or --type TYPE [--version VERSION].
+Use 'mvm image ls -r' to list available images.
 
-The selector can be a type (e.g. "ubuntu") or type:version (e.g. "ubuntu:24.04").`,
-		Args:              cobra.ExactArgs(1),
+Examples:
+  mvm image pull ubuntu:24.04
+  mvm image pull ubuntu --version 24.04`,
+		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: completeRemoteImageIDs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			selector := args[0]
+			effectiveType, effectiveVersion, err := parsePullSelector(cmd, args, imageType, version)
+			if err != nil {
+				return err
+			}
 
 			var disabledDetectors []string
 			if disableDetector != "" {
@@ -169,23 +175,6 @@ The selector can be a type (e.g. "ubuntu") or type:version (e.g. "ubuntu:24.04")
 						disabledDetectors = append(disabledDetectors, s)
 					}
 				}
-			}
-
-			// If --type is not explicitly set, parse selector for type:version
-			typeFlag := cmd.Flags().Lookup("type")
-			typeExplicitlySet := typeFlag != nil && typeFlag.Changed
-
-			effectiveType := imageType
-			effectiveVersion := version
-
-			if !typeExplicitlySet && strings.Contains(selector, ":") {
-				parts := strings.SplitN(selector, ":", 2)
-				effectiveType = parts[0]
-				if len(parts) > 1 {
-					effectiveVersion = parts[1]
-				}
-			} else if !typeExplicitlySet {
-				effectiveType = selector
 			}
 
 			input := inputs.ImagePullInput{
@@ -218,7 +207,7 @@ The selector can be a type (e.g. "ubuntu") or type:version (e.g. "ubuntu:24.04")
 
 			common.Cli.Success(fmt.Sprintf("Pulled: %s (ID: %s)", img.Name, common.Cli.FormatID(img.ID)))
 			if setDefault {
-				common.Cli.Success(fmt.Sprintf("Default image set to: %s", selector))
+				common.Cli.Success(fmt.Sprintf("Default image set to: %s", img.Name))
 			}
 
 			return nil
