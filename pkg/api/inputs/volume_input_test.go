@@ -21,6 +21,7 @@ func TestVolumeInputResolveRaw(t *testing.T) {
 		"unknown":          {[]string{"unknown"}, errs.CodeValidationFailed},
 		"empty format":     {[]string{"empty"}, errs.CodeValidationFailed},
 		"missing":          {[]string{"missing"}, errs.CodeVolumeNotFound},
+		"blank":            {[]string{"raw", " \t"}, errs.CodeValidationFailed},
 		"partial":          {[]string{"raw", "missing"}, errs.CodeVolumeNotFound},
 		"mixed formats":    {[]string{"raw", "qcow"}, errs.CodeValidationFailed},
 		"raw deduplicated": {[]string{"raw", "raw-id"}, ""},

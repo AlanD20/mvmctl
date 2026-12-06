@@ -22,6 +22,11 @@ func (i *KeyInput) Validate() error {
 	if len(i.Identifiers) == 0 {
 		return fmt.Errorf("at least one key identifier is required")
 	}
+	for _, identifier := range i.Identifiers {
+		if strings.TrimSpace(identifier) == "" {
+			return errs.New(errs.CodeValidationFailed, "key identifier must not be blank")
+		}
+	}
 	return nil
 }
 

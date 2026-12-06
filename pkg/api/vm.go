@@ -681,22 +681,7 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 			},
 		}
 	}
-	results := make([]errs.OperationResult, 0)
-	// Report identifiers that couldn't be resolved
-	unresolvedCount := len(input.Identifiers) - len(vms)
-	if unresolvedCount > 0 {
-		slog.Warn(
-			"VM rm: identifier(s) could not be resolved",
-			"unresolved",
-			unresolvedCount,
-			"total",
-			len(input.Identifiers),
-		)
-		results = append(results, errs.OperationResult{
-			Status: "error", Code: string(errs.CodeVMNotFound),
-			Message: fmt.Sprintf("%d VM identifier(s) not found", unresolvedCount),
-		})
-	}
+	results := make([]errs.OperationResult, 0, len(vms))
 	repo := op.Repos.VM
 	for _, vmLocal := range vms {
 		vmDir := infra.GetVMDirByID(vmLocal.ID)
