@@ -34,6 +34,7 @@ func removeStoppedJailTree(ctx context.Context, record instanceRecord) (returnEr
 		return instanceStateError(record.vmID, "cleaning authority is required to remove the stopped jail tree")
 	}
 	deps := realJailDestinationDeps()
+	syncParent := realInstanceAuthorityDeps().fsync
 	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
@@ -51,7 +52,7 @@ func removeStoppedJailTree(ctx context.Context, record instanceRecord) (returnEr
 			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
 		})
 		if errors.Is(err, unix.ENOENT) {
-			return nil
+			return syncParent(ctx, fd)
 		}
 		if err != nil {
 			return err
@@ -73,7 +74,7 @@ func removeStoppedJailTree(ctx context.Context, record instanceRecord) (returnEr
 			return closeErr
 		}
 	}
-	return removeJailDirectory(ctx, fd, record.vmID, jailCleanupVM, record)
+	return removeJailDirectory(ctx, fd, record.vmID, jailCleanupVM, record, syncParent)
 }
 
 func removeJailDirectory(
@@ -82,6 +83,7 @@ func removeJailDirectory(
 	name string,
 	kind jailCleanupDirectory,
 	record instanceRecord,
+	syncParent func(context.Context, int) error,
 ) (returnErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -91,7 +93,8 @@ func removeJailDirectory(
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
 	})
 	if errors.Is(err, unix.ENOENT) {
-		return nil
+		// The prior unlink may be visible even though syncing this parent failed.
+		return syncParent(ctx, parent)
 	}
 	if err != nil {
 		return processAuthorityError(record.vmID, "open stopped jail directory "+name, err)
@@ -140,7 +143,7 @@ func removeJailDirectory(
 			if err := removeJailFixedLeaf(ctx, fd, child, kind, record); err != nil {
 				return err
 			}
-		} else if err := removeJailDirectory(ctx, fd, child, childKind, record); err != nil {
+		} else if err := removeJailDirectory(ctx, fd, child, childKind, record, syncParent); err != nil {
 			return err
 		}
 	}
@@ -155,7 +158,7 @@ func removeJailDirectory(
 	if err := unix.Unlinkat(parent, name, unix.AT_REMOVEDIR); err != nil {
 		return err
 	}
-	return unix.Fsync(parent)
+	return syncParent(ctx, parent)
 }
 
 func stoppedJailDirectoryAdmitted(kind jailCleanupDirectory, stat unix.Stat_t, record instanceRecord) bool {

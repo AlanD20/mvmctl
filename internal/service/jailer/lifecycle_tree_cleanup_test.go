@@ -1,11 +1,49 @@
 package jailer
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
+
+func TestStoppedJailDirectoryRetryRequiresDurableUnlink(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	path := filepath.Join(root, "run")
+	require.NoError(t, os.Mkdir(path, 0700))
+	parent, err := unix.Open(root, instanceDirectoryFlags, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, unix.Close(parent)) })
+	record := instanceRecord{vmID: testVMID, launch: &instanceLaunchRecord{
+		executionIdentity: vmExecutionIdentity{uid: uint32(os.Geteuid()), gid: uint32(os.Getegid())},
+	}}
+
+	syncErr := errors.New("jail parent sync interrupted")
+	failSync := true
+	syncParent := func(_ context.Context, fd int) error {
+		require.Equal(t, parent, fd, "cleanup must sync the admitted parent")
+		require.NoDirExists(t, path, "rmdir must precede directory sync")
+		if failSync {
+			return syncErr
+		}
+		return unix.Fsync(fd)
+	}
+
+	require.ErrorIs(t, removeJailDirectory(t.Context(), parent, "run", jailCleanupRun, record, syncParent), syncErr)
+	require.NoDirExists(t, path)
+	require.ErrorIs(t, removeJailDirectory(t.Context(), parent, "run", jailCleanupRun, record, syncParent), syncErr)
+
+	failSync = false
+	require.NoError(t, removeJailDirectory(t.Context(), parent, "run", jailCleanupRun, record, syncParent))
+	assert.NoDirExists(t, path)
+}
 
 func TestStoppedJailDirectoryAdmitsOnlyExactJailerPrivateShape(t *testing.T) {
 	isolated := vmExecutionIdentity{uid: 12345, gid: 12346}

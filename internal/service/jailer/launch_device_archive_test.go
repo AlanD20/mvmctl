@@ -94,6 +94,53 @@ func TestStoppedVMDeviceArchiveRemovalSyncsAdmittedParentAfterInterruptedUnlink(
 	assert.Equal(t, 2, syncs, "retry must sync the directory even after the archive disappeared")
 }
 
+func TestStoppedVMDeviceArchiveRetryRequiresDurablePublication(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	fd, err := unix.Open(root, instanceDirectoryFlags, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, unix.Close(fd)) })
+	policy := testInstanceAuthorityPolicy(root)
+	record := runtimeStatusCleanedRecord()
+	record.lifecycle = instanceLifecycleCleaning
+	path := filepath.Join(root, record.vmID+".json")
+	deps := realInstanceAuthorityDeps()
+	fsync := deps.fsync
+	syncErr := errors.New("archive publication sync interrupted")
+	failSync := true
+	deps.fsync = func(ctx context.Context, target int) error {
+		if target == fd {
+			require.FileExists(t, path, "archive rename must precede directory sync")
+			if failSync {
+				return syncErr
+			}
+		}
+		return fsync(ctx, target)
+	}
+	directory := &instanceUIDDirectories{deps: deps, policy: policy, uid: record.ownerUID, stateFD: fd}
+
+	// This launch has no active device authority, so it must retain an unavailable archive.
+	require.ErrorIs(t, archiveStoppedVMDeviceRecord(t.Context(), directory, record, -1), syncErr)
+	visible, err := os.Stat(path)
+	require.NoError(t, err)
+	require.ErrorIs(t, archiveStoppedVMDeviceRecord(t.Context(), directory, record, -1), syncErr)
+
+	failSync = false
+	require.NoError(t, archiveStoppedVMDeviceRecord(t.Context(), directory, record, -1))
+	durable, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(visible, durable), "retry must seal the exact admitted archive")
+	archive, err := readStoppedVMDeviceRecord(t.Context(), fd, record, policy)
+	require.NoError(t, err)
+	want := &stoppedVMLaunchDevices{
+		Schema: 1, OwnerUID: record.ownerUID, VMID: record.vmID, LaunchGeneration: record.launchGeneration,
+	}
+	if diff := cmp.Diff(want, archive); diff != "" {
+		t.Errorf("stopped device archive differs (-want +got):\n%s", diff)
+	}
+}
+
 func TestStoppedSnapshotVolumeInventoryUsesSealedOrderAndCompletedHotplugState(t *testing.T) {
 	t.Parallel()
 	source, instance := testStoppedSnapshotSource()

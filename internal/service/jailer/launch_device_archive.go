@@ -51,6 +51,12 @@ func openStoppedVMDeviceDirectory(ctx context.Context, ownerUID uint32, create b
 		}
 		old := fd
 		fd = next
+		if create && index >= 2 {
+			// A prior mkdir may be visible without a durable link in this parent.
+			if err := deps.fsync(ctx, old); err != nil {
+				return -1, errors.Join(err, unix.Close(old))
+			}
+		}
 		if err := unix.Close(old); err != nil {
 			return -1, err
 		}
@@ -173,12 +179,29 @@ func archiveStoppedVMLaunchDevices(ctx context.Context, record instanceRecord, r
 		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(directory)) }()
-	existing, err := readStoppedVMDeviceRecord(ctx, directory, record, productionInstanceAuthorityPolicy())
+	dirs := &instanceUIDDirectories{
+		deps:    realInstanceAuthorityDeps(),
+		policy:  productionInstanceAuthorityPolicy(),
+		uid:     record.ownerUID,
+		stateFD: directory,
+	}
+	return archiveStoppedVMDeviceRecord(ctx, dirs, record, rootFD)
+}
+
+func archiveStoppedVMDeviceRecord(
+	ctx context.Context,
+	dirs *instanceUIDDirectories,
+	record instanceRecord,
+	rootFD int,
+) (returnErr error) {
+	directory := dirs.stateFD
+	existing, err := readStoppedVMDeviceRecord(ctx, directory, record, dirs.policy)
 	if err != nil {
 		return err
 	}
 	if existing != nil && existing.LaunchGeneration == record.launchGeneration {
-		return nil
+		// The exact file was synced before rename, but its directory may not have been.
+		return dirs.deps.fsync(ctx, directory)
 	}
 	archive := stoppedVMLaunchDevices{
 		Schema:           1,
@@ -200,33 +223,32 @@ func archiveStoppedVMLaunchDevices(ctx context.Context, record instanceRecord, r
 	if len(raw) > launchDeviceAuthorityMaxBytes+1024 {
 		return instanceValidationError("stopped device archive exceeds its record bound")
 	}
-	dirs := &instanceUIDDirectories{
-		deps:    realInstanceAuthorityDeps(),
-		policy:  productionInstanceAuthorityPolicy(),
-		uid:     record.ownerUID,
-		stateFD: directory,
-	}
 	name, temp, err := createInstanceRecordTemp(ctx, dirs)
 	if err != nil {
 		return err
 	}
 	open, published := true, false
+	cleanupCtx := context.WithoutCancel(ctx)
 	defer func() {
 		if open {
-			returnErr = errors.Join(returnErr, unix.Close(temp))
+			returnErr = errors.Join(returnErr, dirs.deps.close(cleanupCtx, temp))
 		}
 		if !published {
-			returnErr = errors.Join(returnErr, unix.Unlinkat(directory, name, 0))
+			returnErr = errors.Join(returnErr, dirs.deps.unlinkAt(cleanupCtx, directory, name, 0))
 		}
 	}()
 	if err := writeAllInstanceRecord(ctx, dirs.deps, temp, raw); err != nil {
 		return err
 	}
-	if err := errors.Join(unix.Fchown(temp, 0, 0), unix.Fchmod(temp, 0600), unix.Fsync(temp)); err != nil {
+	if err := errors.Join(
+		dirs.deps.fchown(ctx, temp, int(dirs.policy.expectedUID), int(dirs.policy.expectedGID)),
+		dirs.deps.fchmod(ctx, temp, 0600),
+		dirs.deps.fsync(ctx, temp),
+	); err != nil {
 		return err
 	}
 	open = false
-	if err := unix.Close(temp); err != nil {
+	if err := dirs.deps.close(cleanupCtx, temp); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -235,11 +257,11 @@ func archiveStoppedVMLaunchDevices(ctx context.Context, record instanceRecord, r
 	if err := dirs.inspectRecordTarget(ctx, record.vmID); err != nil {
 		return err
 	}
-	if err := unix.Renameat(directory, name, directory, record.vmID+".json"); err != nil {
+	if err := dirs.deps.renameAt(ctx, directory, name, directory, record.vmID+".json"); err != nil {
 		return err
 	}
 	published = true
-	return unix.Fsync(directory)
+	return dirs.deps.fsync(ctx, directory)
 }
 
 func removeStoppedVMLaunchDeviceAuthority(ctx context.Context, record instanceRecord) (returnErr error) {
