@@ -3,6 +3,8 @@ package env
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	"mvmctl/internal/infra/event"
 	"mvmctl/internal/lib/model"
@@ -11,6 +13,41 @@ import (
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/errs"
 )
+
+// validateExplicitRemovalDependencies runs after successful apply. A completed
+// VM capture has independent backing, so its source is only an apply and teardown
+// ordering dependency. Saved records outside this apply keep their existing fences.
+func validateExplicitRemovalDependencies(
+	resources []model.AppliedResource, applied []workflow.Step, targets map[string]bool,
+) error {
+	captureSources := make(map[string]string)
+	for _, step := range applied {
+		if capture, ok := step.(*ImageImportStep); ok && strings.HasPrefix(capture.input.Source, "@vm:") {
+			captureSources[step.Name()] = strings.TrimPrefix(capture.input.Source, "@")
+		}
+	}
+	for _, res := range resources {
+		if targets[res.Name] {
+			continue
+		}
+		switch res.Type {
+		case "exec", "ssh", "copy", "ready":
+			continue
+		}
+		// A declared endpoint can be reachable through another scheduling step.
+		// Its retained resource still directly uses the endpoint.
+		references, err := declaredStepReferences(res.Type, res.Name, res.State.Spec)
+		if err != nil {
+			return err
+		}
+		for _, dep := range slices.Concat(res.Dependencies, references) {
+			if targets[dep] && dep != captureSources[res.Name] {
+				return fmt.Errorf("cannot remove %s while dependent %s remains", dep, res.Name)
+			}
+		}
+	}
+	return nil
+}
 
 // assetRemovalStep implements explicit removes for assets normally retained by Destroy.
 type assetRemovalStep struct {

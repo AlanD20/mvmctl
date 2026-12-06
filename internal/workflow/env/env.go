@@ -210,6 +210,9 @@ func Apply(
 		}
 	}
 	if len(targets) > 0 {
+		if err := validateExplicitRemovalDependencies(resources, steps, targets); err != nil {
+			return err
+		}
 		var removalSteps []workflow.Step
 		names := map[string]bool{}
 		for _, res := range resources {
@@ -229,17 +232,6 @@ func Apply(
 			}
 			removalSteps = append(removalSteps, step)
 			names[res.Name] = true
-		}
-		for _, res := range resources {
-			if targets[res.Name] {
-				continue
-			}
-			for _, dep := range res.Dependencies {
-				if targets[dep] && res.Type != "exec" && res.Type != "ssh" && res.Type != "copy" &&
-					res.Type != "ready" {
-					return fmt.Errorf("cannot remove %s while dependent %s remains", dep, res.Name)
-				}
-			}
 		}
 		cleanup, err := workflow.NewDestroyPipeline(removalSteps, names)
 		if err != nil {

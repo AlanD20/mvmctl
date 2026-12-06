@@ -708,6 +708,9 @@ image_import:
       - "@vm:builder"
 ```
 
+Once the capture succeeds, the new image can be used without the builder VM. A retained resource that still
+references the builder, such as a traffic policy, blocks its removal.
+
 ### Ephemeral specs (`ephemeral: true`)
 
 Set `ephemeral: true` beside `version` to attempt teardown after pipeline success or failure. Cached images, kernels, binaries, retained volumes, and pre-existing resources remain available. Cleanup failures are returned alongside any original apply failure and can leave resources or state behind; inspect `mvm env ls` and retry `mvm env destroy` when necessary.

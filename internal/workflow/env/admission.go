@@ -242,70 +242,13 @@ func validateSpecReferences(spec EnvSpec, steps []workflow.Step) error {
 			for _, d := range step.Dependencies() {
 				visit(d)
 			}
-			for field, value := range fields {
-				expected := ""
-				switch kind + "/" + field {
-				case "vm/network", "traffic_policy/source_network", "traffic_policy/destination_network",
-					"floating_ip/network", "floating_ip_grant/network":
-					expected = "network"
-				case "traffic_policy/destination_floating_ip", "floating_ip_grant/resource":
-					expected = "floating_ip"
-				case "vm/key", "vm/ssh_keys", "ssh/key":
-					expected = "key"
-				case "vm/image":
-					expected = "image|image_import"
-				case "vm/kernel":
-					expected = "kernel"
-				case "vm/binary":
-					expected = "binary"
-				case "vm/volumes":
-					expected = "volume"
-				case "exec/target",
-					"ssh/target",
-					"ready/target",
-					"image_import/source",
-					"traffic_policy/source_vm",
-					"traffic_policy/destination_vm",
-					"floating_ip_grant/vms",
-					"exec_policy/source_vm",
-					"exec_policy/destination_vm",
-					"copy/src",
-					"copy/dest":
-					expected = "vm"
-				}
-				if expected == "" {
-					continue
-				}
-				values := []any{value}
-				if list, ok := value.([]any); ok {
-					values = list
-				}
-				for _, v := range values {
-					ref, ok := v.(string)
-					if !ok {
-						return fmt.Errorf("%s %s must contain resource selectors", step.Name(), field)
-					}
-					if !strings.HasPrefix(ref, "@") {
-						continue
-					}
-					if (kind == "copy" || kind == "image_import") && !strings.HasPrefix(ref, "@vm:") {
-						continue
-					}
-					if kind == "copy" {
-						parts := strings.SplitN(ref, ":", 3)
-						if len(parts) != 3 || parts[2] == "" {
-							return fmt.Errorf("%s copy reference requires @vm:step:/path", step.Name())
-						}
-						ref = parts[0] + ":" + parts[1]
-					}
-					target := strings.TrimPrefix(ref, "@")
-					targetType, _, _ := strings.Cut(target, ":")
-					if !validStepReference(ref) || !strings.Contains("|"+expected+"|", "|"+targetType+"|") {
-						return fmt.Errorf("%s invalid %s reference %q (expected %s)", step.Name(), field, ref, expected)
-					}
-					if byName[target] == nil || !reachable[target] {
-						return fmt.Errorf("%s reference %q requires an explicit depends_on path", step.Name(), ref)
-					}
+			references, err := declaredStepReferences(kind, step.Name(), fields)
+			if err != nil {
+				return err
+			}
+			for _, target := range references {
+				if byName[target] == nil || !reachable[target] {
+					return fmt.Errorf("%s reference %q requires an explicit depends_on path", step.Name(), "@"+target)
 				}
 			}
 			for _, target := range step.Removes() {
@@ -322,4 +265,74 @@ func validateSpecReferences(spec EnvSpec, steps []workflow.Step) error {
 		}
 	}
 	return nil
+}
+
+// declaredStepReferences returns the step names selected by typed fields.
+func declaredStepReferences(kind, stepName string, fields model.ResourceMap) ([]string, error) {
+	var references []string
+	for field, value := range fields {
+		expected := ""
+		switch kind + "/" + field {
+		case "vm/network", "traffic_policy/source_network", "traffic_policy/destination_network",
+			"floating_ip/network", "floating_ip_grant/network":
+			expected = "network"
+		case "traffic_policy/destination_floating_ip", "floating_ip_grant/resource":
+			expected = "floating_ip"
+		case "vm/key", "vm/ssh_keys", "ssh/key":
+			expected = "key"
+		case "vm/image":
+			expected = "image|image_import"
+		case "vm/kernel":
+			expected = "kernel"
+		case "vm/binary":
+			expected = "binary"
+		case "vm/volumes":
+			expected = "volume"
+		case "exec/target",
+			"ssh/target",
+			"ready/target",
+			"image_import/source",
+			"traffic_policy/source_vm",
+			"traffic_policy/destination_vm",
+			"floating_ip_grant/vms",
+			"exec_policy/source_vm",
+			"exec_policy/destination_vm",
+			"copy/src",
+			"copy/dest":
+			expected = "vm"
+		}
+		if expected == "" {
+			continue
+		}
+		values := []any{value}
+		if list, ok := value.([]any); ok {
+			values = list
+		}
+		for _, v := range values {
+			ref, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s %s must contain resource selectors", stepName, field)
+			}
+			if !strings.HasPrefix(ref, "@") {
+				continue
+			}
+			if (kind == "copy" || kind == "image_import") && !strings.HasPrefix(ref, "@vm:") {
+				continue
+			}
+			if kind == "copy" {
+				parts := strings.SplitN(ref, ":", 3)
+				if len(parts) != 3 || parts[2] == "" {
+					return nil, fmt.Errorf("%s copy reference requires @vm:step:/path", stepName)
+				}
+				ref = parts[0] + ":" + parts[1]
+			}
+			target := strings.TrimPrefix(ref, "@")
+			targetType, _, _ := strings.Cut(target, ":")
+			if !validStepReference(ref) || !strings.Contains("|"+expected+"|", "|"+targetType+"|") {
+				return nil, fmt.Errorf("%s invalid %s reference %q (expected %s)", stepName, field, ref, expected)
+			}
+			references = append(references, target)
+		}
+	}
+	return references, nil
 }
