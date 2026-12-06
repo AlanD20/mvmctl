@@ -24,7 +24,7 @@ import pytest
 
 
 @pytest.fixture
-def orchestrator(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+def orchestrator(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
     script = Path(__file__).parents[1] / "run-system-tests.py"
     monkeypatch.syspath_prepend(str(script.parent))
     module_name = "mvmctl_run_system_tests"
@@ -33,7 +33,57 @@ def orchestrator(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_RUNNER_INTENT_ROOT", tmp_path / "runner-intents")
     return module
+
+
+def _native_reply(args, data):
+    return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
+        "schema_version": 1, "status": "success", "data": data, "error": None,
+    }), stderr="")
+
+
+def _runner_id(name):
+    return hashlib.sha256(name.encode()).hexdigest()[:32]
+
+
+def _remove_reply(args, vm_id, name):
+    return _native_reply(args, {"items": [{
+        "result": {"status": "success", "code": "vm.removed", "item": {"id": vm_id, "name": name}},
+        "error": None,
+    }]})
+
+
+def _mock_runner_vm(fallback):
+    """Provide native create, label inspection and removal around guest-side mocks."""
+    known = {}
+
+    def invoke(*args, **kwargs):
+        result = fallback(*args, **kwargs)
+        if args[:2] == ("vm", "create") and result.returncode == 0:
+            name = args[2]
+            vm_id = _runner_id(name)
+            key, label = args[args.index("--label") + 1].split("=", maxsplit=1)
+            known[vm_id] = (name, {key: label})
+            return _native_reply(args, [{"id": vm_id, "name": name}])
+        if args[:3] == ("vm", "labels", "inspect"):
+            vm_id = args[3]
+            return _native_reply(args, {"vm_id": vm_id, "revision": 1, "labels": known[vm_id][1]})
+        if args[:2] == ("vm", "rm"):
+            assert args[3:] == ("--exact-id", "--force", "--json")
+            vm_id = args[2]
+            name, _labels = known.pop(vm_id)
+            return _remove_reply(args, vm_id, name)
+        return result
+
+    return invoke
+
+
+def _stub_owned_runner(name, destroy):
+    return SimpleNamespace(
+        destroy=lambda: destroy(name),
+        unresolved=lambda exc: str(exc),
+    )
 
 
 def _assert_selection_rejected_before_side_effects(
@@ -2082,7 +2132,7 @@ def test_tier2_provision_registers_assets_and_requires_alpine_default(
             raise RuntimeError("Alpine registration refused")
         return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(orchestrator, "mvm", fake_mvm)
+    monkeypatch.setattr(orchestrator, "mvm", _mock_runner_vm(fake_mvm))
     for helper in (
         "_ensure_builder_key",
         "_ensure_official_kernel_on_host",
@@ -2093,14 +2143,14 @@ def test_tier2_provision_registers_assets_and_requires_alpine_default(
         monkeypatch.setattr(orchestrator, helper, lambda *_args, **_kwargs: None)
 
     if fault == "ready":
-        orchestrator.provision_t2("focused-runner", "0.3.0-rc.test", lambda: None)
+        orchestrator.provision_t2("focused-runner", "0.3.0-rc.test", lambda _runner: None)
     else:
         failure = {
             "inspection-failed": "image defaults inspection refused",
             "alpine-pull-failed": "Alpine registration refused",
         }.get(fault, "exactly one present Alpine 3.23 default image")
         with pytest.raises(RuntimeError, match=failure):
-            orchestrator.provision_t2("focused-runner", "0.3.0-rc.test", lambda: None)
+            orchestrator.provision_t2("focused-runner", "0.3.0-rc.test", lambda _runner: None)
 
     registrations = [
         ("MVM_ASSET_MIRROR=/mnt /usr/local/bin/mvm kernel pull --type firecracker --version v1.15 --default", 150),
@@ -2144,15 +2194,15 @@ def test_provision_reports_ownership_only_after_successful_create(
         events.append("install")
         raise RuntimeError("stop after creation")
 
-    monkeypatch.setattr(orchestrator, "mvm", fake_mvm)
+    monkeypatch.setattr(orchestrator, "mvm", _mock_runner_vm(fake_mvm))
     monkeypatch.setattr(orchestrator, "_install_system_binary_in_runner", stop_after_create)
 
     with pytest.raises(RuntimeError, match="create refused|stop after creation"):
         getattr(orchestrator, provision_name)(
-            "focused-runner", "0.3.0-test", lambda: events.append("owned")
+            "focused-runner", "0.3.0-test", lambda runner: events.append(f"owned:{runner.vm_id}")
         )
 
-    assert events == (["create"] if create_fails else ["create", "owned", "install"])
+    assert events == (["create"] if create_fails else ["create", f"owned:{_runner_id('focused-runner')}", "install"])
 
 
 def test_streamed_mvm_failure_preserves_command_and_rc_when_output_is_none(
@@ -2860,18 +2910,12 @@ def test_remote_domains_require_retrieved_complete_pytest_outcomes(
     calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
     monkeypatch.setattr(orchestrator, "_unique_name", lambda _prefix: vm_name)
 
-    def provision(provisioned: str, version: str, on_created: Callable[[], None], **kwargs: object) -> None:
+    def provision(provisioned: str, version: str, on_created: Callable[[object], None], **kwargs: object) -> None:
         assert kwargs == ({"disk_size": disk_size} if disk_size is not None else {})
-        on_created()
+        on_created(_stub_owned_runner(provisioned, lambda name: events.append(f"destroy:{name}")))
         events.append(f"provision:{provisioned}:{version}")
 
     monkeypatch.setattr(orchestrator, provision_name, provision)
-    monkeypatch.setattr(
-        orchestrator,
-        "destroy_vm",
-        lambda destroyed: events.append(f"destroy:{destroyed}"),
-    )
-
     def fake_mvm(*args: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append((args, kwargs))
         command = args[-1]
@@ -3045,9 +3089,8 @@ def test_remote_domain_preserves_pytest_output_and_checked_cleanup_failure(
     monkeypatch.setattr(
         orchestrator,
         "provision_t1",
-        lambda _vm_name, _version, on_created: on_created(),
+        lambda name, _version, on_created: on_created(_stub_owned_runner(name, destroyed.append)),
     )
-    monkeypatch.setattr(orchestrator, "destroy_vm", destroyed.append)
 
     def fake_mvm(*args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
         command = args[-1]
@@ -3089,6 +3132,157 @@ def test_remote_domain_preserves_pytest_output_and_checked_cleanup_failure(
     assert destroyed == [vm_name]
 
 
+@pytest.mark.parametrize("tier", [1, 2])
+@pytest.mark.parametrize("outcome", [
+    "late-success", "inventory-proves-owner", "same-name-foreign", "similar-name-only",
+    "no-row", "caller-unreaped", "label-selector-shadow", "exact-remove-unsupported",
+    "malformed-remove-reply",
+])
+def test_runner_create_timeout_reconciles_only_a_proven_exact_runner(
+    orchestrator, monkeypatch, tmp_path, tier, outcome,
+):
+    name = f"t{tier}-cli-owned"
+    vm_id = _runner_id(name)
+    foreign = {"id": _runner_id("foreign"), "name": name + "-other", "status": "running"}
+    id_shadow = {"id": _runner_id("id-shadow"), "name": vm_id, "status": "running"}
+    owned = {"id": vm_id, "name": name, "status": "running"}
+    inventory = {foreign["id"]: foreign}
+    calls = []
+    intent = task = None
+    task_root = orchestrator._RUNNER_INTENT_ROOT
+
+    def fake_outer_controller(*args, **kwargs):
+        nonlocal intent, task
+        calls.append(args[:2])
+        if args[:2] == ("vm", "create"):
+            assert args[2] == name and args[-1] == "--json"
+            (task,) = task_root.iterdir()
+            path = task / "intent.json"
+            assert task.stat().st_mode & 0o777 == 0o700
+            assert path.stat().st_mode & 0o777 == 0o600
+            intent = json.loads(path.read_text())
+            assert intent["args"] == list(args)
+            assert intent["timeout_seconds"] == kwargs["timeout"]
+            assert intent["name"] == name
+            assert intent["owner_uid"] == os.geteuid()
+            assert intent["owner_gid"] == os.getegid()
+            assert intent["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            assert intent["state_overrides"]["MVM_CACHE_DIR"] == str(tmp_path / "outer-cache")
+            key, token = args[args.index("--label") + 1].split("=")
+            assert intent["label"] == {key: token}
+            assert len(token) == 32
+            if outcome not in ("similar-name-only", "no-row"):
+                inventory[vm_id] = owned
+            if outcome == "no-row":
+                inventory.clear()
+            stdout = _native_reply(args, [owned]).stdout if outcome in {"late-success", "caller-unreaped"} else ""
+            result = subprocess.CompletedProcess(args, None if outcome == "caller-unreaped" else 0,
+                                                 stdout=stdout, stderr="create shutdown diagnostics")
+            raise orchestrator._MvmCommandTimeout(args, kwargs["timeout"], result, [])
+        if args == ("vm", "ls", "--json"):
+            return _native_reply(args, list(inventory.values()))
+        if args == ("vm", "labels", "inspect", vm_id, "--json"):
+            label = {} if outcome == "same-name-foreign" else intent["label"]
+            if outcome == "label-selector-shadow":
+                inventory[id_shadow["id"]] = id_shadow
+                return _native_reply(args, {"vm_id": id_shadow["id"], "revision": 1, "labels": label})
+            return _native_reply(args, {"vm_id": vm_id, "revision": 1, "labels": label})
+        if args == ("vm", "rm", vm_id, "--exact-id", "--force", "--json"):
+            # A new VM whose display name equals the ID cannot shadow exact removal.
+            inventory[id_shadow["id"]] = id_shadow
+            assert json.loads((task / "identity.json").read_text()) == {"vm_id": vm_id}
+            if outcome == "exact-remove-unsupported":
+                raise RuntimeError("unknown flag: --exact-id")
+            if outcome == "malformed-remove-reply":
+                return _remove_reply(args, id_shadow["id"], name)
+            del inventory[vm_id]
+            return _remove_reply(args, vm_id, name)
+        pytest.fail(f"unexpected effect after create timeout: {args}")
+
+    for helper in ("_ensure_builder_key", "_ensure_official_kernel_on_host"):
+        monkeypatch.setattr(orchestrator, helper, lambda *_args: None)
+    monkeypatch.setattr(orchestrator, "_unique_name", lambda _prefix: name)
+    monkeypatch.setenv("MVM_CACHE_DIR", str(tmp_path / "outer-cache"))
+    monkeypatch.setattr(orchestrator, "mvm", fake_outer_controller)
+    evidence_root = tmp_path / "evidence"
+    evidence_root.mkdir(mode=0o700)
+    evidence = orchestrator.MatrixEvidence(evidence_root, {"source": {"payload": {}}})
+
+    result = getattr(orchestrator, f"run_tier{tier}_domain")(
+        "cli", ["tests/system/cli/test_cli.py"], "0.3.0", evidence=evidence,
+    )
+
+    reconciled = outcome in ("late-success", "inventory-proves-owner")
+    assert result["passed"] is False
+    assert "create shutdown diagnostics" in result["output"]
+    assert bool(result.get("requires_reconciliation")) is not reconciled
+    receipt = json.loads((evidence_root / "cli.result.json").read_text())
+    assert receipt["runner_cleanup"] is reconciled
+    assert receipt["output"] == result["output"]
+    removes = reconciled or outcome in ("exact-remove-unsupported", "malformed-remove-reply")
+    assert (("vm", "rm") in calls) is removes
+    if outcome != "no-row":
+        assert inventory[foreign["id"]] == foreign
+    if removes or outcome == "label-selector-shadow":
+        assert inventory[id_shadow["id"]] == id_shadow
+    if reconciled:
+        assert vm_id not in inventory
+        assert list(task_root.iterdir()) == []
+        assert f"Removed the owned runner {vm_id}" in result["output"]
+    else:
+        assert str(task) in result["output"]
+        assert json.loads((task / "intent.json").read_text()) == intent
+        note = json.loads((task / "reconciliation.json").read_text())
+        assert note["observed_vm_id"] == (None if outcome in ("no-row", "similar-name-only") else vm_id)
+    if outcome == "caller-unreaped":
+        assert calls == [("vm", "create")]
+
+
+def test_unresolved_runner_stops_queued_domains_and_later_tiers(orchestrator, monkeypatch, tmp_path):
+    tier1 = {name: [f"tests/system/cli/test_{name}.py"] for name in ("bad", "peer", "queued")}
+    tier2 = {"next": ["tests/system/cli/test_next.py"]}
+    for files in (tier1 | tier2).values():
+        _write_system_test(tmp_path, files[0])
+    _configure_test_registry(orchestrator, monkeypatch, tmp_path, tier1, tier2)
+    candidate = tmp_path / "mvm"
+    candidate.write_bytes(b"candidate")
+    candidate.chmod(0o755)
+    monkeypatch.setattr(orchestrator, "MVM_CANDIDATE_CONFIGURED", candidate)
+    monkeypatch.setattr(orchestrator, "MVM_CANDIDATE_BINARY", str(candidate))
+    monkeypatch.setattr(orchestrator.shutil, "which", lambda _binary: "/outer/controller")
+    monkeypatch.setattr(orchestrator, "_resolve_imported_runner_kernel_binding", lambda: None)
+    monkeypatch.setattr(orchestrator, "_require_distinct_candidate_controller", lambda: None)
+    monkeypatch.setattr(orchestrator, "_get_mvm_version", lambda: "0.3.0")
+    monkeypatch.setattr(orchestrator, "ensure_shared_volume", lambda **_kwargs: None)
+    monkeypatch.setattr(orchestrator, "ensure_test_network", lambda: None)
+    monkeypatch.setattr(orchestrator.sys, "argv", ["run-system-tests.py", "--tier", "1,2", "--workers", "2"])
+    calls = []
+    finishing_reconciliation = threading.Event()
+    real_wait = concurrent.futures.wait
+
+    def wait_for_wave(futures, **kwargs):
+        if len(futures) == 1:
+            finishing_reconciliation.set()
+        return real_wait(futures, **kwargs)
+
+    def run(domain, _files, _version, _push):
+        calls.append(domain)
+        if domain == "bad":
+            assert finishing_reconciliation.wait(timeout=2)
+            return dict(domain=domain, tier=1, passed=False, output="retained intent", requires_reconciliation=True)
+        if domain == "peer":
+            return dict(domain=domain, tier=1, passed=True, output="")
+        pytest.fail(f"domain started after unresolved runner creation: {domain}")
+
+    monkeypatch.setattr(concurrent.futures, "wait", wait_for_wave)
+    monkeypatch.setattr(orchestrator, "run_tier1_domain", run)
+    monkeypatch.setattr(orchestrator, "run_tier2_domain", run)
+    with pytest.raises(SystemExit) as captured:
+        orchestrator.main()
+    assert captured.value.code == 1
+    assert set(calls) == {"bad", "peer"}
+
+
 def test_destroy_vm_requires_success(
     orchestrator: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
@@ -3097,15 +3291,15 @@ def test_destroy_vm_requires_success(
 
     def fake_mvm(*args: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append((args, kwargs))
-        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        return _remove_reply(args, _runner_id("t1-cli-fixed"), "t1-cli-fixed")
 
     monkeypatch.setattr(orchestrator, "mvm", fake_mvm)
 
-    orchestrator.destroy_vm("t1-cli-fixed")
+    orchestrator.destroy_vm(_runner_id("t1-cli-fixed"), "t1-cli-fixed")
 
     assert calls == [
         (
-            ("vm", "rm", "t1-cli-fixed", "--force"),
+            ("vm", "rm", _runner_id("t1-cli-fixed"), "--exact-id", "--force", "--json"),
             {"timeout": 60, "check": True},
         )
     ]
@@ -3133,7 +3327,7 @@ def test_remote_domain_destruction_failure_overrides_success(
         orchestrator,
         provision_name,
         lambda provisioned, version, on_created: (
-            on_created(), events.append(f"provision:{provisioned}:{version}")
+            on_created(_stub_owned_runner(provisioned, fail_destroy)), events.append(f"provision:{provisioned}:{version}")
         ),
     )
 
@@ -3159,7 +3353,6 @@ def test_remote_domain_destruction_failure_overrides_success(
         raise RuntimeError("synthetic runner destruction refusal")
 
     monkeypatch.setattr(orchestrator, "_run_remote_pytest", fake_pytest)
-    monkeypatch.setattr(orchestrator, "destroy_vm", fail_destroy)
 
     result = getattr(orchestrator, runner_name)(
         "cli",
@@ -3200,7 +3393,7 @@ def test_remote_domain_preserves_primary_failure_when_destruction_fails(
         orchestrator,
         provision_name,
         lambda provisioned, version, on_created: (
-            on_created(), events.append(f"provision:{provisioned}:{version}")
+            on_created(_stub_owned_runner(provisioned, fail_destroy)), events.append(f"provision:{provisioned}:{version}")
         ),
     )
 
@@ -3218,7 +3411,6 @@ def test_remote_domain_preserves_primary_failure_when_destruction_fails(
         raise RuntimeError("synthetic runner destruction refusal")
 
     monkeypatch.setattr(orchestrator, "_run_remote_pytest", fail_pytest)
-    monkeypatch.setattr(orchestrator, "destroy_vm", fail_destroy)
 
     result = getattr(orchestrator, runner_name)(
         "cli",
@@ -3257,14 +3449,13 @@ def test_remote_domain_destroys_only_a_created_runner(
     monkeypatch.setattr(orchestrator, "_unique_name", lambda _prefix: "fixed-runner")
 
     def fail_provision(
-        _vm_name: str, _version: str, on_created: Callable[[], None]
+        _vm_name: str, _version: str, on_created: Callable[[object], None]
     ) -> None:
         if created:
-            on_created()
+            on_created(_stub_owned_runner(_vm_name, destroyed.append))
         raise RuntimeError("synthetic provision failure")
 
     monkeypatch.setattr(orchestrator, provision_name, fail_provision)
-    monkeypatch.setattr(orchestrator, "destroy_vm", destroyed.append)
 
     result = getattr(orchestrator, runner_name)("cli", ["tests/system/cli/test_cli.py"], "0.3.0")
 
@@ -3352,6 +3543,7 @@ def test_timed_out_parallel_worker_is_joined_and_late_failures_are_preserved(
             "domain": domain,
             "tier": 1,
             "passed": False,
+            "requires_reconciliation": True,
             "output": (
                 "late primary pytest failure\n"
                 "runner VM destruction failed: late cleanup refusal"
@@ -3395,6 +3587,7 @@ def test_timed_out_parallel_worker_is_joined_and_late_failures_are_preserved(
     by_domain = {result["domain"]: result for result in results}
     assert set(by_domain) == {"queued", slow_domain}
     assert by_domain[slow_domain]["passed"] is False
+    assert by_domain[slow_domain]["requires_reconciliation"] is True
     assert f"Domain timed out after {completion_timeout}s" in by_domain[slow_domain]["output"]
     assert "late primary pytest failure" in by_domain[slow_domain]["output"]
     assert "runner VM destruction failed: late cleanup refusal" in by_domain[slow_domain]["output"]
@@ -3808,7 +4001,7 @@ def test_build_base_image_cleans_builder_when_asset_pull_fails(
         initialization_order.append("asset-pulls")
         raise original_failure
 
-    monkeypatch.setattr(orchestrator, "mvm", fake_mvm)
+    monkeypatch.setattr(orchestrator, "mvm", _mock_runner_vm(fake_mvm))
     monkeypatch.setattr(
         orchestrator, "_install_system_binary_in_runner", lambda _vm_name: None
     )
@@ -3831,7 +4024,7 @@ def test_build_base_image_cleans_builder_when_asset_pull_fails(
     builder_removals = [
         args
         for args in calls
-        if args == ("vm", "rm", orchestrator.BASE_VM_NAME, "--force")
+        if args == ("vm", "rm", _runner_id(orchestrator.BASE_VM_NAME), "--exact-id", "--force", "--json")
     ]
     assert len(builder_removals) == 1
     assert not any(args[:2] == ("image", "import") for args in calls)
@@ -3860,7 +4053,7 @@ def test_build_base_image_does_not_remove_existing_builder_on_create_refusal(
     with pytest.raises(RuntimeError, match="builder VM already exists"):
         orchestrator._build_base_image("0.3.0-test")
 
-    assert ("vm", "rm", orchestrator.BASE_VM_NAME, "--force") not in calls
+    assert not any(args[:2] == ("vm", "rm") for args in calls)
     assert not any(args[:2] == ("image", "import") for args in calls)
 
 
@@ -3917,7 +4110,7 @@ def test_build_base_image_requires_exact_present_identity(
             images.pop(args[2])
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
         if args[:2] == ("vm", "create"):
-            builders.append(args[3])  # --writeback precedes the owned builder name.
+            builders.append(args[2])
             raise builder_reached
         raise AssertionError(f"unexpected preparation effect: {args}")
 
@@ -3927,7 +4120,7 @@ def test_build_base_image_requires_exact_present_identity(
     else:
         with pytest.raises(RuntimeError) as captured:
             orchestrator._build_base_image("0.3.0-current", rebuild=rebuild, binding=binding)
-        assert captured.value is builder_reached
+        assert captured.value.__cause__ is builder_reached
     expected_images = {} if available == "missing" else {old["id"]: old, older["id"]: older}
     if available == "absent" or (available == "exact" and not rebuild):
         expected_images[current["id"]] = current
@@ -4138,7 +4331,7 @@ def test_prepare_decodes_volume_status_and_cleans_up_on_response_refusal(
         "_initialize_runner_user",
     ):
         monkeypatch.setattr(orchestrator, helper, lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(orchestrator, "destroy_vm", destroyed.append)
+    monkeypatch.setattr(orchestrator, "destroy_vm", lambda _id, name: destroyed.append(name))
 
     def fake_mvm(*args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
         stdout = response if args[:2] == ("volume", "inspect") else ""
@@ -4146,7 +4339,7 @@ def test_prepare_decodes_volume_status_and_cleans_up_on_response_refusal(
             stdout = orchestrator.LOCAL_MIRROR_READ_MARKER
         return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(orchestrator, "mvm", fake_mvm)
+    monkeypatch.setattr(orchestrator, "mvm", _mock_runner_vm(fake_mvm))
 
     if expected_status is None:
         with pytest.raises(RuntimeError, match="not successful"):
@@ -4448,7 +4641,7 @@ def test_imported_runner_validation_refuses_stale_or_wrong_import_without_fallba
         orchestrator, "_ensure_builder_key", lambda: calls.append(("key-effect",))
     )
     with pytest.raises(RuntimeError):
-        orchestrator.provision_t1("runner", "0.3.0", lambda: None, binding=binding)
+        orchestrator.provision_t1("runner", "0.3.0", lambda _runner: None, binding=binding)
     assert calls == [("kernel", "inspect", binding.id, "--json")]
 
 
@@ -4554,7 +4747,7 @@ def test_imported_runner_selects_same_kernel_on_all_five_create_paths(
             stdout = json.dumps({"volume": {"status": "available"}})
         return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(orchestrator, "mvm", fake_mvm)
+    monkeypatch.setattr(orchestrator, "mvm", _mock_runner_vm(fake_mvm))
     monkeypatch.setattr(orchestrator, "_get_mvm_version", lambda: "0.3.0")
     monkeypatch.setattr(orchestrator, "_unique_name", lambda prefix: prefix)
     for name in (
@@ -4569,8 +4762,8 @@ def test_imported_runner_selects_same_kernel_on_all_five_create_paths(
     ):
         monkeypatch.setattr(orchestrator, name, lambda *args, **kwargs: None)
     orchestrator.run_prepare(binding=binding)
-    orchestrator.provision_t1("normal-t1", "0.3.0", lambda: None, binding=binding)
-    orchestrator.provision_t2("normal-t2", "0.3.0", lambda: None, binding=binding)
+    orchestrator.provision_t1("normal-t1", "0.3.0", lambda _runner: None, binding=binding)
+    orchestrator.provision_t2("normal-t2", "0.3.0", lambda _runner: None, binding=binding)
     assert [args for args in calls if args[:2] == ("network", "create")] == [
         ("network", "create", "sys-test-net", "--subnet", "10.88.0.0/24")
     ]
@@ -4733,7 +4926,7 @@ def test_imported_cached_execution_runs_one_owned_ready_runner_without_preparati
                 "data": [{"id": "a" * 64, "type": f"mvm-test-runner-kernel-{binding.id}",
                           "version": "0.3.0", "is_present": True}]})
         elif args[:2] == ("vm", "create"):
-            live_vm_ids.add(args[2])
+            live_vm_ids.add(_runner_id(args[2]))
         elif args[:2] == ("vm", "rm"):
             live_vm_ids.remove(args[2])
         elif args[:2] == ("vm", "inspect"):
@@ -4752,7 +4945,7 @@ def test_imported_cached_execution_runs_one_owned_ready_runner_without_preparati
                 stdout = _complete_pytest_outcome_report().decode()
         return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(orchestrator, "mvm", fake_mvm)
+    monkeypatch.setattr(orchestrator, "mvm", _mock_runner_vm(fake_mvm))
     monkeypatch.setattr(orchestrator.sys, "argv", ["run-system-tests.py", "--tier", str(tier), "--workers", "1"])
     orchestrator.main()
     assert "RESULTS: 1 passed, 0 failed, 1 total" in capsys.readouterr().out
@@ -4761,7 +4954,7 @@ def test_imported_cached_execution_runs_one_owned_ready_runner_without_preparati
     assert creates[0][2] == "owned-runner"
     assert creates[0][creates[0].index("--kernel") + 1] == binding.id
     assert creates[0][creates[0].index("--image") + 1] == orchestrator._runner_image_key("0.3.0", binding)
-    assert [args for args in calls if args[:2] == ("vm", "rm")] == [("vm", "rm", "owned-runner", "--force")]
+    assert [args for args in calls if args[:2] == ("vm", "rm")] == [("vm", "rm", _runner_id("owned-runner"), "--exact-id", "--force", "--json")]
     assert live_vm_ids == {"unrelated-vm"}
     assert not any(args[:2] in {("image", "rm"), ("image", "import"), ("kernel", "pull")} for args in calls)
     init = next(i for i, args in enumerate(calls) if args[-1] == orchestrator.RUNNER_USER_INIT_COMMAND)
@@ -4786,7 +4979,7 @@ def test_imported_prepare_failure_destroys_only_owned_smoke_runner(
     destroyed = []
     monkeypatch.setattr(orchestrator, "_get_mvm_version", lambda: "0.3.0")
     monkeypatch.setattr(orchestrator, "_unique_name", lambda prefix: prefix)
-    monkeypatch.setattr(orchestrator, "destroy_vm", destroyed.append)
+    monkeypatch.setattr(orchestrator, "destroy_vm", lambda _id, name: destroyed.append(name))
     for name in (
         "_validate_imported_runner_kernel",
         "ensure_shared_volume",
@@ -4816,7 +5009,7 @@ def test_imported_prepare_failure_destroys_only_owned_smoke_runner(
             raise RuntimeError("second create refused")
         return subprocess.CompletedProcess(args, 0, stdout="")
 
-    monkeypatch.setattr(orchestrator, "mvm", fake_mvm)
+    monkeypatch.setattr(orchestrator, "mvm", _mock_runner_vm(fake_mvm))
     with pytest.raises(RuntimeError, match="refused"):
         orchestrator.run_prepare(binding=binding)
     assert destroyed == ["prep-t1"]
@@ -4842,7 +5035,7 @@ def test_prepare_keeps_smoke_and_owned_destruction_failure_outputs(
         if vm_name == target and smoke_fails:
             raise RuntimeError("primary smoke stdout and stderr")
 
-    def destroy(vm_name):
+    def destroy(_vm_id, vm_name):
         destroyed.append(vm_name)
         if vm_name == target:
             raise RuntimeError("owned cleanup stdout and stderr")
@@ -4851,9 +5044,9 @@ def test_prepare_keeps_smoke_and_owned_destruction_failure_outputs(
     monkeypatch.setattr(orchestrator, "destroy_vm", destroy)
     monkeypatch.setattr(
         orchestrator, "mvm",
-        lambda *args, **kwargs: subprocess.CompletedProcess(
+        _mock_runner_vm(lambda *args, **kwargs: subprocess.CompletedProcess(
             args, 0, stdout='{"schema_version":1,"status":"success","data":{"volume":{"id":"' + "a" * 64 + '","name":"asset-mirror","status":"available"}},"error":null}', stderr="",
-        ),
+        )),
     )
     monkeypatch.setattr(orchestrator, "_require_local_mirror_pull", lambda *args: None)
     with pytest.raises(RuntimeError) as captured:
@@ -4874,7 +5067,7 @@ def test_prepare_failed_create_never_manufactures_destruction_ownership(
     destroyed = []
     monkeypatch.setattr(orchestrator, "_get_mvm_version", lambda: "0.3.0")
     monkeypatch.setattr(orchestrator, "_unique_name", lambda prefix: prefix)
-    monkeypatch.setattr(orchestrator, "destroy_vm", destroyed.append)
+    monkeypatch.setattr(orchestrator, "destroy_vm", lambda _id, name: destroyed.append(name))
     for name in (
         "_validate_imported_runner_kernel", "ensure_shared_volume", "ensure_test_network",
         "_build_base_image", "_initialize_runner_user", "_require_runner_base_receipt",
@@ -4890,15 +5083,15 @@ def test_prepare_failed_create_never_manufactures_destruction_ownership(
             raise RuntimeError("preexisting runner create refused")
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(orchestrator, "mvm", create)
-    with pytest.raises(subprocess.TimeoutExpired if timed_out else RuntimeError) as captured:
+    monkeypatch.setattr(orchestrator, "mvm", _mock_runner_vm(create))
+    with pytest.raises(orchestrator._RunnerReconciliationRequired) as captured:
         orchestrator.run_prepare(binding=binding)
     message = str(captured.value)
     if timed_out:
         assert "primary create stdout" in message and "primary create stderr" in message
         assert "cleanup uncertainty" in message
     else:
-        assert message == "preexisting runner create refused"
+        assert "preexisting runner create refused" in message
     assert destroyed == ([] if tier == 1 else ["prep-t1"])
 
 
@@ -4923,7 +5116,7 @@ def test_prepare_mirror_failure_is_fatal_and_cleans_owned_runners(
     destroyed = []
     monkeypatch.setattr(orchestrator, "_get_mvm_version", lambda: "0.3.0")
     monkeypatch.setattr(orchestrator, "_unique_name", lambda prefix: prefix)
-    monkeypatch.setattr(orchestrator, "destroy_vm", destroyed.append)
+    monkeypatch.setattr(orchestrator, "destroy_vm", lambda _id, name: destroyed.append(name))
     for name in (
         "ensure_shared_volume",
         "ensure_test_network",
@@ -4941,7 +5134,7 @@ def test_prepare_mirror_failure_is_fatal_and_cleans_owned_runners(
             stderr="",
         )
 
-    monkeypatch.setattr(orchestrator, "mvm", fake_mvm)
+    monkeypatch.setattr(orchestrator, "mvm", _mock_runner_vm(fake_mvm))
     with pytest.raises(RuntimeError, match="asset pull"):
         orchestrator.run_prepare()
     assert destroyed == ["prep-t1", "prep-t2"]
@@ -5024,7 +5217,7 @@ def test_imported_domain_binding_failure_keeps_owned_cleanup_and_stale_import_re
         if args[:2] == ("kernel", "inspect"):
             stdout = json.dumps(info)
         elif args[:2] == ("vm", "create"):
-            live_vm_ids.add(args[2])
+            live_vm_ids.add(_runner_id(args[2]))
         elif args[:2] == ("vm", "rm"):
             if cleanup_fails:
                 raise RuntimeError("owned destruction refused")
@@ -5041,23 +5234,23 @@ def test_imported_domain_binding_failure_keeps_owned_cleanup_and_stale_import_re
                 stdout = json.dumps({"dependencies": {"nftables_available": False}})
         return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(orchestrator, "mvm", fake_mvm)
+    monkeypatch.setattr(orchestrator, "mvm", _mock_runner_vm(fake_mvm))
     run = getattr(orchestrator, f"run_tier{tier}_domain")
     result = run("cli", ["tests/system/cli/test_cli.py"], "0.3.0", binding=binding)
     assert result["passed"] is False
     assert error in result["output"]
-    assert [args for args in calls if args[:2] == ("vm", "rm")] == [("vm", "rm", "owned-runner", "--force")]
-    assert live_vm_ids == ({"unrelated-vm", "owned-runner"} if cleanup_fails else {"unrelated-vm"})
+    assert [args for args in calls if args[:2] == ("vm", "rm")] == [("vm", "rm", _runner_id("owned-runner"), "--exact-id", "--force", "--json")]
+    assert live_vm_ids == ({"unrelated-vm", _runner_id("owned-runner")} if cleanup_fails else {"unrelated-vm"})
     assert not any(args[0] == "exec" and "python3 -m pytest" in args[-1] for args in calls)
     assert not any(args[0] == "exec" and "kernel pull" in args[-1] for args in calls)
     if cleanup_fails:
-        assert "runner VM destruction failed for owned-runner: owned destruction refused" in result["output"]
+        assert "runner VM destruction failed: owned destruction refused" in result["output"]
     calls.clear()
     path.unlink()
     result = run("cli", ["tests/system/cli/test_cli.py"], "0.3.0", binding=binding)
     assert result["passed"] is False
     assert calls == [("kernel", "inspect", binding.id, "--json")]
-    assert live_vm_ids == ({"unrelated-vm", "owned-runner"} if cleanup_fails else {"unrelated-vm"})
+    assert live_vm_ids == ({"unrelated-vm", _runner_id("owned-runner")} if cleanup_fails else {"unrelated-vm"})
 
 
 @pytest.mark.parametrize("tier", [1, 2])

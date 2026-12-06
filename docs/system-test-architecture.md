@@ -66,6 +66,11 @@ Host (your machine)
 | **Controller/candidate qualification** | T1/T2 use a separate installed outer controller and candidate installed only inside disposable runners. Tier 3 is host-direct; release mode therefore requires exact content/version identity between the candidate and root-owned `/usr/local/bin/mvm` before resource preparation. |
 | **`--rebuild` flag** | Builds only `MVM_CANDIDATE_BINARY`, then rebuilds the shared volume and candidate-versioned custom base image. It never replaces `MVM_BINARY`. |
 
+The outer controller must support exact-ID VM removal. Before creating a disposable VM, the orchestrator
+records a private intent under `.tmp/mvm-runner-intent-*/`. If creation or removal cannot be reconciled,
+it retains that directory and stops scheduling further domains and tiers. The intent and any observed
+identity are available for diagnosis.
+
 ---
 
 ## 2. Custom Base Image
