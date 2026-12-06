@@ -1484,7 +1484,7 @@ without `--daemonize` and without `--new-pid-ns`, so the receiver-owned PID, sta
 one task while it changes from the blocked mvmctl child, to Jailer, to the copied Firecracker. Jailer's PID file and all
 user-visible PID mirrors remain display evidence only.
 
-The current strict instance-record schema version is 6, with this lifecycle:
+The current strict instance-record schema version is 7, with this lifecycle:
 
 ```text
 absent  ── registerLaunching ──> launching ── activateVerifiedProcess ──> active
@@ -1495,17 +1495,23 @@ launching|active|cleaning ── recovery BeginCleanup ──> cleaning
 cleaning  ───── Complete ─────> cleaned
 ```
 
+Final removal records `retirement=pending` under the exact VM lock before shutdown. This prevents relaunch and
+new snapshot capture. Ordinary stop retains the trusted release in `stopped_release`. Terminal removal writes
+`retirement=complete` after resource cleanup and clears that claim. Trusted release retirement also checks the
+exact pair stored in protected snapshots across enrolled caches.
+
 The strict on-disk shape has these fixed fields; state-specific objects are omitted, not encoded with zero values:
 
 | Scope | Exact fields | Present in |
 |---|---|---|
-| Record | `schema_version`, `owner_uid`, `vm_id`, `lifecycle`, `launch_generation`, `cleanup_generation` | Every state |
+| Record | `schema_version`, `owner_uid`, `vm_id`, `network_placement`, `lifecycle`, `retirement`, `launch_generation`, `cleanup_generation` | Every state |
 | `launch` | `owner_gid`, `network_placement`, `execution_identity`, `snapshot_id`, `cache_locator`, optional `output_identity`, `host_boot_id`, `pid`, `start_time_ticks`, `relay`, `managed_cache`, `release` | `launching`, `active`, `cleaning` |
 | `launch.execution_identity` | `uid`, `gid` for the isolated execution account, distinct from the operator | Nested under `launch` |
 | `launch.output_identity` | `log`, optional `metrics`, each with `device` and `inode` | Nested under `launch` when present |
 | `launch.relay` | `kind`; when `present`, also `pid`, `start_time_ticks` | Nested under `launch` |
 | `managed_cache` | `device_major`, `device_minor`, `inode`, `mount_identity.kind`, `mount_identity.id` | Nested under `launch` |
 | `release` | `version`, `architecture`, `firecracker_sha256`, `jailer_sha256` | Nested under `launch` |
+| `stopped_release` | `version`, `architecture`, `firecracker_sha256`, `jailer_sha256` | Cleaned VM until terminal removal |
 | `active` | `user_ids`, `group_ids`, `supplementary_groups`, `mount_namespace`, `jail_root`, `executable`, `relay` | `active`, and `cleaning` only after activation |
 | `active.relay` | `kind`; when `present`, also `lifecycle`, `user_ids`, `group_ids`, `supplementary_groups`, `mount_namespace`, `root`, `executable` | Nested under `active` |
 | Each credential set | `real`, `effective`, `saved`, `filesystem` | Nested under `active` |

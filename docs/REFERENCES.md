@@ -753,19 +753,21 @@ Cache management.
 |---------|-------------|
 | `mvm cache init` | Initialize all cache resources |
 | `mvm cache prune [RESOURCE]` | Prune cache resources: `vm`, `network`, `image`, `kernel`, `binary`, `misc` |
-| `mvm cache clean` | Completely clean all cache: prune everything, host clean, remove cache dir |
+| `mvm cache clean` | Remove the selected cache, including its VMs, snapshots, volumes, and networks |
 
 **`cache prune` flags:**
 
 | Flag | Description |
 |------|-------------|
-| `--all, -a` | Include protected items for the selected resource type. With no resource, prune all types. |
+| `--all, -a` | Expand the selection for the resource type. With no resource, prune all types. Dependency checks still apply. |
 | `--dry-run` | Show what would be removed without removing |
 | `--force, -f` | Skip confirmation prompts |
 
 Cache cleanup uses typed VM/network operations and no longer offers to rerun the ordinary CLI through sudo or
 checks for a raw `ip` executable. It no longer performs arbitrary unmounts through the removed raw provisioner.
-Inspection and cleanup failures propagate instead of being reported as empty cache or successful cleanup.
+Prune retains snapshots and data volumes. Complete clean retires them after VM removal and stops at the first
+failed cleanup stage. A JSON preview sets `cache_dir_planned`. Completed removal sets `cache_dir_removed`.
+Mounted data and changed cache paths block complete clean.
 `mvm run provision` is removed.
 
 Omit `RESOURCE` to get an error unless `--all` is passed. Each per-resource prune subcommand (`vm`, `network`, `image`, `kernel`, `binary`, `misc`) prompts for confirmation unless `--force` is set.
