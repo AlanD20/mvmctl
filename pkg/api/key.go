@@ -65,6 +65,7 @@ func (op *Operation) KeyCreate(ctx context.Context, input inputs.KeyCreateInput)
 		bits = *resolved.Bits
 	}
 	params := &key.CreateParams{
+		Managed:    resolved.Managed,
 		Name:       resolved.Name,
 		Algorithm:  resolved.Algorithm,
 		Bits:       bits,
