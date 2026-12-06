@@ -62,6 +62,7 @@ type generationAdmission struct {
 	committedOnly    bool
 	inspectPriorBoot bool
 	inspectApplying  bool
+	allowPristine    bool
 }
 
 type persistentGenerationAuthority struct {
@@ -82,6 +83,7 @@ type persistentGenerationLeaseState struct {
 	store             generationAuthorityStore
 	record            generationRecord
 	evidence          generationRecordFileEvidence
+	pristine          *compiledGeneration
 	mutationAmbiguous bool
 	active            bool
 	released          bool
@@ -179,9 +181,30 @@ func (authority *persistentGenerationAuthority) acquireWithRetirement(
 	if err := validateGenerationRecordBinding(binding); err != nil {
 		return nil, err
 	}
-	record, evidence, found, err := store.read(ctx)
-	if err != nil {
-		return nil, preserveGenerationAuthorityError("read firewall generation authority record", err)
+	var record generationRecord
+	var evidence generationRecordFileEvidence
+	var found bool
+	productionStore, _ := store.(*generationRecordStore)
+	if productionStore == nil || productionStore.absence == nil {
+		record, evidence, found, err = store.read(ctx)
+		if err != nil {
+			return nil, preserveGenerationAuthorityError("read firewall generation authority record", err)
+		}
+	}
+	if !found && mode.allowPristine {
+		production, productionOK := network.(*productionGenerationNetworkAuthority)
+		if !productionOK || productionStore == nil {
+			return nil, generationAuthorityError("pristine network removal requires exact firewall authority", nil, nil)
+		}
+		empty, err := inspectPristineNetworkRemoval(ctx, production.kernel, productionStore)
+		if err != nil {
+			return nil, err
+		}
+		lease := &persistentGenerationLease{state: &persistentGenerationLeaseState{
+			global: global, lock: lock, store: store, pristine: &empty, active: true,
+		}}
+		global, lock, store = nil, nil, nil
+		return lease, nil
 	}
 	isHistorical := found && record.binding.bootID != binding.bootID
 	admitHistorical := isHistorical && mode.inspectPriorBoot
@@ -486,7 +509,7 @@ func (authority *systemFirewallGlobalAuthority) Release(ctx context.Context) err
 
 func realPersistentGenerationAuthorityDeps(mode generationAdmission) persistentGenerationAuthorityDeps {
 	openAuthority := authorityfs.OpenFirewall
-	if mode.committedOnly && !mode.inspectPriorBoot {
+	if mode.committedOnly && !mode.inspectPriorBoot && !mode.allowPristine {
 		openAuthority = authorityfs.OpenExistingFirewall
 	}
 	return persistentGenerationAuthorityDeps{
@@ -498,6 +521,11 @@ func realPersistentGenerationAuthorityDeps(mode generationAdmission) persistentG
 			return &systemFirewallGlobalAuthority{authority: authority}, nil
 		},
 		openRecordStore: func(ctx context.Context) (generationAuthorityStore, error) {
+			if mode.allowPristine {
+				return openPristineNetworkRemovalStore(
+					ctx, realGenerationRecordStoreDeps(), productionGenerationRecordStorePolicy(),
+				)
+			}
 			return openGenerationRecordStoreMode(
 				ctx,
 				realGenerationRecordStoreDeps(),

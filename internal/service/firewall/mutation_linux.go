@@ -115,6 +115,10 @@ func beginMutationWithAdmission(
 		return nil, generationAuthorityError("firewall production record store is unavailable", nil, nil)
 	}
 	state.store = store
+	if persistent.state.pristine != nil {
+		state.compiled = *persistent.state.pristine
+		return lease, nil
+	}
 	if mode.inspectPriorBoot || mode.inspectApplying {
 		record, err := persistent.admittedRecord()
 		if err != nil {
@@ -240,6 +244,9 @@ func (state *mutationLeaseState) ready(ctx context.Context) error {
 	if _, err := state.network.firewallGenerationNamespace(ctx); err != nil {
 		return err
 	}
+	if state.persistent.state.pristine != nil {
+		return state.store.verifyPristineForNetworkRemoval(ctx)
+	}
 	if err := state.verifyRetainedRecord(ctx); err != nil {
 		return err
 	}
@@ -268,6 +275,9 @@ func (state *mutationLeaseState) verifyRetainedRecord(ctx context.Context) error
 }
 
 func (state *mutationLeaseState) applyIntent(ctx context.Context, target Intent) error {
+	if state.persistent.state.pristine != nil {
+		return generationAuthorityError("pristine network removal grants no firewall mutation", nil, nil)
+	}
 	if state.pendingPriorBoot || state.pendingRemoval != nil {
 		return generationAuthorityError("prior-boot network removal has not admitted effects", nil, nil)
 	}

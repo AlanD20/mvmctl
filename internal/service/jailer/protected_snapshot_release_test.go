@@ -72,24 +72,25 @@ func TestReleaseSnapshotStoreExactAuthority(t *testing.T) {
 func TestNetworkSnapshotCensusMatchesExactProtectedNetwork(t *testing.T) {
 	requireReleaseSnapshotRoot(t)
 	ctx := t.Context()
-	root := openProtectedBranchTestFD(t, t.TempDir())
-	locks, err := openProtectedDirectory(ctx, root, protectedSnapshotLockDirectory, true, true)
-	require.NoError(t, err)
-	data, err := openProtectedDirectory(ctx, root, "snapshots", true, true)
-	require.NoError(t, err)
-	store := &protectedSnapshotStoreLease{fd: data, lockAuthorityFD: locks, retained: []int{root, locks, data}}
-	t.Cleanup(func() { require.NoError(t, store.Release(context.Background())) })
+	policy := instanceAuthorityPolicy{rootPath: t.TempDir()}
+	cachePolicy := managedCachePolicy{rootPath: policy.rootPath}
+	_, store := newReleaseSnapshotCache(t, cachePolicy, 1000, "source", "snapshots")
 	seedReleaseSnapshot(t, store, 1000, "")
+	_, otherOwner := newReleaseSnapshotCache(t, cachePolicy, 1001, "other-owner", "snapshots")
+	seedReleaseSnapshot(t, otherOwner, 1001, "")
 
-	dependency := protectedSnapshotDependency{ownerUID: 1000, networkID: strings.Repeat("b", 64)}
-	err = requireProtectedSnapshotStoreReferencesAbsent(ctx, store, 1000, dependency)
+	// No instance or caller snapshot rows exist; the immutable capture is the sole dependency.
+	networkID := strings.Repeat("b", 64)
+	err := requireNetworkSnapshotReferencesAbsent(ctx, policy, 1000, networkID)
 	var domain *errs.DomainError
 	require.ErrorAs(t, err, &domain)
 	require.Equal(t, errs.CodeNetworkRemoveFailed, domain.Code)
 	require.Equal(t, errs.ClassConflict, domain.Class)
 
-	dependency.networkID = strings.Repeat("a", 64)
-	require.NoError(t, requireProtectedSnapshotStoreReferencesAbsent(ctx, store, 1000, dependency))
+	require.NoError(t, requireNetworkSnapshotReferencesAbsent(ctx, policy, 1000, strings.Repeat("a", 64)))
+	require.NoError(t, removeSnapshotFromStore(ctx, store, strings.Repeat("f", 64)))
+	assert.NoError(t, requireNetworkSnapshotReferencesAbsent(ctx, policy, 1000, networkID))
+	assert.ErrorAs(t, requireNetworkSnapshotReferencesAbsent(ctx, policy, 1001, networkID), &domain)
 }
 
 func TestReleaseSnapshotCensusWithOfflineAnchors(t *testing.T) {

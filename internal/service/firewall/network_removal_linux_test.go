@@ -1,11 +1,77 @@
 package firewall
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// Rationale: A down or absent bridge cannot substitute for proving the firewall was never published.
+func TestPristineNetworkRemovalRequiresAbsentMetadataAndTables(t *testing.T) {
+	tests := []struct {
+		name        string
+		createDir   bool
+		metadata    string
+		observation kernelObservation
+		wantErr     string
+	}{
+		{name: "missing store", observation: kernelObservation{empty: true}},
+		{name: "existing empty store", createDir: true, observation: kernelObservation{empty: true}},
+		{name: "intent survives", createDir: true, metadata: "intent.json",
+			observation: kernelObservation{empty: true}, wantErr: "found existing authority metadata"},
+		{name: "unpublished authority", createDir: true, metadata: ".generation-stage.tmp",
+			observation: kernelObservation{empty: true}, wantErr: "found existing authority metadata"},
+		{name: "reserved table survives", observation: kernelObservation{
+			tables: []kernelObservedTable{{name: "mvmctl"}},
+		}, wantErr: "managed nftables state exists for an empty generation"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := prepareGenerationRecordTestRoot(t)
+			directory := filepath.Dir(generationRecordTestPath(root))
+			if tt.createDir {
+				require.NoError(t, os.MkdirAll(directory, 0700))
+			}
+			if tt.metadata != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(directory, tt.metadata), []byte("retained"), 0600))
+			}
+			ctx := t.Context()
+			store, err := openPristineNetworkRemovalStore(ctx, realGenerationRecordStoreDeps(),
+				testGenerationRecordStorePolicy(root))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Release(ctx)) })
+			kernel := &fakeKernelGenerationApplication{
+				observations: []kernelObservation{tt.observation, tt.observation},
+			}
+			for range 2 {
+				_, err = inspectPristineNetworkRemoval(ctx, kernel, store)
+				if tt.wantErr != "" {
+					require.ErrorContains(t, err, tt.wantErr)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			if !tt.createDir {
+				assert.NoDirExists(t, directory)
+				return
+			}
+			entries, err := os.ReadDir(directory)
+			require.NoError(t, err)
+			if tt.metadata == "" {
+				assert.Empty(t, entries)
+				return
+			}
+			require.Len(t, entries, 1)
+			assert.Equal(t, tt.metadata, entries[0].Name())
+			data, err := os.ReadFile(filepath.Join(directory, tt.metadata))
+			require.NoError(t, err)
+			assert.Equal(t, "retained", string(data))
+		})
+	}
+}
 
 func TestNetworkRemovalAdmissionRejectsDurableReferences(t *testing.T) {
 	t.Parallel()

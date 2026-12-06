@@ -52,6 +52,9 @@ func TestFirewallAdmissionKeepsExactRuleBoundaryReadable(t *testing.T) {
 	require.NoError(t, err)
 
 	state := &mutationLeaseState{
+		persistent: &persistentGenerationLease{state: &persistentGenerationLeaseState{
+			store: store, record: record, evidence: recordEvidence, active: true,
+		}},
 		store: store, intent: boundary, compiled: compiled, journalRaw: journalRaw, journalEvidence: journalEvidence,
 	}
 	over := cloneIntent(boundary)

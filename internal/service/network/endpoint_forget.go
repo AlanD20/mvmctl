@@ -57,7 +57,7 @@ func ForgetVMEndpoint(ctx context.Context, hold *authorityfs.TopologyHold, launc
 	if record.BootID != currentBoot {
 		// Only a cleaned historical journal may authorize logical invalidation. The current
 		// namespace and links must independently be absent; old kernel identities grant no effect.
-		network, err = lockPriorBootNetwork(ctx, key.Network(), record, currentBoot)
+		network, err = lockLogicalManagedNetwork(ctx, key.Network(), record, currentBoot)
 	} else {
 		var locked NetworkLock
 		locked, err = (managedNetworkLocker{cleanup: true}).LockNetwork(ctx, key.Network())

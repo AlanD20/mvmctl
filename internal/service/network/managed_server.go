@@ -28,7 +28,7 @@ type networkSnapshotDependencies interface {
 // NewManagedNetworkServer constructs the fixed root-side network service.
 func NewManagedNetworkServer() *ManagedNetworkServer { return &ManagedNetworkServer{} }
 
-// NewManagedNetworkRemovalServer supplies the root snapshot dependency census for forced removal.
+// NewManagedNetworkRemovalServer supplies the root snapshot dependency census for network removal.
 func NewManagedNetworkRemovalServer(snapshots networkSnapshotDependencies) *ManagedNetworkServer {
 	return &ManagedNetworkServer{snapshots: snapshots}
 }
@@ -304,10 +304,16 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 		)
 	}
 	if !tx.found || tx.removed {
-		if err := tx.completeAbsentRemoval(ctx); err != nil {
+		if err := tx.completeNetworkAbsence(ctx); err != nil {
 			return ManagedNetworkRemovalResult{}, err
 		}
 		return ManagedNetworkRemovalResult{NetworkID: request.NetworkID, AlreadyAbsent: true}, nil
+	}
+	if err := server.admitLiveNetworkRemoval(ctx, tx, nil, false, true); err != nil {
+		return ManagedNetworkRemovalResult{}, err
+	}
+	if err := tx.firewall.ActivateNetworkRemoval(ctx); err != nil {
+		return ManagedNetworkRemovalResult{}, err
 	}
 	if tx.priorBoot != nil {
 		if err := tx.removePriorBootNetwork(ctx); err != nil {
@@ -324,9 +330,6 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 func (tx *managedNetworkTransaction) removeCurrentNetwork(ctx context.Context) error {
 	fd, _, err := tx.host.descriptor()
 	if err != nil {
-		return err
-	}
-	if err := tx.beginFirewall(ctx); err != nil {
 		return err
 	}
 	if err := tx.lowerBridgeAndRemoveFirewall(ctx, tx.firewall); err != nil {
@@ -402,30 +405,15 @@ func (tx *managedNetworkTransaction) removePriorBootNetwork(ctx context.Context)
 	if tx.priorBoot == nil || boot == tx.record.bootID {
 		return networkAuthorityCorruptError("prior-boot network removal authority is unavailable", nil)
 	}
-	if err := tx.requireAbsentBridge(ctx); err != nil {
-		return err
-	}
-	if err := tx.requireNoLiveTopologyClaims(ctx); err != nil {
-		return err
-	}
-	fd, host, err := tx.host.descriptor()
+	fd, _, err := tx.host.descriptor()
 	if err != nil {
 		return err
 	}
 	if err := verifyNamedRouting(ctx, fd, tx.record, false); err != nil {
 		return err
 	}
-	if tx.firewall == nil {
-		tx.firewall, err = firewall.BeginPolicyChange(ctx, tx.mutation, firewall.PolicyBinding{
-			OwnerUID: tx.record.ownerUID, NetworkID: string(tx.record.networkID), BootID: boot,
-			HostNamespace: firewall.NamespaceIdentity{Device: host.device, Inode: host.inode},
-		})
-		if err != nil {
-			return err
-		}
-	}
-	// Firewall acquisition may reconcile prior-boot intent. Recheck current kernel and
-	// topology absence while both network and firewall mutation locks are retained.
+	// Historical firewall activation may reconcile prior-boot intent. Recheck current
+	// kernel and topology absence while both mutation locks are retained.
 	if err := tx.requireAbsentBridge(ctx); err != nil {
 		return err
 	}
@@ -1178,11 +1166,7 @@ type managedNetworkCancellationReceipt struct {
 	NetworkID     string `json:"network_id"`
 }
 
-func (tx *managedNetworkTransaction) completeAbsentRemoval(ctx context.Context) error {
-	return tx.completeNetworkAbsence(ctx, false)
-}
-
-func (tx *managedNetworkTransaction) completeNetworkAbsence(ctx context.Context, verifyExistingFirewall bool) error {
+func (tx *managedNetworkTransaction) completeNetworkAbsence(ctx context.Context) error {
 	// CRITICAL: Missing authority never grants cleanup. This path makes no link, route or firewall deletion.
 	// An old removal receipt permits matching cleaned history; a cancellation claim permits no topology history.
 	boot, err := readCurrentBootID(ctx)
@@ -1203,11 +1187,7 @@ func (tx *managedNetworkTransaction) completeNetworkAbsence(ctx context.Context,
 		OwnerUID: uint32(tx.key.ownerUID), NetworkID: string(tx.key.networkID), BootID: boot,
 		HostNamespace: firewall.NamespaceIdentity{Device: host.device, Inode: host.inode},
 	}
-	if verifyExistingFirewall {
-		tx.firewall, err = firewall.BeginHistoricalNetworkRemoval(ctx, tx.mutation, bind)
-	} else {
-		tx.firewall, err = firewall.BeginPolicyChange(ctx, tx.mutation, bind)
-	}
+	tx.firewall, err = firewall.BeginHistoricalNetworkRemoval(ctx, tx.mutation, bind, true)
 	if err != nil {
 		return err
 	}

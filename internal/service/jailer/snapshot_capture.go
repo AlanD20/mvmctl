@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/lib/model"
+	"mvmctl/internal/service/network"
 )
 
 // Capture authenticates the producer before pausing, and keeps every backing lease
@@ -126,6 +127,27 @@ func (server *VMSnapshotServer) Capture(
 			returnErr = errors.Join(returnErr, backings[i].lease.Release(context.WithoutCancel(ctx)))
 		}
 	}()
+	if session == nil && source.NetworkPlacement == model.VMNetworkPlacementManaged {
+		topology, err := locked.vmLock.retainTopologyAuthority(ctx)
+		if err != nil {
+			return model.SnapshotCaptureResult{}, err
+		}
+		hold, err := topology.transferProductionHold(ctx)
+		if err != nil {
+			return model.SnapshotCaptureResult{}, errors.Join(err, topology.Release(context.WithoutCancel(ctx)))
+		}
+		defer func() { returnErr = errors.Join(returnErr, hold.Release(context.WithoutCancel(ctx))) }()
+		// Network retirement acquires network admission before its snapshot census.
+		// Take the same suffix before opening the snapshot store or entry.
+		admission, err := network.RetainStoppedSnapshotNetwork(ctx, hold, network.StoppedSnapshotSource{
+			NetworkID: source.NetworkID, BootID: source.HostBootID, LaunchGeneration: source.LaunchGeneration,
+			GuestIPv4: source.GuestIPv4, GuestMAC: source.GuestMAC,
+		})
+		if err != nil {
+			return model.SnapshotCaptureResult{}, err
+		}
+		defer func() { returnErr = errors.Join(returnErr, admission.Release(context.WithoutCancel(ctx))) }()
+	}
 	store, err := openProtectedSnapshotStore(ctx, cache, true)
 	if err != nil {
 		return model.SnapshotCaptureResult{}, err

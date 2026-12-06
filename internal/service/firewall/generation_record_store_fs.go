@@ -79,7 +79,8 @@ type generationRecordFileEvidence struct {
 }
 
 type generationRecordStore struct {
-	state *generationRecordStoreState
+	state   *generationRecordStoreState
+	absence *hostResetStoreAbsence
 }
 
 type generationRecordStoreState struct {

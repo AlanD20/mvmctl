@@ -32,8 +32,8 @@ func checkReleaseSnapshotReferences(
 }
 
 // RequireNoNetworkSnapshotReferences proves absence of the authenticated owner's exact network
-// across protected snapshot stores. The caller retains network admission and has proved no VM
-// endpoint or reservation can serve as a source of a new capture.
+// across protected snapshot stores. The caller retains network admission against stopped capture
+// publication and has ruled out live VM topology and endpoint dependencies.
 func (server *VMSnapshotServer) RequireNoNetworkSnapshotReferences(
 	ctx context.Context, ownerUID uint32, networkID string,
 ) error {

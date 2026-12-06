@@ -19,7 +19,7 @@ func (lease *VMTopologyLease) retirePriorBoot(
 		return err
 	}
 	admittedRaw := append([]byte(nil), lease.journal.raw...)
-	network, err := lockPriorBootNetwork(ctx, lease.key.Network(), record, currentBoot)
+	network, err := lockLogicalManagedNetwork(ctx, lease.key.Network(), record, currentBoot)
 	if err != nil {
 		return err
 	}
@@ -132,9 +132,9 @@ func (lease *VMTopologyLease) requirePriorBootTopologyAbsent(ctx context.Context
 	return nil
 }
 
-// lockPriorBootNetwork retains a concrete mutation lock without admitting an old bridge as live.
+// lockLogicalManagedNetwork retains a concrete mutation lock without admitting a bridge as live.
 // The root record may contain physical observations from any intervening boot.
-func lockPriorBootNetwork(
+func lockLogicalManagedNetwork(
 	ctx context.Context, key networkKey, topology topologyJournalRecord, currentBoot string,
 ) (_ *managedNetworkLease, returnErr error) {
 	lease := &managedNetworkLease{key: key}
@@ -142,7 +142,7 @@ func lockPriorBootNetwork(
 		if returnErr != nil {
 			returnErr = appendNetworkAuthorityError(
 				returnErr,
-				"release rejected prior-boot network",
+				"release rejected logical managed network",
 				lease.Release(ctx),
 			)
 		}
@@ -158,7 +158,7 @@ func lockPriorBootNetwork(
 	}
 	owner, ok := lease.owner.(*systemNetworkLockUID)
 	if !ok || owner.value == nil {
-		return nil, networkAuthorityCorruptError("prior-boot network lacks concrete mutation owner", nil)
+		return nil, networkAuthorityCorruptError("logical network lacks concrete mutation owner", nil)
 	}
 	lockKey, err := authorityfs.NewNetworkKey(string(key.networkID))
 	if err != nil {
@@ -179,7 +179,7 @@ func lockPriorBootNetwork(
 	}
 	record, found, err := lease.store.readRecord(ctx, key.networkID)
 	if err != nil || !found {
-		return nil, networkAuthorityCorruptError("prior-boot network authority is unavailable", err)
+		return nil, networkAuthorityCorruptError("logical network authority is unavailable", err)
 	}
 	if err := verifyTopologyNetworkBinding(topology, record); err != nil {
 		return nil, err

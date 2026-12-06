@@ -11,6 +11,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Rationale: A stale device archive cannot claim a different VM launch or endpoint during capture.
+func TestStoppedSnapshotRequiresExactCleanedTopology(t *testing.T) {
+	cleaned := topologyJournalRecord{
+		Lifecycle: topologyCleaned, NetworkID: testNetworkID, BootID: testBootID, LaunchGeneration: 3,
+		GuestIPv4: "10.44.5.2", GuestMAC: "02:00:00:00:00:01",
+	}
+	source := StoppedSnapshotSource{
+		NetworkID: testNetworkID, BootID: testBootID, LaunchGeneration: 3,
+		GuestIPv4: "10.44.5.2", GuestMAC: "02:00:00:00:00:01",
+	}
+	for _, tt := range []struct {
+		name   string
+		change func(*topologyJournalRecord)
+	}{
+		{name: "active topology", change: func(r *topologyJournalRecord) { r.Lifecycle = topologyActive }},
+		{name: "different network", change: func(r *topologyJournalRecord) { r.NetworkID = "another-network" }},
+		{name: "different boot", change: func(r *topologyJournalRecord) { r.BootID = "another-boot" }},
+		{name: "different generation", change: func(r *topologyJournalRecord) { r.LaunchGeneration++ }},
+		{name: "different IPv4", change: func(r *topologyJournalRecord) { r.GuestIPv4 = "10.44.5.3" }},
+		{name: "different MAC", change: func(r *topologyJournalRecord) { r.GuestMAC = "02:00:00:00:00:02" }},
+		{name: "exact archive"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			record := cleaned
+			if tt.change != nil {
+				tt.change(&record)
+				require.ErrorContains(t, verifyStoppedSnapshotTopology(record, source), "cleaned topology generation")
+				return
+			}
+			require.NoError(t, verifyStoppedSnapshotTopology(record, source))
+		})
+	}
+}
+
 func TestPriorBootNetworkRemovalTopologyClaims(t *testing.T) {
 	fixture := newNetworkStoreFixture(t)
 	record := fixture.record
