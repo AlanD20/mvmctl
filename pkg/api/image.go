@@ -492,6 +492,22 @@ func (op *Operation) ImageImportWithResult(
 		}
 	}()
 	sourcePath := *resolved.Source
+	var local *image.LocalImport
+	if resolved.SourceVM == nil && op.ProvisionerType == provisioner.ProvisionerLoopMount {
+		options := image.LocalImportOptions{
+			Partition:         resolved.Partition,
+			DisabledDetectors: resolved.DisabledDetectors,
+			SkipOptimization:  resolved.SkipOptimization,
+			SetDefault:        resolved.SetDefault,
+		}
+		if existing != nil {
+			options.ReplacesImageID = existing.ID
+		}
+		local, err = image.PrepareLocalImport(ctx, *spec, options)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var exportClient *jailersvc.VMRootfsExportClient
 	var releasePending bool
 	releaseRequest := jailersvc.VMRootfsExportReleaseRequest{ImageID: imageID}
@@ -531,9 +547,12 @@ func (op *Operation) ImageImportWithResult(
 		})
 	}
 	var extractedPath string
-	if input.ResumeID != "" {
-		extractedPath, err = op.Services.Image.ResumeStagedImagePath(ctx, imageID)
-	} else if resolved.SourceVM != nil {
+	switch {
+	case input.ResumeID != "":
+		// Resume admits the retained extraction under the optimization lock below.
+	case local != nil:
+		extractedPath, err = op.Services.Image.ExtractLocalImport(ctx, imageID, resolved.OutputDir, local)
+	case resolved.SourceVM != nil:
 		extractedPath, err = op.Services.Image.ExtractVMRootfsImage(
 			ctx,
 			sourcePath,
@@ -543,7 +562,7 @@ func (op *Operation) ImageImportWithResult(
 			resolved.DisabledDetectors,
 			op.ProvisionerType,
 		)
-	} else {
+	default:
 		extractedPath, err = op.Services.Image.ExtractImage(
 			ctx,
 			sourcePath,
@@ -575,11 +594,18 @@ func (op *Operation) ImageImportWithResult(
 		})
 	}
 	var imageItem *model.ImageItem
-	if resolved.SourceVM != nil {
+	switch {
+	case input.ResumeID != "":
+		imageItem, _, err = op.Services.Image.ResumeLocalImport(ctx, imageID, local, importWarnings)
+	case local != nil:
+		imageItem, _, err = op.Services.Image.OptimizeLocalImport(
+			ctx, extractedPath, imageID, timestamp, local, importWarnings,
+		)
+	case resolved.SourceVM != nil:
 		imageItem, _, err = op.Services.Image.OptimizeVMRootfsImage(
 			ctx, extractedPath, imageID, spec, timestamp, input.SkipOptimization, op.ProvisionerType, importWarnings,
 		)
-	} else {
+	default:
 		imageItem, _, err = op.Services.Image.OptimizeImage(
 			ctx, extractedPath, imageID, spec, timestamp, input.SkipOptimization, op.ProvisionerType, importWarnings,
 		)

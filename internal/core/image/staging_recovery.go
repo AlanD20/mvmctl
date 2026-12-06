@@ -60,6 +60,7 @@ type stagedImageRecovery struct {
 	ResultRootfs     *stagedImageIdentity              `json:"result_rootfs,omitempty"`
 	PublicationLeaf  string                            `json:"publication_leaf,omitempty"`
 	Publication      *stagedImageIdentity              `json:"publication,omitempty"`
+	LocalImport      *localImportRecovery              `json:"local_import,omitempty"`
 }
 
 func stagedInfoIdentity(info os.FileInfo) (stagedImageIdentity, error) {
@@ -131,7 +132,9 @@ func (stage *stagedImage) lockStaging(ctx context.Context, create bool) error {
 	return nil
 }
 
-func (stage *stagedImage) prepareRecovery(ctx context.Context, osType string, deblob, shrink bool) error {
+func (stage *stagedImage) prepareRecovery(
+	ctx context.Context, osType string, deblob, shrink bool, local *localImportRecovery,
+) error {
 	plan := loopmountsvc.ImageOptimizePlan{Shrink: shrink}
 	if deblob {
 		plan.DeblobOS = &osType
@@ -166,7 +169,7 @@ func (stage *stagedImage) prepareRecovery(ctx context.Context, osType string, de
 		Version: 1, SourcePath: stage.sourcePath, SourceFilesystem: stage.request.Filesystem,
 		Source: source, SourceDirectory: sourceDirectory, StageDirectory: stageDirectory,
 		InitialRootfs: stage.rootfsIdentity, OSType: osType, FinalPlan: plan,
-		Request: request, Phase: stagedPhaseOperation,
+		Request: request, Phase: stagedPhaseOperation, LocalImport: local,
 	}
 	return stage.saveRecovery(ctx)
 }
@@ -388,6 +391,9 @@ func (stage *stagedImage) saveRecovery(ctx context.Context) (returnErr error) {
 
 func (stage *stagedImage) resumeOptimization(ctx context.Context) error {
 	record := stage.recovery
+	if err := record.checkLocalSource(); err != nil {
+		return err
+	}
 	if record.Phase == stagedPhasePublished {
 		_, err := stage.root.Lstat("rootfs.img")
 		if errors.Is(err, os.ErrNotExist) {
@@ -425,6 +431,9 @@ func (stage *stagedImage) resumeOptimization(ctx context.Context) error {
 			record.Result = nil
 			record.ResultRootfs = nil
 			if err := stage.saveRecovery(ctx); err != nil {
+				return err
+			}
+			if err := record.checkLocalSource(); err != nil {
 				return err
 			}
 			continue

@@ -321,10 +321,10 @@ Interrupted optimization can resume from exact retained staging intent and resou
 is required before publication, which requires atomic exchange and preserves the original until durable completion.
 Unknown or changed remnants remain for recovery rather than being adopted or recursively removed.
 For a local-file import, use `mvm image import NAME ORIGINAL_SOURCE --resume FULL_IMAGE_ID` with the original
-optimization options. Failed local imports include `image_id` in their JSON error details. Resume requires an
-unregistered ID and intact retained optimization state; it skips extraction and refuses changed resources or intent.
-It does not recover VM-source imports or failures after optimization state has already been removed. Preserve the
-original source and retained files; do not remove root-owned records manually.
+import options. Failed local imports include `image_id` in their JSON error details. Resume requires the original
+unchanged standalone file, an unregistered ID, and intact retained optimization state. QCOW2 imports with backing or
+external data files can run from scratch. Fresh standalone imports use a temporary input copy, which needs extra
+space when the filesystem cannot reflink it. Preserve the original source and retained files for recovery.
 Unprivileged archive construction remains separate; passing registered journeys does not establish every interruption
 or replacement-race outcome.
 

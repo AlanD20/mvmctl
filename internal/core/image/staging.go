@@ -23,14 +23,14 @@ func inspectStagedImage(
 	ctx context.Context,
 	imagePath, imageID, fsType string,
 ) (osType string, err error) {
-	return inspectStagedImageSource(ctx, imagePath, imageID, fsType, imageInspectionOrdinary)
+	return inspectStagedImageSource(ctx, imagePath, imageID, fsType, imageInspectionOrdinary, stagingAllowRecovery)
 }
 
 func inspectVMRootfsStagedImage(
 	ctx context.Context,
 	imagePath, imageID, fsType string,
 ) (osType string, err error) {
-	return inspectStagedImageSource(ctx, imagePath, imageID, fsType, imageInspectionVMRootfs)
+	return inspectStagedImageSource(ctx, imagePath, imageID, fsType, imageInspectionVMRootfs, stagingAllowRecovery)
 }
 
 type imageInspectionSource uint8
@@ -44,8 +44,9 @@ func inspectStagedImageSource(
 	ctx context.Context,
 	imagePath, imageID, fsType string,
 	source imageInspectionSource,
+	mode stagedImageOpenMode,
 ) (osType string, err error) {
-	stage, err := openStagedImage(ctx, imagePath, imageID, fsType, true)
+	stage, err := openStagedImage(ctx, imagePath, imageID, fsType, mode)
 	if err != nil {
 		return "", err
 	}
@@ -93,14 +94,22 @@ type stagedImage struct {
 	rootfsMade        bool
 }
 
+type stagedImageOpenMode uint8
+
+const (
+	stagingCreate stagedImageOpenMode = iota
+	stagingAllowRecovery
+	stagingRequireRecovery
+)
+
 func prepareStagedImage(ctx context.Context, imagePath, imageID, fsType string) (_ *stagedImage, err error) {
-	return openStagedImage(ctx, imagePath, imageID, fsType, false)
+	return openStagedImage(ctx, imagePath, imageID, fsType, stagingCreate)
 }
 
 func openStagedImage(
 	ctx context.Context,
 	imagePath, imageID, fsType string,
-	allowRecovery bool,
+	mode stagedImageOpenMode,
 ) (_ *stagedImage, err error) {
 	canonical, err := filepath.Abs(imagePath)
 	if err != nil {
@@ -153,22 +162,26 @@ func openStagedImage(
 		return nil, errs.WrapMsg(errs.CodeImageError, "open image staging cache", err)
 	}
 	stage.cache = cache
-	if err := cache.MkdirAll("images/staging", 0700); err != nil {
-		return nil, errs.WrapMsg(errs.CodeImageError, "create image staging parent", err)
+	if mode != stagingRequireRecovery {
+		if err := cache.MkdirAll("images/staging", 0700); err != nil {
+			return nil, errs.WrapMsg(errs.CodeImageError, "create image staging parent", err)
+		}
 	}
 	parent, err := cache.OpenRoot("images/staging")
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeImageError, "open image staging parent", err)
 	}
 	stage.parent = parent
-	if err := parent.Mkdir(imageID, 0700); err != nil {
-		if !allowRecovery || !errors.Is(err, os.ErrExist) {
-			return nil, errs.WrapMsg(errs.CodeImageError, "create exclusive image staging resource", err)
+	if mode != stagingRequireRecovery {
+		if err := parent.Mkdir(imageID, 0700); err != nil {
+			if mode != stagingAllowRecovery || !errors.Is(err, os.ErrExist) {
+				return nil, errs.WrapMsg(errs.CodeImageError, "create exclusive image staging resource", err)
+			}
+		} else {
+			stage.directoryMade = true
 		}
-		stage.cleanupKnown = false
-	} else {
-		stage.directoryMade = true
 	}
+	stage.cleanupKnown = stage.directoryMade
 	directoryInfo, err := parent.Lstat(imageID)
 	if err != nil || directoryInfo == nil || !directoryInfo.IsDir() || directoryInfo.Mode().Perm() != 0700 {
 		return nil, errs.WrapMsg(errs.CodeImageError, "image staging directory has unsafe metadata", err)
@@ -191,6 +204,9 @@ func openStagedImage(
 	if !stage.directoryMade {
 		if err := stage.loadRecovery(ctx); err != nil {
 			return nil, err
+		}
+		if stage.recovery.LocalImport != nil && mode != stagingRequireRecovery {
+			return nil, errs.New(errs.CodeImageImportFailed, "retained local import requires an explicit resume")
 		}
 		return stage, nil
 	}
@@ -292,10 +308,19 @@ func optimizeStagedImage(
 	ctx context.Context,
 	imagePath, imageID, fsType, osType string,
 	deblob, shrink bool,
+	local *localImportRecovery,
+	stage *stagedImage,
 ) (returnErr error) {
-	stage, err := openStagedImage(ctx, imagePath, imageID, fsType, true)
-	if err != nil {
-		return err
+	if stage == nil {
+		mode := stagingAllowRecovery
+		if local != nil {
+			mode = stagingCreate
+		}
+		var err error
+		stage, err = openStagedImage(ctx, imagePath, imageID, fsType, mode)
+		if err != nil {
+			return err
+		}
 	}
 	// Retain the exact staging inode on failure so the durable root transaction can be replayed.
 	// The original extracted image is replaced only after an authoritative completed result.
@@ -313,7 +338,7 @@ func optimizeStagedImage(
 			))
 		}
 	}()
-	if err := stage.prepareRecovery(ctx, osType, deblob, shrink); err != nil {
+	if err := stage.prepareRecovery(ctx, osType, deblob, shrink, local); err != nil {
 		return err
 	}
 	if err := stage.resumeOptimization(ctx); err != nil {

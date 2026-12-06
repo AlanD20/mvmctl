@@ -21,6 +21,9 @@ func (stage *stagedImage) publishRecoveredImage(ctx context.Context) error {
 	}
 	if record.Phase == stagedPhasePublishing || record.Phase == stagedPhasePublished {
 		if record.Publication.samePublishedFile(current) {
+			if err := record.checkLocalSource(); err != nil {
+				return err
+			}
 			if err := syncStagedDirectory(ctx, stage.publication); err != nil {
 				return err
 			}
@@ -49,6 +52,9 @@ func (stage *stagedImage) publishRecoveredImage(ctx context.Context) error {
 	current, err = stage.publicationIdentity(name)
 	if err != nil || current != record.Source {
 		return errs.WrapMsg(errs.CodeImageError, "original image changed during publication preparation", err)
+	}
+	if err := record.checkLocalSource(); err != nil {
+		return err
 	}
 	// Exchange retains the original under the already-recorded temporary name until all
 	// publication durability steps succeed. An error after rename cannot discard its bytes.
