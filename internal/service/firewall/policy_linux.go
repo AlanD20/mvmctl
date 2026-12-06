@@ -269,7 +269,24 @@ func (lease *MutationLease) ApplyHostService(ctx context.Context, service HostSe
 	return state.applyIntent(ctx, target)
 }
 
-// RemoveNetwork removes exact network firewall intent only after every VM endpoint has been removed.
+// VerifyNetworkRemovable checks durable network removal blockers before the caller changes any links.
+func (lease *MutationLease) VerifyNetworkRemovable(ctx context.Context, network NetworkIntent) error {
+	if lease == nil || lease.state == nil {
+		return generationAuthorityError("firewall network lease is unavailable", nil, nil)
+	}
+	state := lease.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.uncertain {
+		return generationAuthorityError("firewall network removal requires reconciled generation authority", nil, nil)
+	}
+	if err := state.ready(ctx); err != nil {
+		return err
+	}
+	return state.requireRemovableNetwork(network)
+}
+
+// RemoveNetwork removes exact network firewall intent after the network removal blockers are cleared.
 func (lease *MutationLease) RemoveNetwork(ctx context.Context, network NetworkIntent) error {
 	if lease == nil || lease.state == nil {
 		return generationAuthorityError("firewall network lease is unavailable", nil, nil)
@@ -280,28 +297,10 @@ func (lease *MutationLease) RemoveNetwork(ctx context.Context, network NetworkIn
 	if err := state.ready(ctx); err != nil {
 		return err
 	}
-	if network.OwnerUID != state.binding.OwnerUID || network.NetworkID != state.binding.NetworkID {
-		return generationAuthorityError("firewall network removal binding differs", nil, nil)
-	}
-	if err := requireFloatingIPNetworkAbsent(state.intent, network.NetworkID); err != nil {
+	if err := state.requireRemovableNetwork(network); err != nil {
 		return err
 	}
 	target := cloneIntent(state.intent)
-	for _, endpoint := range target.Endpoints {
-		if endpoint.NetworkID == network.NetworkID {
-			return generationAuthorityError("firewall network still has VM endpoints", nil, nil)
-		}
-	}
-	for _, reservation := range target.Reservations {
-		if reservation.NetworkID == network.NetworkID {
-			return generationAuthorityError("firewall network still has durable VM reservations", nil, nil)
-		}
-	}
-	for _, existing := range target.Networks {
-		if existing.NetworkID == network.NetworkID && existing != network {
-			return generationAuthorityError("firewall network intent was replaced", nil, nil)
-		}
-	}
 	target.Networks = slices.DeleteFunc(
 		target.Networks,
 		func(existing NetworkIntent) bool { return existing.NetworkID == network.NetworkID },
@@ -322,6 +321,32 @@ func (lease *MutationLease) RemoveNetwork(ctx context.Context, network NetworkIn
 		func(grant NetworkHostTrafficGrant) bool { return grant.SourceNetworkID == network.NetworkID })
 	removeFloatingIPNetworkSourcePolicies(&target, network.NetworkID)
 	return state.applyIntent(ctx, target)
+}
+
+// CALLER MUST HOLD: state.mu.
+func (state *mutationLeaseState) requireRemovableNetwork(network NetworkIntent) error {
+	if network.OwnerUID != state.binding.OwnerUID || network.NetworkID != state.binding.NetworkID {
+		return generationAuthorityError("firewall network removal binding differs", nil, nil)
+	}
+	if err := requireFloatingIPNetworkAbsent(state.intent, network.NetworkID); err != nil {
+		return err
+	}
+	for _, endpoint := range state.intent.Endpoints {
+		if endpoint.NetworkID == network.NetworkID {
+			return generationAuthorityError("firewall network still has VM endpoints", nil, nil)
+		}
+	}
+	for _, reservation := range state.intent.Reservations {
+		if reservation.NetworkID == network.NetworkID {
+			return generationAuthorityError("firewall network still has durable VM reservations", nil, nil)
+		}
+	}
+	for _, existing := range state.intent.Networks {
+		if existing.NetworkID == network.NetworkID && existing != network {
+			return generationAuthorityError("firewall network intent was replaced", nil, nil)
+		}
+	}
+	return nil
 }
 
 // CALLER MUST HOLD: state.mu.

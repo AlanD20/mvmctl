@@ -264,7 +264,7 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 		UplinkGateway: request.UplinkGateway}, nil
 }
 
-// RemoveManagedNetwork requires a childless exact bridge, removes exposure, revokes the global graph, then deletes authority.
+// RemoveManagedNetwork checks durable references before lowering the exact childless bridge and removing its authority.
 // CRITICAL: No prefix scan, SQLite row, or caller-selected interface grants deletion authority.
 func (server *ManagedNetworkServer) RemoveManagedNetwork(
 	ctx context.Context, ownerUID uint32, request ManagedNetworkRemoveRequest,
@@ -300,28 +300,10 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 	if err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
-	bridge, err := tx.inspectBridge(ctx, true)
-	if err != nil {
-		return ManagedNetworkRemovalResult{}, err
-	}
-	if tx.removed && bridge != nil {
-		return ManagedNetworkRemovalResult{}, networkAuthorityCorruptError(
-			"removed network bridge name is occupied; refusing replacement cleanup",
-			nil,
-		)
-	}
-	if bridge != nil {
-		if err := tx.requireChildless(ctx, bridge.ifIndex); err != nil {
-			return ManagedNetworkRemovalResult{}, err
-		}
-		if err := tx.setBridgeState(ctx, false); err != nil {
-			return ManagedNetworkRemovalResult{}, err
-		}
-	}
 	if err := tx.beginFirewall(ctx); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
-	if err := tx.firewall.RemoveNetwork(ctx, tx.firewallIntent()); err != nil {
+	if err := tx.lowerBridgeAndRemoveFirewall(ctx, tx.firewall); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
 	if plan, named := namedRoutingFor(tx.record); named {
@@ -329,7 +311,7 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 			return ManagedNetworkRemovalResult{}, networkAuthorityEffectError("remove named-uplink routing", err)
 		}
 	}
-	bridge, err = tx.inspectBridge(ctx, true)
+	bridge, err := tx.inspectBridge(ctx, true)
 	if err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
@@ -357,6 +339,34 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 		return ManagedNetworkRemovalResult{}, err
 	}
 	return ManagedNetworkRemovalResult{NetworkID: request.NetworkID}, nil
+}
+
+type networkFirewallRemoval interface {
+	VerifyNetworkRemovable(context.Context, firewall.NetworkIntent) error
+	RemoveNetwork(context.Context, firewall.NetworkIntent) error
+}
+
+func (tx *managedNetworkTransaction) lowerBridgeAndRemoveFirewall(
+	ctx context.Context,
+	lease networkFirewallRemoval,
+) error {
+	intent := tx.firewallIntent()
+	if err := lease.VerifyNetworkRemovable(ctx, intent); err != nil {
+		return err
+	}
+	bridge, err := tx.inspectBridge(ctx, true)
+	if err != nil {
+		return err
+	}
+	if bridge != nil {
+		if err := tx.requireChildless(ctx, bridge.ifIndex); err != nil {
+			return err
+		}
+		if err := tx.setBridgeState(ctx, false); err != nil {
+			return err
+		}
+	}
+	return lease.RemoveNetwork(ctx, intent)
 }
 
 // removePriorBootNetwork retires only logical authority. Old ifindices and namespace inodes
