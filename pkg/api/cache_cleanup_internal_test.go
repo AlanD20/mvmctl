@@ -171,6 +171,50 @@ func TestCacheCleanupRefusesReplacementAfterAcknowledgement(t *testing.T) {
 	assert.FileExists(t, filepath.Join(cache, "replacement"))
 }
 
+func TestCacheCleanupRefusesParentReplacementAfterAcknowledgement(t *testing.T) {
+	base := t.TempDir()
+	parent := filepath.Join(base, "parent")
+	movedParent := filepath.Join(base, "moved-parent")
+	cache := filepath.Join(parent, "cache")
+	unrelated := filepath.Join(movedParent, "cache")
+	callerFile := filepath.Join(cache, "caller-owned")
+	content := []byte("preserve the original selected cache")
+	require.NoError(t, os.MkdirAll(cache, 0700))
+	require.NoError(t, os.WriteFile(callerFile, content, 0600))
+	originalCache, err := os.Stat(cache)
+	require.NoError(t, err)
+
+	var unrelatedCache os.FileInfo
+	cleaner := &refusingProtectedCacheCleaner{
+		ack: jailer.ProtectedCacheCleanResult{Cleaned: true},
+		onClean: func() {
+			// Keep the original cache inode at the selected pathname while
+			// replacing the pinned parent's old child with an unrelated directory.
+			require.NoError(t, os.Rename(parent, movedParent))
+			require.NoError(t, os.Mkdir(parent, 0700))
+			require.NoError(t, os.Rename(unrelated, cache))
+			require.NoError(t, os.Mkdir(unrelated, 0700))
+			unrelatedCache, err = os.Stat(unrelated)
+			require.NoError(t, err)
+		},
+	}
+
+	op := &Operation{CacheDir: cache}
+	result, err := op.completeCacheClean(t.Context(), false, nil, openCleanupTestCache(t, cache), cleaner)
+	require.Error(t, err)
+	assert.True(t, cleaner.called)
+	assert.False(t, result.CacheDirRemoved)
+	selected, err := os.Stat(cache)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(originalCache, selected))
+	external, err := os.Stat(unrelated)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(unrelatedCache, external))
+	actual, err := os.ReadFile(callerFile)
+	require.NoError(t, err)
+	assert.Equal(t, content, actual)
+}
+
 func TestCacheCleanupPreservesNonemptyQuarantineAfterAcknowledgement(t *testing.T) {
 	cache := t.TempDir()
 	quarantine := filepath.Join(cache, jailer.ProtectedCacheQuarantineDirectory)
