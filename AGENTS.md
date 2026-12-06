@@ -59,8 +59,8 @@ Pstack is a workflow aid. This file, `CONTEXT.md`, and accepted ADRs remain auth
   it, stop after the design and approval checkpoint. Delegate implementation to the owning engineer after approval.
 - Use `swarm` for read-only audits or work divided by exclusive file ownership. Use one writer at a time in a shared
   worktree. Give concurrent writers separate worktrees and review every diff before integration.
-- Keep `tasks/plan.md`, `tasks/todo.md`, ADRs, and commits as the project record. Do not create a second pstack
-  orchestration ledger for ordinary release work.
+- Store local planning and progress notes under the git-ignored `.tmp/` directory. Record lasting decisions in ADRs
+  and completed changes in commits.
 - Use only model identifiers available in the current runtime. On Codex, inherit the parent model when no pstack model
   map exists. Never pass a `claude-*` model identifier to Codex.
 - Use pstack Orchestrate only when the user explicitly requests a multi-day, multi-PR program that needs it.

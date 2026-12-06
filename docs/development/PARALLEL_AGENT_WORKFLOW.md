@@ -1,8 +1,8 @@
 # Parallel Agent Workflow
 
 Use this protocol only when the user authorizes parallel agents or the active task is explicitly divided across
-agents. It governs delegation and integration; `AGENTS.md`, `CONTEXT.md`, accepted ADRs, `tasks/plan.md`,
-`tasks/todo.md`, commits, and live repository state remain authoritative.
+agents. Use `AGENTS.md`, `CONTEXT.md`, and accepted ADRs for project rules. Use commits and live repository state
+to verify progress.
 
 ## Head-agent loop
 
@@ -111,8 +111,7 @@ Full CI and system qualification remain release gates; a focused sign-off never 
 After context compaction or leadership handoff:
 
 1. Re-read `AGENTS.md` and this file.
-2. Read the active entries in `tasks/plan.md` and `tasks/todo.md`, then inspect the current branch, log, status, and
-   worktree list.
+2. Read the active local plan if one exists, then inspect the current branch, log, status, and worktree list.
 3. Query live agent handles and reconcile them with every named writer in the compacted summary. An absent handle is
    inconclusive: explicitly stop or interrupt the previous owner before reusing its worktree.
 4. For each remaining live writer, inspect its current diff or commit and confirm exclusive ownership before sending

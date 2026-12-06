@@ -164,7 +164,7 @@ Default: 5 concurrent creates. Configurable via `settings.max_parallel_vm_create
 
 ## 6. Crash and status reconciliation (Not Implemented)
 
-The v0.3.0 design in ADR-0016 and `tasks/plan.md` supersedes the original user-database/PID scan proposed here. Root
+The v0.3.0 design in ADR-0016 supersedes the original user-database/PID scan proposed here. Root
 authority verifies boot ID and complete process identity. `mvm vm ls`, `mvm vm ps`, and `mvm vm inspect` reconcile in
 bounded batches before filtering or rendering, so a host reboot cannot leave a VM displayed as running.
 

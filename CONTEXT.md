@@ -368,8 +368,7 @@ identity's private `/run/mvmctl/vmm-runtime/<uid>/<vm-id>` directory, mounted at
 the operator reaches Firecracker control only through the authenticated root broker. Persistent configuration, disks,
 logs, console logs, and optional metrics remain in the caller's managed cache. Final privileged code must never mount
 the whole cache VM directory, trust a runtime leaf as authority, or signal a PID read from a PID mirror. ADR-0016
-defines the exact ownership, modes, launch ordering, and
-cleanup contract; `tasks/todo.md` records implementation status.
+defines the exact ownership, modes, launch ordering, and cleanup contract.
 
 `/var/lib/mvmctl` is the shared persistent state base. Existing admission requires a directory owned by UID 0 without
 group or world write access; a safe mode such as `0755` is accepted without changing its metadata. When absent, the base
