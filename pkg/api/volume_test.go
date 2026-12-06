@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"testing"
@@ -11,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/core/volume"
-	"mvmctl/internal/infra"
 	"mvmctl/internal/infra/ptr"
 	"mvmctl/internal/lib/logging"
 	"mvmctl/internal/lib/model"
@@ -28,8 +28,10 @@ const (
 )
 
 func TestVolumeCreateUsesImmutableIDForManagedPath(t *testing.T) {
-	cacheDir := t.TempDir()
-	t.Setenv("MVM_CACHE_DIR", cacheDir)
+	cacheDir := runWithIsolatedVolumeCache(t)
+	if cacheDir == "" {
+		return
+	}
 
 	tests := map[string]struct {
 		name      string
@@ -88,11 +90,13 @@ func TestVolumeCreateUsesImmutableIDForManagedPath(t *testing.T) {
 }
 
 func TestVolumeCreateRejectsPathLikeDisplayNamesBeforeDiskCreation(t *testing.T) {
+	cacheDir := runWithIsolatedVolumeCache(t)
+	if cacheDir == "" {
+		return
+	}
 	tests := []string{"../escape", "nested/escape"}
 	for _, displayName := range tests {
 		t.Run(displayName, func(t *testing.T) {
-			cacheDir := t.TempDir()
-			t.Setenv("MVM_CACHE_DIR", cacheDir)
 			repo := testutil.NewVolumeRepo()
 			op := &api.Operation{
 				Repos:    api.Repos{Volume: repo},
@@ -189,9 +193,10 @@ func TestVolumeOperationsRejectUnsupportedOrMissingBeforeEffects(t *testing.T) {
 // Rationale: VM creation must reject the whole request before creating networking,
 // VM-specific files, or repository rows, even if some requested volumes resolved.
 func TestVMCreateRejectsUnsupportedOrMissingVolumesBeforeEffects(t *testing.T) {
-	t.Setenv("MVM_CACHE_DIR", t.TempDir())
-	cacheDir, err := infra.GetCacheDir()
-	require.NoError(t, err)
+	cacheDir := runWithIsolatedVolumeCache(t)
+	if cacheDir == "" {
+		return
+	}
 	for name, tc := range map[string]struct {
 		format      model.VolumeFormat
 		identifiers []string
@@ -249,4 +254,20 @@ func TestVMCreateRejectsUnsupportedOrMissingVolumesBeforeEffects(t *testing.T) {
 			testutil.AssertDiff(t, &originalVolume, stored)
 		})
 	}
+}
+
+func runWithIsolatedVolumeCache(t *testing.T) string {
+	t.Helper()
+	const child = "MVM_VOLUME_CACHE_TEST_CHILD"
+	if os.Getenv(child) == t.Name() {
+		cacheDir := os.Getenv("MVM_CACHE_DIR")
+		require.NotEmpty(t, cacheDir)
+		return cacheDir
+	}
+	// GetCacheDir is process-cached, so setting it in the parent test cannot isolate disk effects.
+	command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$")
+	command.Env = append(os.Environ(), child+"="+t.Name(), "MVM_CACHE_DIR="+t.TempDir())
+	output, err := command.CombinedOutput()
+	require.NoError(t, err, string(output))
+	return ""
 }
