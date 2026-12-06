@@ -2,6 +2,7 @@ package binary_test
 
 import (
 	"context"
+	"path/filepath"
 	"sort"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/core/binary"
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/testutil"
 )
@@ -158,4 +160,35 @@ func releaseProjectionItem(id, binaryType, architecture, version string, isDefau
 		CreatedAt:    projectionTimestamp,
 		UpdatedAt:    projectionTimestamp,
 	}
+}
+
+func TestReleaseProjectionReservesWriterBeforeObservation(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "cache.db")
+	first := db.New(path)
+	second := db.New(path)
+	t.Cleanup(func() {
+		require.NoError(t, second.Close())
+		require.NoError(t, first.Close())
+	})
+	ctx := t.Context()
+	_, err := first.RunMigrationsCtx(ctx)
+	require.NoError(t, err)
+	_, err = second.DB().ExecContext(ctx, "PRAGMA busy_timeout = 1")
+	require.NoError(t, err)
+	outer := binary.NewRepository(first.DB())
+	inner := binary.NewRepository(second.DB())
+	observationReached := false
+	observe := func(binary.ReleaseProjectionWriter) error {
+		observationReached = true
+		return nil
+	}
+
+	err = outer.WriteReleaseProjection(ctx, func(binary.ReleaseProjectionWriter) error {
+		return inner.WriteReleaseProjection(context.WithoutCancel(ctx), observe)
+	})
+	require.Error(t, err)
+	require.False(t, observationReached, "concurrent writer must wait before observing")
+	require.NoError(t, inner.WriteReleaseProjection(ctx, observe), "outer rollback must release the writer")
+	require.True(t, observationReached)
 }

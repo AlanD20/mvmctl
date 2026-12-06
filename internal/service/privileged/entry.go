@@ -121,6 +121,7 @@ func Run(ctx context.Context, args []string) error {
 		trustedRelease: trustedReleaseHandlerEffects{
 			install: trustedRelease.Install,
 			remove:  trustedRelease.Remove,
+			observe: trustedRelease.Observe,
 		},
 		floatingIPDelegation: floatingIPDelegationHandlerEffects{
 			grant:       grantFloatingIPDelegationWithWorker,
@@ -452,6 +453,8 @@ func dispatch(
 		)
 	case jailer.TrustedReleaseInstallAction:
 		return dispatchHandled, handleTrustedReleaseInstall(ctx, endpoint, deps.trustedRelease, deps.control)
+	case jailer.TrustedReleaseObserveAction:
+		return dispatchHandled, handleTrustedReleaseObserve(ctx, endpoint, deps.trustedRelease, deps.control)
 	case jailer.TrustedReleaseRemoveAction:
 		return dispatchHandled, handleTrustedReleaseRemove(ctx, endpoint, deps.trustedRelease, deps.control)
 	case loopmount.VMProvisionAction:

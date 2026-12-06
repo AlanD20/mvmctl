@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 
 	"mvmctl/internal/core/binary"
@@ -16,6 +17,8 @@ import (
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/errs"
 )
+
+const binaryRemoveSuperseded = "binary.remove_superseded"
 
 // BinaryAPI defines the public interface for binary operations.
 type BinaryAPI interface {
@@ -79,6 +82,9 @@ func (op *Operation) BinaryPrune(ctx context.Context, dryRun bool, force bool) (
 				}
 				return removed, failure.ToError()
 			}
+			if removeResult.Items[0].Code == binaryRemoveSuperseded {
+				continue
+			}
 		}
 		removed = append(removed, releaseVersion)
 	}
@@ -123,24 +129,15 @@ func (op *Operation) BinaryPull(ctx context.Context, input inputs.BinaryPullInpu
 	if err != nil {
 		return nil, err
 	}
-	pair := binaryPairFromTrustedRelease(rootResult)
-	defaultBinary, err := op.Repos.Binary.GetDefault(ctx, "firecracker", architecture)
+	pair, matchesPull, err := op.reconcileMutatedRelease(ctx, rootResult.Slot, &rootResult, resolved.SetDefault)
 	if err != nil {
-		return []*model.BinaryItem{pair.Firecracker, pair.Jailer}, releaseProjectionFailure(
-			"trusted release install",
-			rootResult.Outcome,
-			err,
+		installed := binaryPairFromTrustedRelease(rootResult)
+		return []*model.BinaryItem{installed.Firecracker, installed.Jailer}, releaseProjectionFailure(
+			"trusted release install", rootResult.Outcome, err,
 		)
 	}
-	setDefault := resolved.SetDefault || defaultBinary == nil || defaultBinary.Version == normalized
-	pair.Firecracker.IsDefault = setDefault
-	pair.Jailer.IsDefault = setDefault
-	if err := op.Repos.Binary.ReplaceReleaseProjection(ctx, architecture, normalized, pair, setDefault); err != nil {
-		return []*model.BinaryItem{pair.Firecracker, pair.Jailer}, releaseProjectionFailure(
-			"trusted release install",
-			rootResult.Outcome,
-			err,
-		)
+	if !matchesPull {
+		return nil, supersededReleasePull(rootResult.Slot)
 	}
 	if op.AuditLog != nil {
 		_ = op.AuditLog.LogOperation("binary.pull", map[string]any{
@@ -172,16 +169,16 @@ func (op *Operation) BinaryRemove(ctx context.Context, input inputs.BinaryRemove
 			))
 			continue
 		}
-		rootResult, err := op.trustedReleaseClient.Remove(ctx, jailer.TrustedReleaseRemoveRequest{
-			Slot: jailer.ReleaseSlot{Version: releaseVersion, Architecture: architecture},
-		})
+		slot := jailer.ReleaseSlot{Version: releaseVersion, Architecture: architecture}
+		rootResult, err := op.trustedReleaseClient.Remove(ctx, jailer.TrustedReleaseRemoveRequest{Slot: slot})
 		if err != nil {
 			item := binaryRemoveError(releaseVersion, err)
 			item.Warnings = warnings
 			items = append(items, item)
 			continue
 		}
-		if err := op.Repos.Binary.RemoveReleaseProjection(ctx, architecture, releaseVersion); err != nil {
+		current, _, err := op.reconcileMutatedRelease(ctx, slot, nil, false)
+		if err != nil {
 			projectionErr := releaseProjectionFailure("trusted release removal", rootResult.Removed, err)
 			item := binaryRemoveError(releaseVersion, projectionErr)
 			item.Warnings = warnings
@@ -199,6 +196,11 @@ func (op *Operation) BinaryRemove(ctx context.Context, input inputs.BinaryRemove
 			status, code, message = "skipped", "binary.remove_absent", fmt.Sprintf(
 				"Release v%s was already absent",
 				releaseVersion,
+			)
+		}
+		if current != nil {
+			status, code, message = "skipped", binaryRemoveSuperseded, fmt.Sprintf(
+				"Release v%s was installed after the root removal completed", releaseVersion,
 			)
 		}
 		items = append(items, errs.OperationResult{
@@ -260,7 +262,11 @@ func (op *Operation) BinaryList(
 	onProgress event.OnProgressCallback,
 ) ([]*model.BinaryItem, []model.VersionInfo, error) {
 	if !remote {
+		if err := op.refreshKnownReleases(ctx, system.RuntimeArch()); err != nil {
+			return nil, nil, err
+		}
 		items, err := op.Services.Binary.ListAll(ctx)
+		items = slices.DeleteFunc(items, func(item *model.BinaryItem) bool { return !item.IsPresent })
 		return items, nil, err
 	}
 	emitProgress(onProgress, "listing", "running", "Fetching remote versions...")
@@ -276,10 +282,16 @@ func (op *Operation) BinaryList(
 		return nil, nil, err
 	}
 	// Mark locally cached versions
-	local, _ := op.Repos.Binary.ListAll(ctx, system.RuntimeArch())
+	if err := op.refreshKnownReleases(ctx, system.RuntimeArch()); err != nil {
+		return nil, nil, err
+	}
+	local, err := op.Repos.Binary.ListAll(ctx, system.RuntimeArch())
+	if err != nil {
+		return nil, nil, err
+	}
 	localSet := make(map[string]bool, len(local))
 	for _, l := range local {
-		localSet[l.Version] = true
+		localSet[l.Version] = localSet[l.Version] || l.IsPresent
 	}
 	for i := range versions {
 		if localSet[versions[i].Version] {
@@ -292,6 +304,9 @@ func (op *Operation) BinaryList(
 
 // BinaryGet returns binaries by identifier.
 func (op *Operation) BinaryGet(ctx context.Context, input inputs.BinaryInput) ([]*model.BinaryItem, error) {
+	if err := op.refreshKnownReleases(ctx, system.RuntimeArch()); err != nil {
+		return nil, err
+	}
 	binaries, err := input.Resolve(ctx, op.Repos.Binary, system.RuntimeArch())
 	if err != nil {
 		return nil, err
@@ -302,7 +317,7 @@ func (op *Operation) BinaryGet(ctx context.Context, input inputs.BinaryInput) ([
 // BinarySetDefault sets a binary as default.
 // Checks for ambiguous results, then delegates to BinaryController.
 func (op *Operation) BinarySetDefault(ctx context.Context, input inputs.BinaryInput) (*model.BinaryItem, error) {
-	binaries, err := input.Resolve(ctx, op.Repos.Binary, system.RuntimeArch())
+	binaries, err := op.BinaryGet(ctx, input)
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeBinaryDefaultSetFailed, fmt.Sprintf("Binary not found: %v", err), err)
 	}
@@ -311,6 +326,9 @@ func (op *Operation) BinarySetDefault(ctx context.Context, input inputs.BinaryIn
 		return nil, errs.New(errs.CodeBinaryDefaultSetFailed, "Ambiguous ID to set to default")
 	}
 	bin := binaries[0]
+	if !bin.IsPresent {
+		return nil, errs.NotFound(errs.CodeBinaryNotFound, "binary release is unavailable")
+	}
 	// Use BinaryController for the default-setting operation.
 	ctrl := binary.NewController(bin, op.Repos.Binary)
 	if err := ctrl.SetDefault(ctx); err != nil {
@@ -327,7 +345,7 @@ func (op *Operation) BinarySetDefault(ctx context.Context, input inputs.BinaryIn
 // BinaryEnsureDefault ensures a default Firecracker binary exists.
 // Uses PEP 440-compatible version sorting to pick the newest binary.
 func (op *Operation) BinaryEnsureDefault(ctx context.Context) (*model.BinaryItem, error) {
-	local, err := op.Services.Binary.ListAll(ctx)
+	local, _, err := op.BinaryList(ctx, false, nil, nil)
 	if err != nil {
 		return nil, errs.WrapMsg(
 			errs.CodeBinaryEnsureDefaultFailed,
@@ -344,7 +362,7 @@ func (op *Operation) BinaryEnsureDefault(ctx context.Context) (*model.BinaryItem
 	}
 	firecrackerBins := make([]*model.BinaryItem, 0)
 	for _, b := range local {
-		if b.Type == "firecracker" {
+		if b.Type == "firecracker" && b.IsPresent {
 			firecrackerBins = append(firecrackerBins, b)
 		}
 	}

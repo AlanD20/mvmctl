@@ -265,6 +265,9 @@ func emitProgress(onProgress event.OnProgressCallback, phase, status, msg string
 // resolveCIVersion returns the CI version from the default firecracker binary.
 // Returns error if no firecracker binary is installed or it has no CI version.
 func (op *Operation) resolveCIVersion(ctx context.Context) (string, error) {
+	if err := op.refreshKnownReleases(ctx, system.RuntimeArch()); err != nil {
+		return "", err
+	}
 	defaultFC, err := op.Repos.Binary.GetDefault(ctx, "firecracker", system.RuntimeArch())
 	if err != nil {
 		return "", errs.WrapMsg(

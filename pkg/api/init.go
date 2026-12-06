@@ -201,7 +201,7 @@ func (op *Operation) initStepBinary(
 	}
 	fcBinaries := make([]*model.BinaryItem, 0)
 	for _, b := range local {
-		if b.Type == "firecracker" || b.Type == "jailer" {
+		if b.IsPresent && (b.Type == "firecracker" || b.Type == "jailer") {
 			fcBinaries = append(fcBinaries, b)
 		}
 	}
