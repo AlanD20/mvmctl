@@ -148,7 +148,14 @@ func (cache *CacheCleanup) checkBinding(ctx context.Context) error {
 		return fmt.Errorf("cache directory %q disappeared during cleanup", cache.path)
 	}
 	defer current.Close()
-	matches, err := sameCacheEntry(cache.root, current.root)
+	matches, err := sameCacheEntry(cache.parent, current.parent)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("cache parent %q was replaced during cleanup", filepath.Dir(cache.path))
+	}
+	matches, err = sameCacheEntry(cache.root, current.root)
 	if err != nil {
 		return err
 	}
@@ -247,7 +254,7 @@ func (cache *CacheCleanup) Remove(ctx context.Context, quarantine string) error 
 			return fmt.Errorf("remove empty protected cache quarantine: %w", err)
 		}
 	}
-	return unix.Unlinkat(cache.parent, cache.name, unix.AT_REMOVEDIR)
+	return unlinkCheckedCacheEntry(ctx, cache.parent, cache.name, cache.root, unix.AT_REMOVEDIR)
 }
 
 func checkCacheQuarantine(ctx context.Context, fd int) error {
