@@ -22,10 +22,13 @@ func NewRepository(db *sqlx.DB) Repository {
 	return &sqliteRepo{db: db}
 }
 
-func (r *sqliteRepo) Get(ctx context.Context, id string) (*model.KernelItem, error) {
+func (r *sqliteRepo) Get(ctx context.Context, id string, includeDeleted ...bool) (*model.KernelItem, error) {
+	query := `SELECT * FROM kernels WHERE id = ?`
+	if len(includeDeleted) == 0 || !includeDeleted[0] {
+		query += ` AND deleted_at IS NULL`
+	}
 	var k model.KernelItem
-	err := r.db.GetContext(ctx, &k,
-		`SELECT * FROM kernels WHERE id = ? AND deleted_at IS NULL `, id)
+	err := r.db.GetContext(ctx, &k, query, id)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

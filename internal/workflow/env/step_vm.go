@@ -69,30 +69,42 @@ func (s *VMStep) Apply(
 		return fmt.Errorf("VM count must be 1")
 	}
 	input := s.input
-	for _, field := range []**string{&input.KernelID, &input.BinaryID, &input.ImageID, &input.NetworkID} {
-		if *field != nil {
-			id, err := resolveResourceReference(state, **field)
-			if err != nil {
-				return err
-			}
-			*field = &id
+	for _, resource := range []struct {
+		selector **string
+		exact    *inputs.ExactResourceID
+		kinds    []string
+	}{
+		{&input.ImageID, &input.ExactImageID, []string{"image", "image_import"}},
+		{&input.KernelID, &input.ExactKernelID, []string{"kernel"}},
+		{&input.BinaryID, &input.ExactBinaryID, []string{"binary"}},
+		{&input.NetworkID, &input.ExactNetworkID, []string{"network"}},
+	} {
+		if *resource.selector == nil {
+			continue
 		}
-	}
-	input.SSHKeys = append([]string(nil), s.input.SSHKeys...)
-	input.Volumes = append([]string(nil), s.input.Volumes...)
-	for i, ref := range input.SSHKeys {
-		id, err := resolveResourceReference(state, ref)
+		id, err := exactReference(state, **resource.selector, resource.kinds...)
 		if err != nil {
 			return err
 		}
-		input.SSHKeys[i] = id
-	}
-	for i, ref := range input.Volumes {
-		id, err := resolveResourceReference(state, ref)
-		if err != nil {
-			return err
+		if id != "" {
+			*resource.exact = id
+			*resource.selector = nil
 		}
-		input.Volumes[i] = id
+	}
+	var err error
+	input.SSHKeySelections, err = exactDependencySelections(state, input.SSHKeys, "key")
+	if err != nil {
+		return err
+	}
+	if input.SSHKeySelections != nil {
+		input.SSHKeys = nil
+	}
+	input.VolumeSelections, err = exactDependencySelections(state, input.Volumes, "volume")
+	if err != nil {
+		return err
+	}
+	if input.VolumeSelections != nil {
+		input.Volumes = nil
 	}
 	lookup := s.input.Name
 	prior := StateFromMap[VMState](saved.Output)
@@ -106,7 +118,6 @@ func (s *VMStep) Apply(
 				s.Name(),
 			)
 		}
-		lookup = prior.VMID
 	} else if selected := s.inputSpec.GetString("existing"); selected != "" {
 		lookup = selected
 	}
@@ -115,7 +126,11 @@ func (s *VMStep) Apply(
 	wasCreated := saved.Meta.WasCreated
 
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "checking if exists"})
-	existing, err := s.op.VMGet(ctx, inputs.VMInput{Identifiers: []string{lookup}})
+	selection := inputs.VMInput{Identifiers: []string{lookup}}
+	if prior != nil {
+		selection = inputs.VMInput{ExactID: inputs.ExactResourceID(prior.VMID)}
+	}
+	existing, err := s.op.VMGet(ctx, selection)
 	if err != nil && !errs.IsNotFound(err) {
 		return errs.WrapMsg(
 			errs.CodeDatabaseError,
@@ -156,8 +171,8 @@ func (s *VMStep) Apply(
 	if err != nil {
 		return err
 	}
-	if len(vms) == 0 {
-		return errs.New(errs.CodeInternal, fmt.Sprintf("vm create returned zero VMs for %q", s.input.Name))
+	if len(vms) != 1 || vms[0] == nil || vms[0].ID == "" {
+		return errs.New(errs.CodeInternal, fmt.Sprintf("vm create returned no exact VM identity for %q", s.input.Name))
 	}
 
 	vmInstance := vms[0]
@@ -209,35 +224,16 @@ func (s *VMStep) Destroy(
 	}
 	vmID := s.saved.VMID
 
-	// Check if the VM actually exists before trying to remove it.
-	existing, err := s.op.VMGet(ctx, inputs.VMInput{Identifiers: []string{vmID}})
-	if err != nil && !errs.IsNotFound(err) {
-		return errs.WrapMsg(
-			errs.CodeDatabaseError,
-			fmt.Sprintf("check vm %q for destroy: %v", vmID, err),
-			err,
-		)
-	}
-	if existing == nil {
-		// VM doesn't exist — nothing to destroy.
-		if err := write(ctx, s.StateData()); err != nil {
-			return fmt.Errorf("persist step state after destroy skip: %w", err)
-		}
-		return nil
-	}
-	if existing.ID != vmID {
-		return fmt.Errorf("%s: saved VM identity does not match resolved resource", s.Name())
-	}
-
 	result := s.op.VMRemove(ctx, inputs.VMInput{
-		Identifiers: []string{vmID},
-		Force:       true,
+		ExactID: inputs.ExactResourceID(vmID),
+		Force:   true,
 	})
-	if result.HasErrors() {
-		for _, r := range result.Errors() {
-			if r.ToError() != nil {
-				return r.ToError()
-			}
+	if result == nil || len(result.Items) != 1 {
+		return errs.New(errs.CodeInternal, "exact VM removal returned no result")
+	}
+	for _, failure := range result.Errors() {
+		if err := failure.ToError(); err != nil {
+			return err
 		}
 	}
 

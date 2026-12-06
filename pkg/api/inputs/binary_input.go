@@ -10,13 +10,17 @@ import (
 
 // BinaryInput specifies binary input.
 type BinaryInput struct {
-	Identifiers    []string `json:"identifiers,omitempty"`
-	Version        *string  `json:"version,omitempty"`
-	IncludeDeleted bool     `json:"include_deleted"`
+	ExactID        ExactResourceID `json:"-" yaml:"-"`
+	Identifiers    []string        `json:"identifiers,omitempty"`
+	Version        *string         `json:"version,omitempty"`
+	IncludeDeleted bool            `json:"include_deleted"`
 }
 
 // Validate checks that the binary input has valid identifiers.
 func (i *BinaryInput) Validate() error {
+	if i.ExactID != "" {
+		return i.ExactID.validate(len(i.Identifiers) != 0)
+	}
 	if len(i.Identifiers) == 0 {
 		return fmt.Errorf("at least one binary identifier is required")
 	}
@@ -38,6 +42,18 @@ func (i *BinaryInput) Resolve(
 ) ([]*model.BinaryItem, error) {
 	if err := i.Validate(); err != nil {
 		return nil, err
+	}
+	if i.ExactID != "" {
+		item, err := readExact(ctx, i.ExactID, func(ctx context.Context, id string) (*model.BinaryItem, error) {
+			return repo.Get(ctx, id, i.IncludeDeleted)
+		}, errs.CodeBinaryNotFound)
+		if err != nil {
+			return nil, err
+		}
+		if item.Architecture != architecture {
+			return nil, errs.NotFound(errs.CodeBinaryNotFound, string(i.ExactID))
+		}
+		return []*model.BinaryItem{item}, nil
 	}
 	resolver := binary.NewResolver(repo, architecture)
 	result := resolver.ResolveMany(ctx, i.Identifiers, i.IncludeDeleted)

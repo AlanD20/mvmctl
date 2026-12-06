@@ -18,6 +18,12 @@ func NewKeyRepo() *KeyRepo {
 	return &KeyRepo{keys: make(map[string]*model.SSHKeyItem)}
 }
 
+func (r *KeyRepo) Get(_ context.Context, id string) (*model.SSHKeyItem, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.keys[id], nil
+}
+
 func (r *KeyRepo) GetByName(_ context.Context, name string) (*model.SSHKeyItem, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

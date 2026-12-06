@@ -37,6 +37,7 @@ type KernelAPI interface {
 		onProgress event.OnProgressCallback,
 	) ([]*model.KernelItem, []model.VersionInfo, error)
 	KernelGet(ctx context.Context, identifier string) (*model.KernelItem, error)
+	KernelGetExact(ctx context.Context, id inputs.ExactResourceID) (*model.KernelItem, error)
 	KernelInspect(ctx context.Context, identifier string) (*results.KernelInspect, error)
 	KernelSetDefault(ctx context.Context, identifier string) error
 }
@@ -449,6 +450,16 @@ func (op *Operation) KernelGet(ctx context.Context, identifier string) (*model.K
 		return nil, fmt.Errorf("expected exactly one kernel, got %d", len(kernels))
 	}
 	return kernels[0], nil
+}
+
+// KernelGetExact looks up a saved kernel by repository equality.
+func (op *Operation) KernelGetExact(ctx context.Context, id inputs.ExactResourceID) (*model.KernelItem, error) {
+	input := inputs.KernelInput{ExactID: id}
+	items, err := input.Resolve(ctx, op.Repos.Kernel)
+	if err != nil {
+		return nil, err
+	}
+	return items[0], nil
 }
 
 // KernelInspect returns detailed kernel information.

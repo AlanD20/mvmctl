@@ -683,7 +683,7 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 		return &errs.BatchResult{
 			Items: []errs.OperationResult{
 				{Status: "error", Code: string(errs.CodeVMNotFound),
-					Message: fmt.Sprintf("No VMs found matching the given identifiers: %v", err)},
+					Message: fmt.Sprintf("No VMs found matching the given identifiers: %v", err), Exception: err},
 			},
 		}
 	}
@@ -809,12 +809,7 @@ func (op *Operation) VMList(ctx context.Context, statuses ...string) ([]*model.V
 
 // VMGet returns a single VM by identifier with enriched relations.
 func (op *Operation) VMGet(ctx context.Context, input inputs.VMInput) (*model.VMItem, error) {
-	if len(input.Identifiers) != 1 {
-		return nil, fmt.Errorf("expected exactly one VM identifier")
-	}
-	// Use the full resolution pipeline (name, IP, MAC, ID prefix)
-	vmResolver := vm.NewResolver(op.Repos.VM)
-	vm, err := vmResolver.Resolve(ctx, input.Identifiers[0])
+	vm, err := input.ResolveOne(ctx, op.Repos.VM)
 	if err != nil {
 		return nil, err
 	}

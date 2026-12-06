@@ -8,7 +8,7 @@ import (
 
 type Repository interface {
 	// Get returns a kernel by its full 64-char ID, or nil if not found.
-	Get(ctx context.Context, id string) (*model.KernelItem, error)
+	Get(ctx context.Context, id string, includeDeleted ...bool) (*model.KernelItem, error)
 	// FindByPrefix returns all kernels whose ID starts with prefix.
 	FindByPrefix(ctx context.Context, prefix string, includeDeleted ...bool) ([]*model.KernelItem, error)
 	// Count returns total count of all non-deleted kernels.

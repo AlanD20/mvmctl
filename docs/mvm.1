@@ -104,6 +104,9 @@ Request rollback of successfully created VMs if batch creation fails. Cleanup fa
 .TP
 .BR vm\ rm
 Stop and remove VMs by selector.
+Use \fB\-\-exact-id\fR to remove one VM by its full 32-character ID.
+Add \fB\-\-force\fR to reconcile that exact VM if creation stopped before
+its local record was written.
 .TP
 .BR vm\ ls
 List running and stopped VMs.

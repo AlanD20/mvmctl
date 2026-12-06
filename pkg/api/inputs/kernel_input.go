@@ -12,13 +12,17 @@ import (
 
 // KernelInput is the raw input for identifying existing kernels.
 type KernelInput struct {
-	Identifiers    []string `json:"identifiers"`
-	Force          bool     `json:"force"`
-	IncludeDeleted bool     `json:"include_deleted"`
+	ExactID        ExactResourceID `json:"-" yaml:"-"`
+	Identifiers    []string        `json:"identifiers"`
+	Force          bool            `json:"force"`
+	IncludeDeleted bool            `json:"include_deleted"`
 }
 
 // Validate checks that the kernel input has valid identifiers.
 func (i *KernelInput) Validate() error {
+	if i.ExactID != "" {
+		return i.ExactID.validate(len(i.Identifiers) != 0)
+	}
 	if len(i.Identifiers) == 0 {
 		return fmt.Errorf("at least one kernel identifier is required")
 	}
@@ -39,6 +43,15 @@ func (i *KernelInput) Validate() error {
 func (i *KernelInput) Resolve(ctx context.Context, repo kernel.Repository) ([]*model.KernelItem, error) {
 	if err := i.Validate(); err != nil {
 		return nil, err
+	}
+	if i.ExactID != "" {
+		item, err := readExact(ctx, i.ExactID, func(ctx context.Context, id string) (*model.KernelItem, error) {
+			return repo.Get(ctx, id, i.IncludeDeleted)
+		}, errs.CodeKernelNotFound)
+		if err != nil {
+			return nil, err
+		}
+		return []*model.KernelItem{item}, nil
 	}
 	resolver := kernel.NewResolver(repo)
 	result := resolver.ResolveMany(ctx, i.Identifiers, i.IncludeDeleted)

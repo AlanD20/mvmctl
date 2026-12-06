@@ -68,7 +68,6 @@ func (s *ImageStep) Apply(
 				s.Name(),
 			)
 		}
-		lookup = prior.ImageID
 	} else if selected := s.inputSpec.GetString("existing"); selected != "" {
 		lookup = selected
 	}
@@ -76,7 +75,11 @@ func (s *ImageStep) Apply(
 	wasCreated := saved.Meta.WasCreated
 
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "checking if exists"})
-	existing, err := s.op.ImageGet(ctx, inputs.ImageInput{Identifiers: []string{lookup}})
+	selection := inputs.ImageInput{Identifiers: []string{lookup}}
+	if prior != nil {
+		selection = inputs.ImageInput{ExactID: inputs.ExactResourceID(prior.ImageID)}
+	}
+	existing, err := s.op.ImageGet(ctx, selection)
 	if err != nil && !errs.IsNotFound(err) {
 		return errs.WrapMsg(
 			errs.CodeDatabaseError,

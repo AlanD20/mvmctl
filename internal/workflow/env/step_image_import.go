@@ -64,7 +64,7 @@ func (s *ImageImportStep) Apply(
 		if saved.Meta.SpecHash != s.specHash {
 			return fmt.Errorf("%s: declaration changed; destroy saved state before changing the declaration", s.Name())
 		}
-		item, err := s.op.ImageGet(ctx, inputs.ImageInput{Identifiers: []string{prior.ImageID}})
+		item, err := s.op.ImageGet(ctx, inputs.ImageInput{ExactID: inputs.ExactResourceID(prior.ImageID)})
 		if err != nil {
 			return err
 		}
@@ -82,10 +82,11 @@ func (s *ImageImportStep) Apply(
 	input := s.input
 	var err error
 	if strings.HasPrefix(input.Source, "@vm:") {
-		input.Source, err = resolveResourceReference(state, input.Source)
+		input.ExactSourceVMID, err = exactReference(state, input.Source, "vm")
 		if err != nil {
 			return err
 		}
+		input.Source = ""
 	}
 	result, err := s.op.ImageImportWithResult(ctx, input, stepProgress)
 	if result == nil || result.Image == nil || result.Image.ID == "" {

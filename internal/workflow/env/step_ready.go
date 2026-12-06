@@ -60,9 +60,12 @@ func (s *ReadyStep) Apply(ctx context.Context, state *workflow.SharedState, _ mo
 	write workflow.StateWriter, onProgress event.OnProgressCallback) error {
 	input := s.input
 	var err error
-	input.Identifier, err = resolveResourceReference(state, input.Identifier)
+	input.ExactVMID, err = exactReference(state, input.Identifier, "vm")
 	if err != nil {
 		return err
+	}
+	if input.ExactVMID != "" {
+		input.Identifier = ""
 	}
 	if err := input.Validate(); err != nil {
 		return err
@@ -111,7 +114,11 @@ func (s *ReadyStep) Apply(ctx context.Context, state *workflow.SharedState, _ mo
 		case <-timer.C:
 		}
 	}
-	s.saved = &ReadyState{Target: input.Identifier, Command: input.Command}
+	target := input.Identifier
+	if input.ExactVMID != "" {
+		target = string(input.ExactVMID)
+	}
+	s.saved = &ReadyState{Target: target, Command: input.Command}
 	s.meta = model.ResourceMeta{SpecHash: s.specHash}
 	state.Set(s.Name(), s.saved)
 	if err := write(ctx, s.StateData()); err != nil {

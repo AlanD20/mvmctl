@@ -38,10 +38,17 @@ func (op *Operation) CPCopy(
 		return nil, err
 	}
 	// -- Audit log.
+	sources, dest := strings.Join(input.Sources, ", "), input.Dest
+	if input.ExactSource != nil {
+		sources = fmt.Sprintf("%s:%s", input.ExactSource.VMID, input.ExactSource.Path)
+	}
+	if input.ExactDest != nil {
+		dest = fmt.Sprintf("%s:%s", input.ExactDest.VMID, input.ExactDest.Path)
+	}
 	op.AuditLog.LogOperation("cp.copy", map[string]any{
 		"direction": resolved.Direction,
-		"sources":   strings.Join(input.Sources, ", "),
-		"dest":      input.Dest,
+		"sources":   sources,
+		"dest":      dest,
 		"force":     input.Force,
 	}, "")
 	// Read vsock probe timeout from config.

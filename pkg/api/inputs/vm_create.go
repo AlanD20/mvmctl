@@ -29,7 +29,13 @@ import (
 
 // VMCreateInput specifies v m create input.
 type VMCreateInput struct {
-	Labels model.VMLabels `json:"labels,omitempty" yaml:"labels,omitempty"`
+	ExactImageID     ExactResourceID         `json:"-" yaml:"-"`
+	ExactKernelID    ExactResourceID         `json:"-" yaml:"-"`
+	ExactBinaryID    ExactResourceID         `json:"-" yaml:"-"`
+	ExactNetworkID   ExactResourceID         `json:"-" yaml:"-"`
+	SSHKeySelections []VMDependencySelection `json:"-" yaml:"-"`
+	VolumeSelections []VMDependencySelection `json:"-" yaml:"-"`
+	Labels           model.VMLabels          `json:"labels,omitempty" yaml:"labels,omitempty"`
 	// Required fields (no defaults)
 	Name    string   `json:"name"               yaml:"name"`
 	SSHKeys []string `json:"ssh_keys,omitempty" yaml:"ssh_keys,omitempty"`
@@ -69,6 +75,12 @@ type VMCreateInput struct {
 	Volumes               []string `json:"volumes,omitempty"                  yaml:"volumes,omitempty"`
 	VsockPort             *int     `json:"vsock_port,omitempty"               yaml:"vsock_port,omitempty"`
 	Writeback             *bool    `json:"writeback,omitempty"                yaml:"writeback,omitempty"`
+}
+
+// VMDependencySelection preserves the order of mixed literal and exact dependency lists.
+type VMDependencySelection struct {
+	Selector string
+	ExactID  ExactResourceID
 }
 
 // ResolvedVMCreateInput is the immutable output of VMCreateRequest.Resolve().
@@ -141,13 +153,13 @@ type VMCreateRequest struct {
 	cfg    *config.Service
 	vmRepo vm.Repository
 	// Resolvers (created in constructor)
-	imageResolver   *image.Resolver
-	kernelResolver  *kernel.Resolver
-	networkResolver *network.Resolver
-	binaryResolver  *binary.Resolver
-	keyResolver     *key.Resolver
-	volumeRepo      volume.Repository
-	leaseRepo       network.LeaseRepository
+	imageRepo   image.Repository
+	kernelRepo  kernel.Repository
+	networkRepo network.Repository
+	binaryRepo  binary.Repository
+	keyRepo     key.Repository
+	volumeRepo  volume.Repository
+	leaseRepo   network.LeaseRepository
 }
 
 // NewVMCreateRequest creates a new VMCreateRequest with its own sub-resolvers.
@@ -165,18 +177,18 @@ func NewVMCreateRequest(
 	leaseRepo network.LeaseRepository,
 ) *VMCreateRequest {
 	return &VMCreateRequest{
-		input:           input,
-		vmID:            vmID,
-		vmDir:           vmDir,
-		cfg:             cfg,
-		vmRepo:          vmRepo,
-		imageResolver:   image.NewResolver(imageRepo),
-		kernelResolver:  kernel.NewResolver(kernelRepo),
-		networkResolver: network.NewResolver(networkRepo),
-		binaryResolver:  binary.NewResolver(binaryRepo, system.RuntimeArch()),
-		keyResolver:     key.NewResolver(keyRepo),
-		volumeRepo:      volumeRepo,
-		leaseRepo:       leaseRepo,
+		input:       input,
+		vmID:        vmID,
+		vmDir:       vmDir,
+		cfg:         cfg,
+		vmRepo:      vmRepo,
+		imageRepo:   imageRepo,
+		kernelRepo:  kernelRepo,
+		networkRepo: networkRepo,
+		binaryRepo:  binaryRepo,
+		keyRepo:     keyRepo,
+		volumeRepo:  volumeRepo,
+		leaseRepo:   leaseRepo,
 	}
 }
 
@@ -197,12 +209,19 @@ func (r *VMCreateRequest) CloneVMInput(
 
 // resolveImage resolves the image from a selector or gets the default.
 func (r *VMCreateRequest) resolveImage(ctx context.Context, input *VMCreateInput) (*model.ImageItem, error) {
+	if input.ExactImageID != "" {
+		item, err := readExact(ctx, input.ExactImageID, r.imageRepo.Get, errs.CodeVMImageNotFound)
+		if item != nil && (item.DeletedAt != nil) {
+			return nil, errs.NotFound(errs.CodeVMImageNotFound, string(input.ExactImageID))
+		}
+		return item, err
+	}
 	var img *model.ImageItem
 	var err error
 	if input.ImageID == nil {
-		img, err = r.imageResolver.GetDefault(ctx)
+		img, err = image.NewResolver(r.imageRepo).GetDefault(ctx)
 	} else {
-		img, err = r.imageResolver.Resolve(ctx, *input.ImageID)
+		img, err = image.NewResolver(r.imageRepo).Resolve(ctx, *input.ImageID)
 	}
 	if err != nil {
 		return nil, errs.NotFound(errs.CodeVMImageNotFound, err.Error())
@@ -219,12 +238,17 @@ func (r *VMCreateRequest) resolveImage(ctx context.Context, input *VMCreateInput
 
 // resolveKernel resolves the kernel from a selector or gets the default.
 func (r *VMCreateRequest) resolveKernel(ctx context.Context, input *VMCreateInput) (*model.KernelItem, error) {
+	if input.ExactKernelID != "" {
+		return readExact(ctx, input.ExactKernelID, func(ctx context.Context, id string) (*model.KernelItem, error) {
+			return r.kernelRepo.Get(ctx, id)
+		}, errs.CodeVMKernelNotFound)
+	}
 	var krnl *model.KernelItem
 	var err error
 	if input.KernelID == nil {
-		krnl, err = r.kernelResolver.GetDefault(ctx)
+		krnl, err = kernel.NewResolver(r.kernelRepo).GetDefault(ctx)
 	} else {
-		krnl, err = r.kernelResolver.Resolve(ctx, *input.KernelID)
+		krnl, err = kernel.NewResolver(r.kernelRepo).Resolve(ctx, *input.KernelID)
 	}
 	if err != nil {
 		return nil, errs.NotFound(errs.CodeVMKernelNotFound, err.Error())
@@ -242,12 +266,17 @@ func (r *VMCreateRequest) resolveKernel(ctx context.Context, input *VMCreateInpu
 
 // resolveNetwork resolves the network from a selector or gets the default.
 func (r *VMCreateRequest) resolveNetwork(ctx context.Context, input *VMCreateInput) (*model.NetworkItem, error) {
+	if input.ExactNetworkID != "" {
+		return readExact(ctx, input.ExactNetworkID, func(ctx context.Context, id string) (*model.NetworkItem, error) {
+			return r.networkRepo.Get(ctx, id)
+		}, errs.CodeVMNetworkNotFound)
+	}
 	var netw *model.NetworkItem
 	var err error
 	if input.NetworkID == nil {
-		netw, err = r.networkResolver.GetDefault(ctx)
+		netw, err = network.NewResolver(r.networkRepo).GetDefault(ctx)
 	} else {
-		netw, err = r.networkResolver.Resolve(ctx, *input.NetworkID)
+		netw, err = network.NewResolver(r.networkRepo).Resolve(ctx, *input.NetworkID)
 	}
 	if err != nil {
 		return nil, errs.NotFound(errs.CodeVMNetworkNotFound, err.Error())
@@ -264,15 +293,29 @@ func (r *VMCreateRequest) resolveNetwork(ctx context.Context, input *VMCreateInp
 
 // resolveBinary resolves the firecracker binary by ID or gets default.
 func (r *VMCreateRequest) resolveBinary(ctx context.Context, input *VMCreateInput) (*model.BinaryItem, error) {
+	if input.ExactBinaryID != "" {
+		item, err := readExact(
+			ctx,
+			input.ExactBinaryID,
+			func(ctx context.Context, id string) (*model.BinaryItem, error) {
+				return r.binaryRepo.Get(ctx, id)
+			},
+			errs.CodeVMBinaryNotFound,
+		)
+		if item != nil && (item.Architecture != system.RuntimeArch()) {
+			return nil, errs.NotFound(errs.CodeVMBinaryNotFound, string(input.ExactBinaryID))
+		}
+		return item, err
+	}
 	var fcBinary *model.BinaryItem
 	if input.BinaryID != nil && *input.BinaryID != "" {
-		res, err := r.binaryResolver.Resolve(ctx, *input.BinaryID)
+		res, err := binary.NewResolver(r.binaryRepo, system.RuntimeArch()).Resolve(ctx, *input.BinaryID)
 		if err != nil {
 			return nil, errs.NotFound(errs.CodeVMBinaryNotFound, err.Error())
 		}
 		fcBinary = res
 	} else {
-		defaultBin, err := r.binaryResolver.GetDefault(ctx, "firecracker")
+		defaultBin, err := binary.NewResolver(r.binaryRepo, system.RuntimeArch()).GetDefault(ctx, "firecracker")
 		if err != nil {
 			return nil, errs.New(errs.CodeDatabaseError, fmt.Sprintf("Failed to get default binary: %s", err.Error()))
 		}
@@ -289,14 +332,17 @@ func (r *VMCreateRequest) resolveBinary(ctx context.Context, input *VMCreateInpu
 
 // resolveSSHKeys resolves SSH key names to key items.
 func (r *VMCreateRequest) resolveSSHKeys(ctx context.Context, input *VMCreateInput) ([]*model.SSHKeyItem, error) {
+	if len(input.SSHKeySelections) != 0 {
+		return r.resolveSelectedSSHKeys(ctx, input.SSHKeySelections)
+	}
 	if len(input.SSHKeys) == 0 {
-		defaults, err := r.keyResolver.GetDefaults(ctx)
+		defaults, err := key.NewResolver(r.keyRepo).GetDefaults(ctx)
 		if err != nil {
 			return nil, errs.New(errs.CodeDatabaseError, fmt.Sprintf("Failed to get default SSH keys: %s", err.Error()))
 		}
 		return defaults, nil
 	}
-	result, err := r.keyResolver.ResolveMany(ctx, input.SSHKeys)
+	result, err := key.NewResolver(r.keyRepo).ResolveMany(ctx, input.SSHKeys)
 	if err != nil {
 		return nil, errs.NotFound(errs.CodeVMSSHKeyNotFound, err.Error())
 	}
@@ -306,8 +352,63 @@ func (r *VMCreateRequest) resolveSSHKeys(ctx context.Context, input *VMCreateInp
 	return result.Items, nil
 }
 
+// resolveSelectedSSHKeys preserves the partial-match behavior for literal keys.
+func (r *VMCreateRequest) resolveSelectedSSHKeys(
+	ctx context.Context, selections []VMDependencySelection,
+) ([]*model.SSHKeyItem, error) {
+	resolver := key.NewResolver(r.keyRepo)
+	keys := make([]*model.SSHKeyItem, 0, len(selections))
+	seen := make(map[string]bool, len(selections))
+	var missing error
+	for _, selection := range selections {
+		var item *model.SSHKeyItem
+		var err error
+		if selection.ExactID != "" {
+			item, err = readExact(ctx, selection.ExactID, r.keyRepo.Get, errs.CodeVMSSHKeyNotFound)
+		} else {
+			item, err = resolver.Resolve(ctx, selection.Selector)
+		}
+		if err != nil {
+			if selection.ExactID != "" || !errs.IsNotFound(err) {
+				return nil, errs.Wrap(errs.CodeVMSSHKeyNotFound, err)
+			}
+			if missing == nil {
+				missing = err
+			}
+			continue
+		}
+		if !seen[item.ID] {
+			seen[item.ID] = true
+			keys = append(keys, item)
+		}
+	}
+	if len(keys) == 0 && missing != nil {
+		return nil, errs.NotFound(errs.CodeVMSSHKeyNotFound, missing.Error())
+	}
+	return keys, nil
+}
+
 // resolveVolumes resolves volume names to VolumeItems.
 func (r *VMCreateRequest) resolveVolumes(ctx context.Context, input *VMCreateInput) ([]*model.VolumeItem, error) {
+	if len(input.VolumeSelections) != 0 {
+		volumes := make([]*model.VolumeItem, 0, len(input.VolumeSelections))
+		seen := make(map[string]bool, len(input.VolumeSelections))
+		for _, selection := range input.VolumeSelections {
+			volumeInput := VolumeInput{ExactID: selection.ExactID}
+			if selection.ExactID == "" {
+				volumeInput.Identifiers = []string{selection.Selector}
+			}
+			items, err := volumeInput.ResolveRaw(ctx, r.volumeRepo)
+			if err != nil {
+				return nil, err
+			}
+			if item := items[0]; !seen[item.ID] {
+				seen[item.ID] = true
+				volumes = append(volumes, item)
+			}
+		}
+		return volumes, nil
+	}
 	if len(input.Volumes) == 0 {
 		return nil, nil
 	}
@@ -355,6 +456,30 @@ func parseVMMemory(value string) (int, error) {
 
 // Validate rejects conflicting raw create choices without resolving dependencies.
 func (input VMCreateInput) Validate() error {
+	for _, selection := range []struct {
+		exact       ExactResourceID
+		hasSelector bool
+	}{
+		{input.ExactImageID, input.ImageID != nil},
+		{input.ExactKernelID, input.KernelID != nil},
+		{input.ExactBinaryID, input.BinaryID != nil},
+		{input.ExactNetworkID, input.NetworkID != nil},
+	} {
+		if err := selection.exact.validate(selection.hasSelector); err != nil {
+			return err
+		}
+	}
+	if len(input.SSHKeySelections) != 0 && len(input.SSHKeys) != 0 ||
+		len(input.VolumeSelections) != 0 && len(input.Volumes) != 0 {
+		return errs.New(errs.CodeValidationFailed, "provide either literal dependency lists or typed selections")
+	}
+	for _, selections := range [][]VMDependencySelection{input.SSHKeySelections, input.VolumeSelections} {
+		for _, selection := range selections {
+			if err := selection.ExactID.validate(selection.Selector != ""); err != nil {
+				return err
+			}
+		}
+	}
 	if err := input.Labels.Validate(); err != nil {
 		return err
 	}
@@ -411,7 +536,8 @@ func (input VMCreateInput) Validate() error {
 	if !input.NoNetwork {
 		return nil
 	}
-	if input.NetworkID != nil || input.RequestedGuestIP != nil || input.RequestedGuestMAC != nil {
+	if input.NetworkID != nil || input.ExactNetworkID != "" ||
+		input.RequestedGuestIP != nil || input.RequestedGuestMAC != nil {
 		return errs.New(errs.CodeValidationFailed,
 			"--no-network cannot be combined with --network, --ip, or --mac")
 	}
@@ -728,8 +854,14 @@ func validateVMResolvedMachine(vcpuCount, memoryMiB int) error {
 		)
 	}
 	if !validVMGuestMemory(memoryMiB) {
-		return errs.New(errs.CodeVMCreateFailed,
-			fmt.Sprintf("Invalid mem_size_mib=%d: must be between %d and %d", memoryMiB, infra.MemMinMB, infra.MemMaxMB),
+		return errs.New(
+			errs.CodeVMCreateFailed,
+			fmt.Sprintf(
+				"Invalid mem_size_mib=%d: must be between %d and %d",
+				memoryMiB,
+				infra.MemMinMB,
+				infra.MemMaxMB,
+			),
 			errs.WithClass(errs.ClassValidation),
 		)
 	}
@@ -797,6 +929,8 @@ func (r *VMCreateRequest) ensureValidate(ctx context.Context, result *ResolvedVM
 		imageRef := "<default>"
 		if r.input.ImageID != nil {
 			imageRef = *r.input.ImageID
+		} else if r.input.ExactImageID != "" {
+			imageRef = string(r.input.ExactImageID)
 		}
 		return errs.New(
 			errs.CodeVMCreateFailed,

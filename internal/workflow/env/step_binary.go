@@ -65,13 +65,13 @@ func (s *BinaryStep) Apply(
 		if saved.Meta.SpecHash != s.specHash {
 			return fmt.Errorf("%s: declaration changed; destroy saved state before changing the declaration", s.Name())
 		}
-		items, err := s.op.BinaryGet(ctx, inputs.BinaryInput{Identifiers: []string{prior.BinaryID}})
+		items, err := s.op.BinaryGet(ctx, inputs.BinaryInput{ExactID: inputs.ExactResourceID(prior.BinaryID)})
 		if err != nil {
 			return err
 		}
 		found := false
 		for _, item := range items {
-			if item.ID == prior.BinaryID {
+			if item != nil && item.ID == prior.BinaryID {
 				found = true
 			}
 		}
@@ -98,7 +98,7 @@ func (s *BinaryStep) Apply(
 	var existing *model.BinaryItem
 	if getErr == nil {
 		for _, b := range existingBinaries {
-			if b.Version == s.input.Version {
+			if b != nil && b.Version == s.input.Version {
 				existing = b
 				break
 			}
@@ -127,7 +127,7 @@ func (s *BinaryStep) Apply(
 	if err != nil {
 		return err
 	}
-	if len(binaries) == 0 {
+	if len(binaries) == 0 || binaries[0] == nil || binaries[0].ID == "" {
 		return errs.New(errs.CodeInternal, fmt.Sprintf("binary pull returned no items for %q", s.input.Type))
 	}
 

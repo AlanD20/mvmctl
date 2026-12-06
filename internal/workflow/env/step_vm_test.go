@@ -611,10 +611,6 @@ func TestVMStep_Apply_DependencyResolution(t *testing.T) {
 	err = step.Apply(context.Background(), state, model.ResourceState{}, writer, noopProgress)
 	require.NoError(t, err)
 
-	require.NotNil(t, createdInput.NetworkID)
-	require.NotNil(t, createdInput.ImageID)
-	require.NotNil(t, createdInput.KernelID)
-	require.NotNil(t, createdInput.BinaryID)
 	wantRefs := map[string]string{
 		"network": "net-resolved-123",
 		"image":   "img-resolved-789",
@@ -622,16 +618,17 @@ func TestVMStep_Apply_DependencyResolution(t *testing.T) {
 		"binary":  "bin-resolved-def",
 	}
 	gotRefs := map[string]string{
-		"network": *createdInput.NetworkID,
-		"image":   *createdInput.ImageID,
-		"kernel":  *createdInput.KernelID,
-		"binary":  *createdInput.BinaryID,
+		"network": string(createdInput.ExactNetworkID),
+		"image":   string(createdInput.ExactImageID),
+		"kernel":  string(createdInput.ExactKernelID),
+		"binary":  string(createdInput.ExactBinaryID),
 	}
 	if diff := cmp.Diff(wantRefs, gotRefs); diff != "" {
 		t.Errorf("VMCreate references mismatch (-want +got):\n%s", diff)
 	}
 	assert.Equal(t, "test-vm", createdInput.Name)
-	if diff := cmp.Diff([]string{"key-resolved-456"}, createdInput.SSHKeys); diff != "" {
+	wantKeys := []inputs.VMDependencySelection{{ExactID: "key-resolved-456"}}
+	if diff := cmp.Diff(wantKeys, createdInput.SSHKeySelections); diff != "" {
 		t.Errorf("VMCreate SSH keys mismatch (-want +got):\n%s", diff)
 	}
 

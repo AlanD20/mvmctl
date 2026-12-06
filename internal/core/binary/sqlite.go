@@ -23,10 +23,13 @@ func NewRepository(db *sqlx.DB) Repository {
 	return &sqliteRepo{db: db}
 }
 
-func (r *sqliteRepo) Get(ctx context.Context, id string) (*model.BinaryItem, error) {
+func (r *sqliteRepo) Get(ctx context.Context, id string, includeDeleted ...bool) (*model.BinaryItem, error) {
+	query := `SELECT * FROM binaries WHERE id = ?`
+	if len(includeDeleted) == 0 || !includeDeleted[0] {
+		query += ` AND deleted_at IS NULL`
+	}
 	var b model.BinaryItem
-	err := r.db.GetContext(ctx, &b,
-		`SELECT * FROM binaries WHERE id = ? AND deleted_at IS NULL `, id)
+	err := r.db.GetContext(ctx, &b, query, id)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

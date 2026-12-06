@@ -22,7 +22,7 @@ import (
 )
 
 func networklessResolveFixture(
-	t *testing.T, input inputs.VMCreateInput, protectedBinary bool,
+	t *testing.T, input inputs.VMCreateInput, protectedBinary bool, keys ...*model.SSHKeyItem,
 ) (*inputs.VMCreateRequest, *testutil.ConfigRepo) {
 	t.Helper()
 	dir := t.TempDir()
@@ -53,13 +53,17 @@ func networklessResolveFixture(
 		ID: "binary", Type: "firecracker", Architecture: system.RuntimeArch(),
 		Path: binaryPath, IsDefault: true, IsPresent: true,
 	}))
+	keyRepo := testutil.NewKeyRepo()
+	for _, key := range keys {
+		require.NoError(t, keyRepo.Upsert(t.Context(), key))
+	}
 	configRepo := testutil.NewConfigRepo()
 	request := inputs.NewVMCreateRequest(
 		strings.Repeat("a", 32), filepath.Join(dir, "vms", strings.Repeat("a", 32)),
 		input,
 		config.NewService(configRepo, config.NewConstraintRegistry()),
 		testutil.NewVMRepo(), testutil.NewNetworkRepo(), imageRepo, kernelRepo, binaryRepo,
-		testutil.NewKeyRepo(), testutil.NewVolumeRepo(), testutil.NewLeaseRepo(),
+		keyRepo, testutil.NewVolumeRepo(), testutil.NewLeaseRepo(),
 	)
 	return request, configRepo
 }
@@ -167,4 +171,31 @@ func TestVMCreateRejectsInvalidEffectiveResourceSettings(t *testing.T) {
 			require.Nil(t, resolved)
 		})
 	}
+}
+
+// A resolvable literal key cannot mask a missing explicit dependency.
+func TestVMCreateResolveExactKeyAmongLiteralKeys(t *testing.T) {
+	input := inputs.VMCreateInput{
+		Name: "offline-qa", NoNetwork: true,
+		SSHKeySelections: []inputs.VMDependencySelection{
+			{Selector: "literal-key"},
+			{ExactID: "selected-id"},
+			{Selector: "selected-key"},
+		},
+	}
+	literal := &model.SSHKeyItem{ID: "literal-id", Name: "literal-key"}
+	collision := &model.SSHKeyItem{ID: "other-id", Name: "selected-id"}
+	request, _ := networklessResolveFixture(t, input, false, literal, collision)
+	missing, err := request.Resolve(t.Context())
+	require.Error(t, err)
+	assert.Nil(t, missing)
+	assert.Equal(t, errs.CodeVMSSHKeyNotFound, errs.AsDomainError(err).Code)
+
+	selected := &model.SSHKeyItem{ID: "selected-id", Name: "selected-key"}
+	request, _ = networklessResolveFixture(t, input, false, literal, collision, selected)
+	resolved, err := request.Resolve(t.Context())
+	require.NoError(t, err)
+	require.Len(t, resolved.SSHKeys, 2)
+	assert.Equal(t, "literal-id", resolved.SSHKeys[0].ID)
+	assert.Equal(t, "selected-id", resolved.SSHKeys[1].ID)
 }

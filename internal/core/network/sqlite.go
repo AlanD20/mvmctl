@@ -22,10 +22,13 @@ func NewRepository(db *sqlx.DB) Repository {
 	return &sqliteRepo{db: db}
 }
 
-func (r *sqliteRepo) Get(ctx context.Context, id string) (*model.NetworkItem, error) {
+func (r *sqliteRepo) Get(ctx context.Context, id string, includeDeleted ...bool) (*model.NetworkItem, error) {
+	query := `SELECT * FROM networks WHERE id = ?`
+	if len(includeDeleted) == 0 || !includeDeleted[0] {
+		query += ` AND deleted_at IS NULL`
+	}
 	var n model.NetworkItem
-	err := r.db.GetContext(ctx, &n,
-		`SELECT * FROM networks WHERE id = ? AND deleted_at IS NULL`, id)
+	err := r.db.GetContext(ctx, &n, query, id)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

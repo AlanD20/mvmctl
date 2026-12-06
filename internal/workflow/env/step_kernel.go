@@ -68,7 +68,6 @@ func (s *KernelStep) Apply(
 				s.Name(),
 			)
 		}
-		lookup = prior.KernelID
 	} else if selected := s.inputSpec.GetString("existing"); selected != "" {
 		lookup = selected
 	}
@@ -76,7 +75,13 @@ func (s *KernelStep) Apply(
 	wasCreated := saved.Meta.WasCreated
 
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "checking if exists"})
-	existing, err := s.op.KernelGet(ctx, lookup)
+	var existing *model.KernelItem
+	var err error
+	if prior != nil {
+		existing, err = s.op.KernelGetExact(ctx, inputs.ExactResourceID(prior.KernelID))
+	} else {
+		existing, err = s.op.KernelGet(ctx, lookup)
+	}
 	if err != nil && !errs.IsNotFound(err) {
 		return errs.WrapMsg(
 			errs.CodeDatabaseError,

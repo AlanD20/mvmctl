@@ -18,6 +18,7 @@ type MockKernelAPI struct {
 	KernelRemoveFunc     func(ctx context.Context, input inputs.KernelInput) *errs.BatchResult
 	KernelListFunc       func(ctx context.Context, remote bool, noCache bool, onProgress event.OnProgressCallback) ([]*model.KernelItem, []model.VersionInfo, error)
 	KernelGetFunc        func(ctx context.Context, identifier string) (*model.KernelItem, error)
+	KernelGetExactFunc   func(ctx context.Context, id inputs.ExactResourceID) (*model.KernelItem, error)
 	KernelInspectFunc    func(ctx context.Context, identifier string) (*results.KernelInspect, error)
 	KernelSetDefaultFunc func(ctx context.Context, identifier string) error
 }
@@ -69,6 +70,13 @@ func (m *MockKernelAPI) KernelList(
 func (m *MockKernelAPI) KernelGet(ctx context.Context, identifier string) (*model.KernelItem, error) {
 	if m.KernelGetFunc != nil {
 		return m.KernelGetFunc(ctx, identifier)
+	}
+	return nil, nil
+}
+
+func (m *MockKernelAPI) KernelGetExact(ctx context.Context, id inputs.ExactResourceID) (*model.KernelItem, error) {
+	if m.KernelGetExactFunc != nil {
+		return m.KernelGetExactFunc(ctx, id)
 	}
 	return nil, nil
 }

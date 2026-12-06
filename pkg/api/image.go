@@ -658,16 +658,23 @@ func (op *Operation) ImageRemove(ctx context.Context, input inputs.ImageInput, f
 	results := make([]errs.OperationResult, 0)
 	images, err := input.Resolve(ctx, op.Repos.Image)
 	if err != nil {
-		return &errs.BatchResult{
-			Items: []errs.OperationResult{
-				{
-					Status:    "error",
-					Code:      string(errs.CodeImageNotFound),
-					Message:   fmt.Sprintf("Resolution failed: %v", err),
-					Exception: err,
-				},
-			},
+		domain := errs.AsDomainError(err)
+		if input.ExactID != "" && force && domain != nil && domain.Code == errs.CodeImageNotFound {
+			if exportErr := releasePresentVMImageExport(ctx, string(input.ExactID)); exportErr != nil {
+				err = errs.WrapMsg(errs.CodeImageImportFailed, "reconcile retained image export", exportErr)
+			}
 		}
+		failure := errs.OperationResult{
+			Status: "error", Code: string(errs.CodeImageNotFound),
+			Message: fmt.Sprintf("Resolution failed: %v", err), Exception: err,
+		}
+		if input.ExactID != "" {
+			failure.Item = string(input.ExactID)
+			if domain := errs.AsDomainError(err); domain != nil {
+				failure.Code = string(domain.Code)
+			}
+		}
+		return &errs.BatchResult{Items: []errs.OperationResult{failure}}
 	}
 	vms, snapshotRefs, refErr := op.imageReferences(ctx, images, nil)
 	for _, img := range images {

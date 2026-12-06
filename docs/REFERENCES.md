@@ -411,7 +411,7 @@ The VM resolver tries selectors in priority order:
 | `mvm vm reboot` | `[SELECTORS]...`, `-f, --force` | Reboot one or more VMs |
 | `mvm vm pause` | `[SELECTORS]...` | Pause one or more running VMs |
 | `mvm vm resume` | `[SELECTORS]...` | Resume one or more paused VMs |
-| `mvm vm rm` | `[SELECTORS]...`, `-f, --force` | Remove one or more VMs |
+| `mvm vm rm` | `SELECTOR...`, `-f, --force`, `--exact-id` | Remove one or more VMs. Exact mode accepts one full VM ID. |
 | `mvm vm ls` | `--json`, `--long` | List all VMs |
 | `mvm vm ps` | `--json` | List running VMs (active processes) |
 | `mvm vm inspect` | `SELECTOR`, `--json` | Show detailed information about a VM |
@@ -419,12 +419,14 @@ The VM resolver tries selectors in priority order:
 If Firecracker resumes but Guest Control reconciliation fails, the VM is recorded as running and the command
 reports the Guest Control error. Retry `mvm vm resume` to reconcile the worker.
 
-If creation was interrupted before the VM reached the caller database, `mvm vm rm --force <full-id>` can request
-cleanup through the retained root authority. This recovery form accepts exactly one full 32-character lowercase
-hexadecimal ID, not a name or ID prefix; existing registered selectors retain their usual behavior and name precedence.
-Root authorization and ownership checks still apply: a missing or inadmissible root record is not permission to
-delete files. On success, the result reports `caller_artifacts_retained: true`; caller-owned source files, the VM
-directory and staging artifacts are preserved. This is not a filesystem orphan sweep.
+Use `mvm vm rm <full-id> --exact-id` when you have already identified the VM to remove. The flag accepts one
+32-character lowercase hexadecimal ID and selects only that ID. Ordinary selectors keep their name precedence
+when the flag is omitted.
+
+If creation was interrupted before the VM reached the caller database, use `mvm vm rm <full-id> --exact-id --force`
+to request cleanup through the retained root authority. Root checks ownership and reports whether it can reconcile
+that identity. Successful unrecorded cleanup reports `caller_artifacts_retained: true` and preserves caller-owned
+source files, the VM directory, and staging artifacts.
 
 VM launch and process control use typed root lifecycle transactions and schema-7 instance records separating operator
 ownership from per-VM execution credentials. PID values in

@@ -69,7 +69,6 @@ func (s *NetworkStep) Apply(
 				s.Name(),
 			)
 		}
-		lookup = prior.NetworkID
 	} else if selected := s.inputSpec.GetString("existing"); selected != "" {
 		lookup = selected
 	}
@@ -77,7 +76,11 @@ func (s *NetworkStep) Apply(
 	wasCreated := saved.Meta.WasCreated
 
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "checking if exists"})
-	existing, err := s.op.NetworkGet(ctx, inputs.NetworkInput{Identifiers: []string{lookup}})
+	selection := inputs.NetworkInput{Identifiers: []string{lookup}}
+	if prior != nil {
+		selection = inputs.NetworkInput{ExactID: inputs.ExactResourceID(prior.NetworkID)}
+	}
+	existing, err := s.op.NetworkGet(ctx, selection)
 	if err != nil && !errs.IsNotFound(err) {
 		return errs.WrapMsg(
 			errs.CodeDatabaseError,
@@ -166,7 +169,7 @@ func (s *NetworkStep) Destroy(
 
 	item, err := s.op.NetworkGet(
 		ctx,
-		inputs.NetworkInput{Identifiers: []string{s.saved.NetworkID}, IncludeDeleted: true},
+		inputs.NetworkInput{ExactID: inputs.ExactResourceID(s.saved.NetworkID), IncludeDeleted: true},
 	)
 	if err != nil {
 		if errs.IsNotFound(err) {
@@ -175,13 +178,13 @@ func (s *NetworkStep) Destroy(
 		return err
 	}
 	if item == nil {
-		return write(ctx, s.StateData())
+		return errs.New(errs.CodeInternal, "exact network lookup returned no result")
 	}
 	if item.ID != s.saved.NetworkID {
 		return fmt.Errorf("%s: saved network identity does not match resolved resource", s.Name())
 	}
 	if err := s.op.NetworkRemove(ctx, inputs.NetworkInput{
-		Identifiers:    []string{s.saved.NetworkID},
+		ExactID:        inputs.ExactResourceID(s.saved.NetworkID),
 		Force:          true,
 		IncludeDeleted: true,
 	}, true); err != nil {

@@ -254,3 +254,26 @@ func assertVolumeRemovalProjection(
 		assert.Equal(t, model.VMStatusRunning, item.Status, "persisted runtime status for %s", id)
 	}
 }
+
+func TestVolumeRemoveRechecksCreationIdentityUnderWriter(t *testing.T) {
+	ctx := t.Context()
+	op, database, selected := volumeRemovalFixture(t)
+	replacementTime := "2026-07-14T16:34:12Z"
+	require.NotEqual(t, replacementTime, selected.CreatedAt)
+	_, err := database.ExecContext(ctx, `UPDATE volumes SET created_at = ? WHERE id = ?`, replacementTime, selected.ID)
+	require.NoError(t, err)
+
+	err = op.removeVolume(ctx, selected, true, observeVolumeRemovalStopped, func(context.Context, string) error {
+		t.Error("replacement volume must not reach backing removal")
+		return nil
+	})
+	require.ErrorContains(t, err, "selected volume was replaced")
+	assert.Equal(t, errs.ClassConflict, errs.AsDomainError(err).Class)
+	require.NoError(t, op.Repos.Volume.RequireNoPendingRemoval(ctx, selected.ID))
+	stored, err := op.Repos.Volume.Get(ctx, selected.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, replacementTime, stored.CreatedAt)
+	assertVolumeRemovalProjection(t, op, selected, true,
+		db.StringSlice{"before", selected.ID, "after", selected.ID}, db.StringSlice{selected.ID})
+}

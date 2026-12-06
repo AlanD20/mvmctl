@@ -94,13 +94,20 @@ func (op *Operation) VolumeRemove(ctx context.Context, input inputs.VolumeInput,
 			},
 		}
 	}
-	selectorResults := make([]errs.OperationResult, len(input.Identifiers))
-	selectorVolumeIndexes := make([]int, len(input.Identifiers))
-	volumes := make([]*model.VolumeItem, 0, len(input.Identifiers))
-	volumeIndexes := make(map[string]int, len(input.Identifiers))
-	resolver := volume.NewResolver(op.Repos.Volume)
-	for i, identifier := range input.Identifiers {
-		vol, resolveErr := resolver.Resolve(ctx, identifier)
+	identifiers := input.Identifiers
+	if input.ExactID != "" {
+		identifiers = []string{string(input.ExactID)}
+	}
+	selectorResults := make([]errs.OperationResult, len(identifiers))
+	selectorVolumeIndexes := make([]int, len(identifiers))
+	volumes := make([]*model.VolumeItem, 0, len(identifiers))
+	volumeIndexes := make(map[string]int, len(identifiers))
+	for i, identifier := range identifiers {
+		selection := inputs.VolumeInput{Identifiers: []string{identifier}}
+		if input.ExactID != "" {
+			selection = input
+		}
+		vol, resolveErr := selection.ResolveOne(ctx, op.Repos.Volume)
 		if resolveErr != nil {
 			slog.Warn("volume remove: failed to resolve selector", "identifier", identifier, "error", resolveErr)
 			code := errs.CodeVolumeError
@@ -175,6 +182,13 @@ func (op *Operation) removeVolume(
 	var rootDispatched, rootAcknowledged bool
 	err := op.Repos.Volume.RemoveConfiguredVolume(ctx, vol.ID,
 		func(ctx context.Context, current *model.VolumeItem, references []*model.VMItem, pending bool) error {
+			if current.CreatedAt != vol.CreatedAt {
+				return errs.New(
+					errs.CodeVolumeError,
+					"selected volume was replaced",
+					errs.WithClass(errs.ClassConflict),
+				)
+			}
 			hasOwner := current.VMID != nil && *current.VMID != ""
 			if !force && (len(references) > 0 || hasOwner) {
 				return errs.New(errs.CodeVolumeError,
@@ -312,14 +326,7 @@ func (op *Operation) VolumeResize(ctx context.Context, input inputs.VolumeCreate
 
 // VolumeGet returns a single volume by identifier.
 func (op *Operation) VolumeGet(ctx context.Context, input inputs.VolumeInput) (*model.VolumeItem, error) {
-	if err := input.Validate(); err != nil {
-		return nil, err
-	}
-	if len(input.Identifiers) != 1 {
-		return nil, fmt.Errorf("Expected exactly one volume identifier")
-	}
-	// Single-resource lookups must preserve typed absence for identity-safe cleanup.
-	return volume.NewResolver(op.Repos.Volume).Resolve(ctx, input.Identifiers[0])
+	return input.ResolveOne(ctx, op.Repos.Volume)
 }
 
 // --- AttachVolume / DetachVolume ---

@@ -29,11 +29,11 @@ func (r *NetworkRepo) isNotDeleted(n *model.NetworkItem) bool {
 }
 
 // Get returns a network by ID. Returns nil if soft-deleted.
-func (r *NetworkRepo) Get(_ context.Context, id string) (*model.NetworkItem, error) {
+func (r *NetworkRepo) Get(_ context.Context, id string, includeDeleted ...bool) (*model.NetworkItem, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	n, ok := r.networks[id]
-	if !ok || !r.isNotDeleted(n) {
+	if !ok || ((len(includeDeleted) == 0 || !includeDeleted[0]) && !r.isNotDeleted(n)) {
 		return nil, nil
 	}
 	return n, nil
