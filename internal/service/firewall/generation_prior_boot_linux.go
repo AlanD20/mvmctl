@@ -3,7 +3,6 @@ package firewall
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 )
 
 // retirePriorBootRecord retires old kernel authority only after observing an empty current namespace.
@@ -24,17 +23,16 @@ func (authority *productionGenerationNetworkAuthority) retirePriorBootRecord(
 
 // A separate network hold is unnecessary for verified empty-namespace retirement by metadata operations.
 func retirePriorBootGeneration(
-	ctx context.Context, kernel *kernelObservationNamespaceLease, store *generationRecordStore,
+	ctx context.Context, kernel generationKernelApplication, store *generationRecordStore,
 	binding generationRecordBinding, previous generationRecord, previousEvidence generationRecordFileEvidence,
 ) (generationRecord, generationRecordFileEvidence, error) {
 	plan, err := inspectPriorBootRetirement(ctx, kernel, store, binding, previous)
 	if err != nil {
 		return generationRecord{}, generationRecordFileEvidence{}, err
 	}
-	if plan.publishIntent {
-		if _, _, err := store.writeIntent(ctx, plan.raw, plan.evidence, plan.reset); err != nil {
-			return generationRecord{}, generationRecordFileEvidence{}, err
-		}
+	// Reseal a reopened reset journal before publishing current-boot authority.
+	if _, _, err := store.writeIntent(ctx, plan.raw, plan.evidence, plan.reset); err != nil {
+		return generationRecord{}, generationRecordFileEvidence{}, err
 	}
 	// CRITICAL: Recheck both tables immediately before rebinding the durable record to this boot.
 	// A crash after the journal rename resumes only from its exact old-record transition evidence.
@@ -54,15 +52,14 @@ func retirePriorBootGeneration(
 
 // Prior-boot admission can inspect the same dormant projection without rebinding anything.
 type priorBootRetirementPlan struct {
-	empty         compiledGeneration
-	reset         intentJournal
-	raw           []byte
-	evidence      generationRecordFileEvidence
-	publishIntent bool
+	empty    compiledGeneration
+	reset    intentJournal
+	raw      []byte
+	evidence generationRecordFileEvidence
 }
 
 func inspectPriorBootRetirement(
-	ctx context.Context, kernel *kernelObservationNamespaceLease, store *generationRecordStore,
+	ctx context.Context, kernel generationKernelApplication, store *generationRecordStore,
 	binding generationRecordBinding, previous generationRecord,
 ) (priorBootRetirementPlan, error) {
 	if err := validateGenerationRecord(previous); err != nil {
@@ -104,6 +101,13 @@ func inspectPriorBootRetirement(
 			Before: journal.Before,
 			Target: journal.Target,
 		}
+		// A previously rebound journal already has one dormant desired intent. If it is
+		// still the current committed empty generation, only Target supplies logical state.
+		// Keep the same empty before identity without encoding a second dormant copy.
+		if journal.PriorBoot != nil && journal.PriorBoot.Compact && previous.lifecycle == generationRecordCommitted &&
+			previous.committed == generationRecordIdentityFromCompiled(empty) {
+			prior.Before = Intent{}
+		}
 	case journal.PriorBoot != nil:
 		prior = *journal.PriorBoot
 		if !generationRecordsEqual(generationRecordFromWire(prior.Record), previous) {
@@ -120,13 +124,10 @@ func inspectPriorBootRetirement(
 			nil,
 		)
 	}
-	logical, err := selectPriorBootIntent(previous, prior.Before, prior.Target)
+	dormant, err := priorBootDormantIntent(prior)
 	if err != nil {
 		return priorBootRetirementPlan{}, err
 	}
-	dormant := cloneIntent(logical)
-	dormant.Endpoints = nil
-	dormant.ActiveNetworks = nil
 	projection, err := dormant.compile()
 	if err != nil {
 		return priorBootRetirementPlan{}, err
@@ -138,6 +139,7 @@ func inspectPriorBootRetirement(
 			nil,
 		)
 	}
+	prior.Compact = true
 	reset := intentJournal{
 		SchemaVersion: intentJournalSchema, BootID: binding.bootID, HostNamespace: currentNamespace,
 		Before: dormant, Target: dormant, PriorBoot: &prior,
@@ -152,7 +154,11 @@ func inspectPriorBootRetirement(
 		expectedReset := reset
 		expectedReset.BootID = journal.BootID
 		expectedReset.HostNamespace = journal.HostNamespace
-		canonical, encodeErr := json.Marshal(expectedReset)
+		// Reopen a legacy rebind only when its saved dormant and historical projections are exact.
+		expectedPrior := prior
+		expectedPrior.Compact = journal.PriorBoot.Compact
+		expectedReset.PriorBoot = &expectedPrior
+		canonical, encodeErr := encodeIntentJournal(expectedReset)
 		if encodeErr != nil || !bytes.Equal(raw, canonical) {
 			return priorBootRetirementPlan{}, generationAuthorityError(
 				"prior-boot firewall transition intent differs",
@@ -163,21 +169,62 @@ func inspectPriorBootRetirement(
 	}
 	return priorBootRetirementPlan{
 		empty: empty, reset: reset, raw: raw, evidence: evidence,
-		publishIntent: journal.BootID != binding.bootID || journal.HostNamespace != currentNamespace,
 	}, nil
 }
 
+func priorBootDormantIntent(prior priorBootIntent) (Intent, error) {
+	record := generationRecordFromWire(prior.Record)
+	if err := validateGenerationRecord(record); err != nil {
+		return Intent{}, err
+	}
+	dormant, err := selectGenerationIntent(record, prior.Before, prior.Target, historicalGenerationIdentity)
+	if err != nil {
+		return Intent{}, err
+	}
+	dormant.Endpoints = nil
+	dormant.ActiveNetworks = nil
+	return dormant, nil
+}
+
+func historicalGenerationIdentity(intent Intent) (generationRecordIdentity, error) {
+	resolved, err := intent.resolveGenerationIntent()
+	if err != nil {
+		return generationRecordIdentity{}, err
+	}
+	compiled, err := compileGenerationProjection(resolved, false)
+	if err != nil {
+		return generationRecordIdentity{}, err
+	}
+	return generationRecordIdentityFromCompiled(compiled), nil
+}
+
 func selectPriorBootIntent(record generationRecord, beforeIntent, targetIntent Intent) (Intent, error) {
-	before, err := beforeIntent.compile()
+	return selectGenerationIntent(
+		record,
+		beforeIntent,
+		targetIntent,
+		func(intent Intent) (generationRecordIdentity, error) {
+			compiled, err := intent.compile()
+			if err != nil {
+				return generationRecordIdentity{}, err
+			}
+			return generationRecordIdentityFromCompiled(compiled), nil
+		},
+	)
+}
+
+func selectGenerationIntent(
+	record generationRecord, beforeIntent, targetIntent Intent,
+	identity func(Intent) (generationRecordIdentity, error),
+) (Intent, error) {
+	beforeIdentity, err := identity(beforeIntent)
 	if err != nil {
 		return Intent{}, err
 	}
-	target, err := targetIntent.compile()
+	targetIdentity, err := identity(targetIntent)
 	if err != nil {
 		return Intent{}, err
 	}
-	beforeIdentity := generationRecordIdentityFromCompiled(before)
-	targetIdentity := generationRecordIdentityFromCompiled(target)
 	switch record.lifecycle {
 	case generationRecordCommitted:
 		if record.committed == targetIdentity {

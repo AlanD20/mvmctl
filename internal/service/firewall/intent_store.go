@@ -13,6 +13,9 @@ const (
 	intentJournalSchema  = uint32(3)
 	intentRecordName     = "intent.json"
 	maxIntentRecordBytes = 16 * 1024 * 1024
+	// The compact envelope carries the old generation record, a current binding and two empty Intent
+	// values. The empty values and binding occupy less than one generation-record allocation.
+	maxCompactIntentRecordBytes = maxIntentRecordBytes + 2*maxGenerationRecordBytes
 )
 
 // intentJournal retains both compiler inputs until the generation record determines the outcome.
@@ -29,12 +32,26 @@ type intentJournal struct {
 // priorBootIntent makes the intent-then-authority reset recoverable across either file's rename.
 // The old record is evidence for logical intent only and never permits a current kernel deletion.
 type priorBootIntent struct {
-	Record generationRecordWire `json:"record"`
-	Before Intent               `json:"before"`
-	Target Intent               `json:"target"`
+	Record  generationRecordWire `json:"record"`
+	Compact bool                 `json:"compact,omitempty"`
+	Before  Intent               `json:"before"`
+	Target  Intent               `json:"target"`
 }
 
 func decodeIntentJournal(raw []byte) (intentJournal, error) {
+	journal, err := decodeIntentJournalWire(raw)
+	if err != nil || journal.PriorBoot == nil || !journal.PriorBoot.Compact {
+		return journal, err
+	}
+	dormant, err := priorBootDormantIntent(*journal.PriorBoot)
+	if err != nil {
+		return intentJournal{}, err
+	}
+	journal.Before, journal.Target = dormant, dormant
+	return journal, nil
+}
+
+func decodeIntentJournalWire(raw []byte) (intentJournal, error) {
 	var journal intentJournal
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -46,7 +63,7 @@ func decodeIntentJournal(raw []byte) (intentJournal, error) {
 	}
 	// CRITICAL: Only our exact canonical encoding is admitted. This also rejects duplicate keys,
 	// case aliases, omitted fields, trailing input, and alternative scalar representations.
-	canonical, err := json.Marshal(journal)
+	canonical, err := encodeIntentJournal(journal)
 	if err != nil || !bytes.Equal(raw, canonical) {
 		return intentJournal{}, generationAuthorityError("firewall intent journal is not canonical", err, nil)
 	}
@@ -54,10 +71,52 @@ func decodeIntentJournal(raw []byte) (intentJournal, error) {
 	return journal, nil
 }
 
+func encodeIntentJournal(journal intentJournal) ([]byte, error) {
+	if journal.SchemaVersion != intentJournalSchema {
+		return nil, generationAuthorityError("new firewall intent requires the current schema", nil, nil)
+	}
+	limit := maxIntentRecordBytes
+	if journal.PriorBoot != nil && journal.PriorBoot.Compact {
+		// The old pair fits an ordinary journal. Check that bound separately from the compact rebind envelope.
+		record := generationRecordFromWire(journal.PriorBoot.Record)
+		if _, err := encodeGenerationRecord(record); err != nil {
+			return nil, err
+		}
+		prior := intentJournal{
+			SchemaVersion: intentJournalSchema,
+			BootID:        record.binding.bootID,
+			HostNamespace: NamespaceIdentity{
+				Device: record.binding.namespace.device,
+				Inode:  record.binding.namespace.inode,
+			},
+			Before: journal.PriorBoot.Before,
+			Target: journal.PriorBoot.Target,
+		}
+		if err := validateIntentRecordSize(prior); err != nil {
+			return nil, err
+		}
+		journal.Before, journal.Target = Intent{}, Intent{}
+		limit = maxCompactIntentRecordBytes
+	}
+	raw, err := json.Marshal(journal)
+	if err != nil || len(raw) > limit {
+		return nil, generationAuthorityError("encode bounded firewall intent journal", err, nil)
+	}
+	return raw, nil
+}
+
+func validateIntentRecordSize(journal intentJournal) error {
+	raw, err := json.Marshal(journal)
+	if err != nil || len(raw) > maxIntentRecordBytes {
+		return generationAuthorityError("encode bounded firewall intent journal", err, nil)
+	}
+	return nil
+}
+
 func inspectIntentFile(
 	ctx context.Context, state *generationRecordStoreState, fd int,
 ) (generationRecordFileEvidence, error) {
-	return inspectPolicyAuthorityFile(ctx, state, fd, maxIntentRecordBytes)
+	return inspectPolicyAuthorityFile(ctx, state, fd, maxCompactIntentRecordBytes)
 }
 
 func inspectPolicyAuthorityFile(
@@ -154,21 +213,25 @@ func (store *generationRecordStore) writeIntent(
 	expectedEvidence generationRecordFileEvidence,
 	journal intentJournal,
 ) (raw []byte, evidence generationRecordFileEvidence, returnErr error) {
+	raw, err := encodeIntentJournal(journal)
+	if err != nil {
+		return nil, evidence, err
+	}
+	return store.writeEncodedIntent(ctx, expected, expectedEvidence, raw)
+}
+
+// writeEncodedIntent accepts the canonical output of encodeIntentJournal validated before side effects.
+func (store *generationRecordStore) writeEncodedIntent(
+	ctx context.Context,
+	expected []byte,
+	expectedEvidence generationRecordFileEvidence,
+	raw []byte,
+) (_ []byte, evidence generationRecordFileEvidence, returnErr error) {
 	state := store.state
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if !state.active {
 		return nil, evidence, generationAuthorityError("firewall intent store is released", nil, nil)
-	}
-	if journal.SchemaVersion != intentJournalSchema {
-		return nil, evidence, generationAuthorityError("new firewall intent requires the current schema", nil, nil)
-	}
-	raw, err := json.Marshal(journal)
-	if err != nil || len(raw) > maxIntentRecordBytes {
-		return nil, evidence, generationAuthorityError("encode bounded firewall intent journal", err, nil)
-	}
-	if _, err := decodeIntentJournal(raw); err != nil {
-		return nil, evidence, err
 	}
 	tempName, fd, err := createGenerationRecordTemp(ctx, state.deps, state.directory)
 	if err != nil {

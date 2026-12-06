@@ -164,6 +164,10 @@ func (mutation *logicalPolicyMutation) publish(ctx context.Context, target Inten
 		// because the kernel generation cannot distinguish the revisions.
 		journal.Before = target
 	}
+	encodedJournal, err := encodeIntentJournal(journal)
+	if err != nil {
+		return err
+	}
 	// Persist a denial before accepting a label or exec transition that can
 	// change this owner's index. A crash leaves new admissions denied until
 	// a subsequent logical transaction rebuilds from committed authority.
@@ -178,11 +182,21 @@ func (mutation *logicalPolicyMutation) publish(ctx context.Context, target Inten
 			return err
 		}
 	}
-	if _, _, err := mutation.store.writeIntent(ctx, mutation.raw, mutation.evidence, journal); err != nil {
+	if _, _, err := mutation.store.writeEncodedIntent(
+		ctx,
+		mutation.raw,
+		mutation.evidence,
+		encodedJournal,
+	); err != nil {
 		return err
 	}
 	if !sameProjection {
-		if err := mutation.lease.applyCompiledGeneration(ctx, mutation.kernel, mutation.compiled, compiled); err != nil {
+		if err := mutation.lease.applyCompiledGeneration(
+			ctx,
+			mutation.kernel,
+			mutation.compiled,
+			compiled,
+		); err != nil {
 			return err
 		}
 	}

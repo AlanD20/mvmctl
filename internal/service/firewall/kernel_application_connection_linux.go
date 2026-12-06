@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
+	"slices"
 	"time"
 
 	"github.com/google/nftables"
@@ -65,7 +67,10 @@ func (connection *googleNFTablesApplicationConnection) deleteChain(chain *nftabl
 func (connection *googleNFTablesApplicationConnection) addLabelAddressSet(
 	set *nftables.Set, elements []nftables.SetElement,
 ) error {
-	return connection.connection.AddSet(set, elements)
+	if err := connection.connection.AddSet(set, nil); err != nil {
+		return err
+	}
+	return queueKernelSetElementChunks(set, elements, connection.connection.SetAddElements)
 }
 
 func (connection *googleNFTablesApplicationConnection) deleteLabelAddressSet(set *nftables.Set) {
@@ -84,14 +89,40 @@ func (connection *googleNFTablesApplicationConnection) deleteSecondaryElements(
 	set *nftables.Set,
 	elements []nftables.SetElement,
 ) error {
-	return connection.connection.SetDeleteElements(set, elements)
+	return queueKernelSetElementChunks(set, elements, connection.connection.SetDeleteElements)
 }
 
 func (connection *googleNFTablesApplicationConnection) addSecondaryElements(
 	set *nftables.Set,
 	elements []nftables.SetElement,
 ) error {
-	return connection.connection.SetAddElements(set, elements)
+	return queueKernelSetElementChunks(set, elements, connection.connection.SetAddElements)
+}
+
+// The pinned encoder wraps the key data, key, and element in three netlink attributes.
+const kernelSetKeyElementBytes = 3*netlinkAttributeHeaderBytes + secondaryLeaseKeyBytes
+
+func queueKernelSetElementChunks(
+	set *nftables.Set,
+	elements []nftables.SetElement,
+	queue func(*nftables.Set, []nftables.SetElement) error,
+) error {
+	// v0.3.0 makeElemList places every element in one 16-bit-length list attribute. Its
+	// message also carries the table, set name, and transaction ID. Queue all chunks on
+	// the same connection so Flush still applies them and the associated rules atomically.
+	envelope := kernelNetfilterMessageBytes + netlinkAttributeBytes(len(set.Table.Name)+1) +
+		netlinkAttributeBytes(len(set.Name)+1) + netlinkAttributeBytes(4)
+	listBytes := min(math.MaxUint16, maxKernelObservationMessageBytes-envelope) - netlinkAttributeHeaderBytes
+	elementBytes := kernelSetKeyElementBytes
+	if set.HasTimeout {
+		elementBytes += netlinkAttributeBytes(8)
+	}
+	for chunk := range slices.Chunk(elements, listBytes/elementBytes) {
+		if err := queue(set, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (connection *googleNFTablesApplicationConnection) flushChain(chain *nftables.Chain) {

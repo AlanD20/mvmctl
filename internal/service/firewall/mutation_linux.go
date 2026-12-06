@@ -298,8 +298,12 @@ func (state *mutationLeaseState) applyIntent(ctx context.Context, target Intent)
 		SchemaVersion: intentJournalSchema, BootID: state.binding.BootID, HostNamespace: state.binding.HostNamespace,
 		Before: state.intent, Target: target,
 	}
+	encodedJournal, err := encodeIntentJournal(journal)
+	if err != nil {
+		return err
+	}
 	state.uncertain = true
-	raw, evidence, err := state.store.writeIntent(ctx, state.journalRaw, state.journalEvidence, journal)
+	raw, evidence, err := state.store.writeEncodedIntent(ctx, state.journalRaw, state.journalEvidence, encodedJournal)
 	if err != nil {
 		return err
 	}

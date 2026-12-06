@@ -1369,3 +1369,90 @@ func (fixture *kernelApplicationNamespaceFixture) applicationDeps() kernelApplic
 		},
 	}
 }
+
+func TestGoogleNFTablesApplicationConnectionChunksStaticSetWithinOneBatch(t *testing.T) {
+	t.Parallel()
+	for _, identity := range managedTableIdentities {
+		t.Run(identity.name, func(t *testing.T) {
+			// The static tuple has 20 key bytes and three four-byte nested headers.
+			// Named-set fields and message headers leave room for 2,044 tuples in either family.
+			const keysPerMessage = 2044
+			keys := make([]labelAddressKey, keysPerMessage+1)
+			for index := range keys {
+				keys[index] = testLabelAddressKey("mvm0", [4]byte{10, 0, byte(index >> 8), byte(index)})
+			}
+			target := newLabelAddressSet(keys)
+			table := &nftables.Table{Family: identity.family, Name: identity.name}
+			set := target.kernelSet(table)
+			set.ID = 2
+			var batch []netlink.Message
+			acks := 0
+			underlying, err := nftables.New(nftables.AsLasting(),
+				nftables.WithTestDial(func(request []netlink.Message) ([]netlink.Message, error) {
+					if len(request) != 0 {
+						if batch != nil {
+							return nil, errors.New("set construction used more than one batch")
+						}
+						batch = slices.Clone(request)
+						acks = len(request) - 2
+						return nil, nil
+					}
+					if acks == 0 {
+						return nil, errors.New("unexpected netlink receive")
+					}
+					acks--
+					return []netlink.Message{{Header: netlink.Header{Type: netlink.Error}, Data: make([]byte, 4)}}, nil
+				}))
+			require.NoError(t, err)
+			connection := &googleNFTablesApplicationConnection{connection: underlying}
+			t.Cleanup(func() { require.NoError(t, connection.close()) })
+
+			require.NoError(t, connection.addLabelAddressSet(set, target.elements()))
+			require.NoError(t, connection.flush())
+
+			require.Len(t, batch, 5)
+			assert.Equal(t, netlink.HeaderType(unix.NFNL_MSG_BATCH_BEGIN), batch[0].Header.Type)
+			assert.Equal(t, netlink.HeaderType(kernelNetfilterSubsystemType|unix.NFT_MSG_NEWSET), batch[1].Header.Type)
+			assert.Equal(t, netlink.HeaderType(unix.NFNL_MSG_BATCH_END), batch[4].Header.Type)
+			var got []labelAddressKey
+			for i, wantCount := range []int{keysPerMessage, 1} {
+				message := batch[i+2]
+				assert.Equal(
+					t,
+					netlink.HeaderType(kernelNetfilterSubsystemType|unix.NFT_MSG_NEWSETELEM),
+					message.Header.Type,
+				)
+				assert.LessOrEqual(t, int(message.Header.Length), maxKernelObservationMessageBytes)
+				assert.Equal(
+					t,
+					table.Name+"\x00",
+					string(requireMessageAttribute(t, message, unix.NFTA_SET_ELEM_LIST_TABLE).Data),
+				)
+				assert.Equal(
+					t,
+					set.Name+"\x00",
+					string(requireMessageAttribute(t, message, unix.NFTA_SET_ELEM_LIST_SET).Data),
+				)
+				assert.Equal(
+					t,
+					set.ID,
+					mustKernelUint32(t, requireMessageAttribute(t, message, unix.NFTA_SET_ELEM_LIST_SET_ID).Data),
+				)
+				payload := requireMessageAttribute(t, message, unix.NFTA_SET_ELEM_LIST_ELEMENTS).Data
+				entries, err := netlink.UnmarshalAttributes(payload)
+				require.NoError(t, err)
+				require.Len(t, entries, wantCount)
+				for _, entry := range entries {
+					fields, err := netlink.UnmarshalAttributes(entry.Data)
+					require.NoError(t, err)
+					require.Len(t, fields, 1)
+					key, err := decodeKernelDataValue(fields[0].Data, "encoded static key")
+					require.NoError(t, err)
+					require.Len(t, key, len(labelAddressKey{}))
+					got = append(got, labelAddressKey(key))
+				}
+			}
+			assert.Equal(t, keys, got)
+		})
+	}
+}
