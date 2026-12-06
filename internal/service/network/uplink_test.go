@@ -148,6 +148,37 @@ func TestObserveSelectedUplinkRejectsAmbiguousOrMissingAuthority(t *testing.T) {
 	}
 }
 
+func TestObserveSelectedUplinkDistinguishesReservedNameFromPrefix(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		alias    string
+		reserved bool
+	}{
+		{name: "mvbr-uplink", alias: "external"},
+		{name: "mvh00000000000z", alias: "external"},
+		{name: "mvh00000000000a", alias: "external", reserved: true},
+		{name: "eth0", alias: "mvmctl:owned", reserved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := []netlink.Message{testRouteIPv4Message(t, testRouteMessageSpec{
+				destination: "0.0.0.0/0", gateway: "192.0.2.1", ifIndex: 10, table: unix.RT_TABLE_MAIN,
+				protocol: unix.RTPROT_STATIC, scope: unix.RT_SCOPE_UNIVERSE, kind: unix.RTN_UNICAST,
+			})}
+			links := []netlink.Message{testRouteLinkMessage(t, linkName(tc.name), tc.alias, 10, unix.IFF_UP, 0, 0, "veth", nil)}
+			adapter := testUplinkAdapter(t, &routes, &links)
+			selected, err := observeSelectedUplink(t.Context(), adapter, 41, namespaceIdentity{device: 5, inode: 300})
+			if tc.reserved {
+				require.ErrorContains(t, err, "found 0")
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, linkName(tc.name), selected.link.name)
+			}
+		})
+	}
+}
+
 // A second routing table can have a multipath default while Auto selects the main-table uplink.
 func TestObserveSelectedUplinkIgnoresDefaultsInOtherTables(t *testing.T) {
 	t.Parallel()

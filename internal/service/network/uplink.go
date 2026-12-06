@@ -282,12 +282,16 @@ func isManagedUplinkLink(link routeLinkObservation) bool {
 	if strings.HasPrefix(link.alias, "mvmctl:") {
 		return true
 	}
-	for _, prefix := range []string{"mvb", "mvh", "mvn", "mvl", "mvt"} {
-		if strings.HasPrefix(link.name.String(), prefix) {
-			return true
-		}
+	if len(link.name) != linuxInterfaceNameMax {
+		return false
 	}
-	return false
+	prefix := link.name.String()[:3]
+	switch prefix {
+	case "mvb", "mvh", "mvn", "mvl", "mvt":
+		return validateDerivedEffectLinkName(link.name, prefix) == nil
+	default:
+		return false
+	}
 }
 
 func (adapter *directRouteNetlink) listDefaultIPv4Routes(
