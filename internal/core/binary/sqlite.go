@@ -40,15 +40,19 @@ func (r *sqliteRepo) FindByPrefix(
 ) ([]*model.BinaryItem, error) {
 	query := `SELECT * FROM binaries WHERE id LIKE ? ESCAPE '!' AND architecture = ?`
 	if len(includeDeleted) == 0 || !includeDeleted[0] {
-		query += ` AND deleted_at IS NULL`
+		query += ` AND deleted_at IS NULL AND is_present = 1`
 	}
 	var items []*model.BinaryItem
 	return items, r.db.SelectContext(ctx, &items, query, db.LikePrefix(prefix), architecture)
 }
 
 func (r *sqliteRepo) ListAll(ctx context.Context, architecture string) ([]*model.BinaryItem, error) {
+	return listAll(ctx, r.db, architecture)
+}
+
+func listAll(ctx context.Context, db sqlx.QueryerContext, architecture string) ([]*model.BinaryItem, error) {
 	var items []*model.BinaryItem
-	return items, r.db.SelectContext(ctx, &items,
+	return items, sqlx.SelectContext(ctx, db, &items,
 		`SELECT * FROM binaries WHERE architecture = ? AND deleted_at IS NULL ORDER BY created_at`, architecture)
 }
 
@@ -56,7 +60,7 @@ func (r *sqliteRepo) ListByType(ctx context.Context, typ, architecture string) (
 	var items []*model.BinaryItem
 	return items, r.db.SelectContext(ctx, &items,
 		`SELECT * FROM binaries
-		 WHERE type = ? AND architecture = ? AND deleted_at IS NULL
+		 WHERE type = ? AND architecture = ? AND deleted_at IS NULL AND is_present = 1
 		 ORDER BY created_at`, typ, architecture)
 }
 
@@ -71,7 +75,7 @@ func (r *sqliteRepo) GetByTypeAndVersion(
 		ctx,
 		&b,
 		`SELECT * FROM binaries
-		 WHERE type = ? AND architecture = ? AND version = ? AND deleted_at IS NULL`,
+		 WHERE type = ? AND architecture = ? AND version = ? AND deleted_at IS NULL AND is_present = 1`,
 		typ,
 		architecture,
 		version,
@@ -153,10 +157,14 @@ func (r *sqliteRepo) Count(ctx context.Context) (int, error) {
 }
 
 func (r *sqliteRepo) GetDefault(ctx context.Context, typ, architecture string) (*model.BinaryItem, error) {
+	return getDefault(ctx, r.db, typ, architecture)
+}
+
+func getDefault(ctx context.Context, db sqlx.QueryerContext, typ, architecture string) (*model.BinaryItem, error) {
 	var b model.BinaryItem
-	err := r.db.GetContext(ctx, &b,
+	err := sqlx.GetContext(ctx, db, &b,
 		`SELECT * FROM binaries
-		 WHERE type = ? AND architecture = ? AND is_default = 1 AND deleted_at IS NULL`, typ, architecture)
+		 WHERE type = ? AND architecture = ? AND is_default = 1 AND deleted_at IS NULL AND is_present = 1`, typ, architecture)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -194,10 +202,6 @@ func (r *sqliteRepo) ReplaceReleaseProjection(
 	pair *model.BinaryPair,
 	setDefault bool,
 ) error {
-	if err := validateReleaseProjectionPair(architecture, version, pair); err != nil {
-		return err
-	}
-
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
@@ -207,6 +211,22 @@ func (r *sqliteRepo) ReplaceReleaseProjection(
 		_ = tx.Rollback()
 	}()
 
+	if err := replaceReleaseProjection(ctx, tx, architecture, version, pair, setDefault); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func replaceReleaseProjection(
+	ctx context.Context,
+	tx *sqlx.Tx,
+	architecture, version string,
+	pair *model.BinaryPair,
+	setDefault bool,
+) error {
+	if err := validateReleaseProjectionPair(architecture, version, pair); err != nil {
+		return err
+	}
 	members := []*model.BinaryItem{pair.Firecracker, pair.Jailer}
 	for _, member := range members {
 		var wasDefault bool
@@ -257,12 +277,15 @@ func (r *sqliteRepo) ReplaceReleaseProjection(
 			return err
 		}
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 func (r *sqliteRepo) RemoveReleaseProjection(ctx context.Context, architecture, version string) error {
-	_, err := r.db.ExecContext(
+	return removeReleaseProjection(ctx, r.db, architecture, version)
+}
+
+func removeReleaseProjection(ctx context.Context, db sqlx.ExecerContext, architecture, version string) error {
+	_, err := db.ExecContext(
 		ctx,
 		`UPDATE binaries
 		 SET is_default = 0,

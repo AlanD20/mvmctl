@@ -77,6 +77,9 @@ func (op *Operation) VMCreate(
 			fmt.Sprintf("VM name(s) already exist: %s", strings.Join(existing, ", ")),
 		)
 	}
+	if err := op.refreshKnownReleases(ctx, system.RuntimeArch()); err != nil {
+		return nil, err
+	}
 	// Resolve shared state ONCE before the loop.
 	vmID := crypto.VMID(input.Name, time.Now().Format(time.RFC3339))
 	vmDir := infra.GetVMDirByID(vmID)

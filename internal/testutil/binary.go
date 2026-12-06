@@ -15,8 +15,9 @@ import (
 // BinaryRepo is an in-memory binary repository for testing.
 // Includes soft-delete filtering (deleted_at IS NULL AND is_present = 1).
 type BinaryRepo struct {
-	mu       sync.RWMutex
-	binaries map[string]*model.BinaryItem
+	projectionMu sync.Mutex
+	mu           sync.RWMutex
+	binaries     map[string]*model.BinaryItem
 }
 
 func NewBinaryRepo() *BinaryRepo {
@@ -69,7 +70,7 @@ func (r *BinaryRepo) ListAll(_ context.Context, architecture string) ([]*model.B
 	defer r.mu.RUnlock()
 	var result []*model.BinaryItem
 	for _, b := range r.binaries {
-		if b.Architecture == architecture && r.isNotDeleted(b) {
+		if b.Architecture == architecture && b.DeletedAt == nil {
 			result = append(result, b)
 		}
 	}
@@ -255,19 +256,19 @@ func (r *BinaryRepo) ReplaceReleaseProjection(
 		memberDefault := setDefault
 		for _, existing := range r.binaries {
 			if existing.Type == member.Type && existing.Architecture == architecture &&
-				existing.Version == version && r.isNotDeleted(existing) && existing.IsDefault {
+				existing.Version == version && existing.DeletedAt == nil && existing.IsDefault {
 				memberDefault = true
 			}
 		}
 		for _, existing := range r.binaries {
 			if existing.Type == member.Type && existing.Architecture == architecture &&
-				existing.Version == version && existing.ID != member.ID && r.isNotDeleted(existing) {
+				existing.Version == version && existing.ID != member.ID && existing.DeletedAt == nil {
 				existing.IsDefault = false
 				existing.IsPresent = false
 				existing.DeletedAt = &now
 			}
 			if memberDefault && existing.Type == member.Type && existing.Architecture == architecture &&
-				r.isNotDeleted(existing) {
+				existing.DeletedAt == nil {
 				existing.IsDefault = false
 			}
 		}
@@ -284,7 +285,7 @@ func (r *BinaryRepo) RemoveReleaseProjection(_ context.Context, architecture, ve
 	defer r.mu.Unlock()
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, member := range r.binaries {
-		if member.Architecture == architecture && member.Version == version && r.isNotDeleted(member) {
+		if member.Architecture == architecture && member.Version == version && member.DeletedAt == nil {
 			member.IsDefault = false
 			member.IsPresent = false
 			member.DeletedAt = &now
@@ -295,3 +296,20 @@ func (r *BinaryRepo) RemoveReleaseProjection(_ context.Context, architecture, ve
 
 // Ensure BinaryRepo implements binary.Repository.
 var _ binary.Repository = (*BinaryRepo)(nil)
+
+func (r *BinaryRepo) WriteReleaseProjection(_ context.Context, write func(binary.ReleaseProjectionWriter) error) error {
+	r.projectionMu.Lock()
+	defer r.projectionMu.Unlock()
+	return write(r)
+}
+
+func (r *BinaryRepo) MarkReleaseProjectionAbsent(_ context.Context, architecture, version string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, member := range r.binaries {
+		if member.Architecture == architecture && member.Version == version && member.DeletedAt == nil {
+			member.IsPresent = false
+		}
+	}
+	return nil
+}
