@@ -70,9 +70,17 @@ func runtimeStatusCleaningRecord() instanceRecord {
 }
 
 func runtimeStatusCleanedRecord() instanceRecord {
-	return instanceRecord{schemaVersion: 6, ownerUID: testAuthorityUID, vmID: testVMID,
-		networkPlacement: model.VMNetworkPlacementManaged,
-		lifecycle:        instanceLifecycleCleaned, launchGeneration: 1, cleanupGeneration: 1}
+	return instanceRecord{
+		schemaVersion:     instanceRecordSchemaVersion,
+		retirement:        instanceRetirementNone,
+		ownerUID:          testAuthorityUID,
+		vmID:              testVMID,
+		networkPlacement:  model.VMNetworkPlacementManaged,
+		lifecycle:         instanceLifecycleCleaned,
+		stoppedRelease:    testReleaseIdentity(),
+		launchGeneration:  1,
+		cleanupGeneration: 1,
+	}
 }
 
 func TestRuntimeStatusAbsentAuthorityDoesNotCreateDurableState(t *testing.T) {

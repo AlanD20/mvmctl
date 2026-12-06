@@ -10,8 +10,9 @@ import (
 )
 
 type callerIdentity struct {
-	uid uint32
-	gid uint32
+	uid     uint32
+	gid     uint32
+	peerPID int32
 }
 
 type identityDeps struct {

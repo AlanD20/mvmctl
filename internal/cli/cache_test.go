@@ -366,3 +366,16 @@ func TestResourceDisplayNamePlural(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheCleanRejectsStrayOperand(t *testing.T) {
+	mock := &testutil.MockCacheAPI{
+		CacheCleanFunc: func(context.Context, bool) (*model.CleanResult, error) {
+			t.Error("cache clean ran with a stray operand")
+			return nil, nil
+		},
+	}
+	cmd := cli.NewCacheCmd(mock)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"clean", "one-resource", "--force"})
+	assert.ErrorContains(t, cmd.Execute(), `unknown command "one-resource"`)
+}

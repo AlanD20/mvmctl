@@ -57,7 +57,8 @@ func (request ManagedNetworkCreateRequest) configuration() (managedNetworkL3, er
 
 // ManagedNetworkRemoveRequest identifies one network without accepting cleanup paths or selectors.
 type ManagedNetworkRemoveRequest struct {
-	NetworkID string `json:"network_id"`
+	NetworkID         string `json:"network_id"`
+	RetireFloatingIPs bool   `json:"retire_floating_ips"`
 }
 
 // Validate requires the complete immutable network identity.
@@ -91,12 +92,13 @@ func (result ManagedNetworkResult) Validate(request ManagedNetworkCreateRequest)
 
 // ManagedNetworkRemovalResult acknowledges verified kernel and root-state removal.
 type ManagedNetworkRemovalResult struct {
-	NetworkID string `json:"network_id"`
+	NetworkID        string `json:"network_id"`
+	RetiredInventory bool   `json:"retired_inventory"`
 }
 
 // Validate binds removal acknowledgement to the exact requested network.
 func (result ManagedNetworkRemovalResult) Validate(request ManagedNetworkRemoveRequest) error {
-	if result.NetworkID != request.NetworkID {
+	if result.NetworkID != request.NetworkID || !request.RetireFloatingIPs && result.RetiredInventory {
 		return errs.New(errs.CodeNetworkRemoveFailed, "root network removal result differs from requested identity")
 	}
 	return request.Validate()

@@ -75,8 +75,12 @@ func Apply(
 		)
 	}
 
-	// Derive workflow ID and state dir.
 	wfID := crypto.WorkflowID(specPath)
+	release, err := workflow.AcquireOperationLock(ctx, wfID)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeInternal, fmt.Sprintf("env apply %s: %v", specPath, err), err)
+	}
+	defer release()
 	stateDir := infra.GetWorkflowsStateDirByID(wfID)
 
 	// Create shared state and run the pipeline.
@@ -182,7 +186,7 @@ func Apply(
 				applyErr = errors.Join(applyErr, fmt.Errorf("persist ephemeral cleanup inventory: %w", persistErr))
 				return
 			}
-			applyErr = errors.Join(applyErr, Destroy(cleanupCtx, op, specPath, onProgress))
+			applyErr = errors.Join(applyErr, destroyLocked(cleanupCtx, op, wfID, specPath, onProgress))
 		}()
 	}
 	err = pipeline.Execute(ctx, state, onProgress, prevResources, workflow.WithOnStepComplete(onStepComplete))
@@ -285,11 +289,26 @@ func Destroy(
 	specOrID string,
 	onProgress event.OnProgressCallback,
 ) error {
-	if onProgress == nil {
-		onProgress = func(event.Progress) {}
+	wfID, err := ResolveWorkflowID(specOrID)
+	if err != nil {
+		return err
 	}
-	// Determine the workflow ID and state directory.
-	wfID := ResolveWorkflowID(specOrID)
+	release, err := workflow.AcquireOperationLock(ctx, wfID)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeInternal, fmt.Sprintf("env destroy %s: %v", specOrID, err), err)
+	}
+	defer release()
+	return destroyLocked(ctx, op, wfID, specOrID, onProgress)
+}
+
+// destroyLocked requires the caller to hold the operation lock for wfID.
+func destroyLocked(
+	ctx context.Context,
+	op api.API,
+	wfID string,
+	specOrID string,
+	onProgress event.OnProgressCallback,
+) error {
 	stateDir := infra.GetWorkflowsStateDirByID(wfID)
 
 	// Read the saved workflow state.
@@ -501,7 +520,10 @@ type DiffResult struct {
 // but the spec hash has changed, it is marked as "drifted".
 func Diff(ctx context.Context, specOrID string) (*DiffResult, error) {
 	// Determine spec path and state directory from the input.
-	specPath, stateDir := resolveDiffInput(specOrID)
+	specPath, stateDir, err := resolveDiffInput(specOrID)
+	if err != nil {
+		return nil, err
+	}
 
 	// Resolve spec step names and hashes.
 	_, steps, err := ResolveSpec(ctx, specPath, nil)

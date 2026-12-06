@@ -144,9 +144,10 @@ func (page FloatingIPPage) validate(request FloatingIPListRequest) error {
 		}
 		_, duplicateName := names[item.Name]
 		_, duplicateAddress := addresses[item.IPv4]
-		if item.Retired || item.ID <= previous || duplicateName || duplicateAddress {
+		if item.Retired != request.Retired || item.ID <= previous ||
+			!request.Retired && (duplicateName || duplicateAddress) {
 			return networkAuthorityValidationError(
-				"floating-IP inventory contains retired, unordered or duplicate resources",
+				"floating-IP inventory contains out-of-scope, unordered or duplicate resources",
 			)
 		}
 		previous = item.ID

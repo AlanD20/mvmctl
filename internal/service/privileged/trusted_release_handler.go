@@ -17,6 +17,7 @@ const (
 )
 
 type trustedReleaseHandlerEffects struct {
+	observe func(context.Context, jailer.TrustedReleaseObserveRequest) (jailer.TrustedReleaseObserveResult, error)
 	install func(
 		context.Context,
 		jailer.TrustedReleaseInstallRequest,

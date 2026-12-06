@@ -33,6 +33,12 @@ func TestImageInputResolveLongSelectors(t *testing.T) {
 		wantError   string
 	}{
 		"empty identifiers": {wantError: "at least one image identifier is required"},
+		"blank with valid identifier": {
+			identifiers: []string{runner.Name, " \t"}, code: errs.CodeValidationFailed,
+		},
+		"missing with valid identifier": {
+			identifiers: []string{runner.Name, "no-such-image"}, wantError: "partial resolve failures",
+		},
 		"missing long identifier": {
 			identifiers: []string{runnerType + "-missing"}, code: errs.CodeImageNotFound,
 		},

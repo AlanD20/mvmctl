@@ -7,6 +7,7 @@ import (
 
 	"mvmctl/internal/core/volume"
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 // VolumeRepo is an in-memory volume repository for testing.
@@ -76,11 +77,76 @@ func (r *VolumeRepo) Upsert(_ context.Context, v *model.VolumeItem) error {
 	return nil
 }
 
+func (r *VolumeRepo) Create(ctx context.Context, v *model.VolumeItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, current := range r.volumes {
+		if current.ID == v.ID || current.Name == v.Name {
+			return errs.AlreadyExists(errs.CodeVolumeAlreadyExists, v.Name)
+		}
+	}
+	r.volumes[v.ID] = v
+	return nil
+}
+
+func (r *VolumeRepo) UpdateSize(ctx context.Context, id string, size int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current := r.volumes[id]
+	if current == nil {
+		return errs.NotFound(errs.CodeVolumeNotFound, id)
+	}
+	updated := *current
+	updated.SizeBytes = max(current.SizeBytes, size)
+	r.volumes[id] = &updated
+	return nil
+}
+
 func (r *VolumeRepo) Delete(_ context.Context, id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.volumes, id)
 	return nil
+}
+
+func (r *VolumeRepo) RemoveConfiguredVolume(
+	context.Context, string, func(context.Context, *model.VolumeItem, []*model.VMItem, bool) error,
+	func(context.Context, string) error,
+) error {
+	return errs.New(errs.CodeDatabaseError, "volume-only test repository cannot remove VM references")
+}
+
+func (r *VolumeRepo) RequireNoPendingRemoval(ctx context.Context, _ string) error { return ctx.Err() }
+
+func (r *VolumeRepo) GrowConfiguredVolume(
+	ctx context.Context,
+	id string,
+	grow func(context.Context) (int64, error),
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	size, err := grow(ctx)
+	if err != nil {
+		return err
+	}
+	return r.UpdateSize(ctx, id, size)
+}
+
+func (r *VolumeRepo) AttachConfiguredVolumes(
+	context.Context, string, []string, func(context.Context, *model.VolumeItem) error,
+) error {
+	return errs.New(errs.CodeDatabaseError, "volume-only test repository cannot attach VM references")
+}
+
+func (r *VolumeRepo) DetachConfiguredVolume(context.Context, string, string, func(context.Context) error) error {
+	return errs.New(errs.CodeDatabaseError, "volume-only test repository cannot detach VM references")
 }
 
 func (r *VolumeRepo) FindByIDs(_ context.Context, ids []string) ([]*model.VolumeItem, error) {

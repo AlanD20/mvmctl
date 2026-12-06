@@ -20,9 +20,9 @@ retired backing. Cleanup therefore needs explicit root-authorized retirement, no
 - Add one named, typed protected-cache cleanup operation whose request selects only the authenticated operator's
   managed cache. Root derives and pins the cache, recorded store and object identities. No arbitrary child paths,
   commands, force option, general recursive removal or administrator reset are accepted.
-- The API calls this operation after its existing prune, orphan and host-clean checks, before ordinary cache-directory
-  removal. Dry-run does not perform privileged mutation. A refused or uncertain protected cleanup cannot report
-  `CacheDirRemoved=true` for a real cleanup.
+- The API calls this operation after typed removal of the selected cache's VMs, snapshots, volumes, networks, and
+  cached artifacts. Dry-run does not perform privileged mutation. A refused or uncertain protected cleanup cannot
+  report `CacheDirRemoved=true`.
 - Preflight the complete fixed inventory before removing parents. Known backing kinds are `kernel`, `rootfs`,
   `volume` and `cloud-init`. Only root-recorded terminal removed objects with matching identities, empty directories,
   no current or next references, and authoritative reference absence qualify. Admit the kernel-only

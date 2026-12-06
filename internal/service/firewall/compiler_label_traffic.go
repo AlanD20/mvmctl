@@ -24,9 +24,8 @@ func (direction trafficDirection) endpoints() (uint32, uint32, expr.MetaKey, exp
 func matchOriginalTraffic(direction trafficDirection, transport protocol, ports portInterval) []expr.Any {
 	first := binary.BigEndian.AppendUint16(nil, ports.first)
 	return joinExpressions(
+		matchConntrackDirection(direction),
 		[]expr.Any{
-			&expr.Ct{Register: 1, Key: expr.CtKeyDIRECTION},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{byte(direction)}},
 			&expr.Ct{Register: 1, Key: expr.CtKeyPROTOCOL},
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{byte(transport)}},
 			&expr.Ct{Register: 1, Key: expr.CtKeyPROTODST},

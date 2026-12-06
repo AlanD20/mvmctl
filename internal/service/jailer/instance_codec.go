@@ -18,8 +18,10 @@ type instanceRecordWire struct {
 	VMID              string                   `json:"vm_id"`
 	NetworkPlacement  model.VMNetworkPlacement `json:"network_placement"`
 	Lifecycle         instanceLifecycle        `json:"lifecycle"`
+	Retirement        instanceRetirement       `json:"retirement"`
 	LaunchGeneration  uint64                   `json:"launch_generation"`
 	CleanupGeneration uint64                   `json:"cleanup_generation"`
+	StoppedRelease    *releaseIdentityWire     `json:"stopped_release,omitempty"`
 	Launch            *instanceLaunchWire      `json:"launch,omitempty"`
 	Active            *instanceActiveWire      `json:"active,omitempty"`
 }
@@ -338,6 +340,7 @@ func instanceRecordJSONFields(wire instanceRecordWire) map[string]instanceJSONFi
 		"vm_id",
 		"network_placement",
 		"lifecycle",
+		"retirement",
 		"launch_generation",
 		"cleanup_generation",
 	)
@@ -353,6 +356,9 @@ func instanceRecordJSONFields(wire instanceRecordWire) map[string]instanceJSONFi
 			result["active"] = instanceJSONField{kind: instanceJSONObject, child: "active"}
 		}
 	case instanceLifecycleCleaned:
+		if wire.Retirement != instanceRetirementComplete {
+			result["stopped_release"] = instanceJSONField{kind: instanceJSONObject, child: "release"}
+		}
 	}
 	return result
 }
@@ -500,8 +506,13 @@ func instanceRecordToWire(record instanceRecord) instanceRecordWire {
 		VMID:              record.vmID,
 		NetworkPlacement:  record.networkPlacement,
 		Lifecycle:         record.lifecycle,
+		Retirement:        record.retirement,
 		LaunchGeneration:  record.launchGeneration,
 		CleanupGeneration: record.cleanupGeneration,
+	}
+	if record.stoppedRelease != (releaseIdentity{}) {
+		release := instanceReleaseToWire(record.stoppedRelease)
+		wire.StoppedRelease = &release
 	}
 	if record.launch != nil {
 		wire.Launch = instanceLaunchToWire(*record.launch)
@@ -510,6 +521,20 @@ func instanceRecordToWire(record instanceRecord) instanceRecordWire {
 		wire.Active = instanceActiveToWire(*record.active)
 	}
 	return wire
+}
+
+func instanceReleaseToWire(release releaseIdentity) releaseIdentityWire {
+	return releaseIdentityWire{
+		Version: release.version, Architecture: release.architecture,
+		FirecrackerSHA256: release.firecrackerSHA256, JailerSHA256: release.jailerSHA256,
+	}
+}
+
+func instanceReleaseFromWire(release releaseIdentityWire) releaseIdentity {
+	return releaseIdentity{
+		version: release.Version, architecture: release.Architecture,
+		firecrackerSHA256: release.FirecrackerSHA256, jailerSHA256: release.JailerSHA256,
+	}
 }
 
 func instanceLaunchToWire(launch instanceLaunchRecord) *instanceLaunchWire {
@@ -535,12 +560,7 @@ func instanceLaunchToWire(launch instanceLaunchRecord) *instanceLaunchWire {
 				ID:   launch.cacheIdentity.mountID,
 			},
 		},
-		Release: releaseIdentityWire{
-			Version:           launch.release.version,
-			Architecture:      launch.release.architecture,
-			FirecrackerSHA256: launch.release.firecrackerSHA256,
-			JailerSHA256:      launch.release.jailerSHA256,
-		},
+		Release: instanceReleaseToWire(launch.release),
 	}
 	if launch.outputIdentity != nil {
 		wire.OutputIdentity = &instanceOutputIdentitiesWire{
@@ -629,8 +649,12 @@ func instanceRecordFromWire(wire instanceRecordWire) (instanceRecord, error) {
 		vmID:              wire.VMID,
 		networkPlacement:  wire.NetworkPlacement,
 		lifecycle:         wire.Lifecycle,
+		retirement:        wire.Retirement,
 		launchGeneration:  wire.LaunchGeneration,
 		cleanupGeneration: wire.CleanupGeneration,
+	}
+	if wire.StoppedRelease != nil {
+		record.stoppedRelease = instanceReleaseFromWire(*wire.StoppedRelease)
 	}
 	if wire.Launch != nil {
 		launch, err := instanceLaunchFromWire(*wire.Launch)
@@ -675,12 +699,7 @@ func instanceLaunchFromWire(wire instanceLaunchWire) (instanceLaunchRecord, erro
 		process:           instanceProcessLocator{pid: wire.PID, startTimeTicks: wire.StartTimeTicks},
 		relay:             relay,
 		cacheIdentity:     cacheIdentity,
-		release: releaseIdentity{
-			version:           wire.Release.Version,
-			architecture:      wire.Release.Architecture,
-			firecrackerSHA256: wire.Release.FirecrackerSHA256,
-			jailerSHA256:      wire.Release.JailerSHA256,
-		},
+		release:           instanceReleaseFromWire(wire.Release),
 	}
 	if wire.OutputIdentity != nil {
 		launch.outputIdentity = &instanceOutputIdentities{

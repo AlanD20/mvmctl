@@ -19,29 +19,41 @@ import (
 )
 
 // ManagedNetworkServer owns bridge creation and exact root network registry cleanup.
-type ManagedNetworkServer struct{}
+type ManagedNetworkServer struct {
+	snapshots networkSnapshotDependencies
+}
+
+type networkSnapshotDependencies interface {
+	RequireNoNetworkSnapshotReferences(context.Context, uint32, string) error
+}
 
 // NewManagedNetworkServer constructs the fixed root-side network service.
 func NewManagedNetworkServer() *ManagedNetworkServer { return &ManagedNetworkServer{} }
 
+// NewManagedNetworkRemovalServer supplies the root snapshot dependency census for forced removal.
+func NewManagedNetworkRemovalServer(snapshots networkSnapshotDependencies) *ManagedNetworkServer {
+	return &ManagedNetworkServer{snapshots: snapshots}
+}
+
 // managedNetworkTransaction is invocation-local and retains index -> network -> firewall authority.
 type managedNetworkTransaction struct {
-	key       networkKey
-	root      *authorityfs.Network
-	index     *authorityfs.Lock
-	owner     *authorityfs.NetworkUID
-	mutation  *authorityfs.NetworkMutation
-	storeRoot *networkStoreRoot
-	store     *networkStoreUID
-	host      *linkNamespaceLease
-	uplink    *uplinkLease
-	firewall  *firewall.MutationLease
-	route     routeNetlink
-	record    networkAuthorityRecord
-	found     bool
-	removed   bool
-	cancelled bool
-	priorBoot *networkAuthorityRecord
+	key        networkKey
+	root       *authorityfs.Network
+	index      *authorityfs.Lock
+	owner      *authorityfs.NetworkUID
+	mutation   *authorityfs.NetworkMutation
+	storeRoot  *networkStoreRoot
+	store      *networkStoreUID
+	host       *linkNamespaceLease
+	uplink     *uplinkLease
+	firewall   *firewall.MutationLease
+	route      routeNetlink
+	record     networkAuthorityRecord
+	found      bool
+	removed    bool
+	cancelled  bool
+	priorBoot  *networkAuthorityRecord
+	retirement *managedNetworkRetirement
 }
 
 // CreateManagedNetwork creates down, records exact identity, applies firewall state, then raises the bridge.
@@ -57,6 +69,9 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 		return ManagedNetworkResult{}, err
 	}
 	defer func() { returnErr = tx.release(ctx, returnErr) }()
+	if tx.retirement != nil {
+		return ManagedNetworkResult{}, pendingManagedNetworkRetirement(tx.key.networkID)
+	}
 	if tx.removed || tx.cancelled {
 		return ManagedNetworkResult{}, errs.New(
 			errs.CodeNetworkAlreadyExists,
@@ -264,7 +279,7 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 		UplinkGateway: request.UplinkGateway}, nil
 }
 
-// RemoveManagedNetwork requires a childless exact bridge, removes exposure, revokes the global graph, then deletes authority.
+// RemoveManagedNetwork checks durable references before lowering the exact childless bridge and removing its authority.
 // CRITICAL: No prefix scan, SQLite row, or caller-selected interface grants deletion authority.
 func (server *ManagedNetworkServer) RemoveManagedNetwork(
 	ctx context.Context, ownerUID uint32, request ManagedNetworkRemoveRequest,
@@ -277,6 +292,12 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 		return ManagedNetworkRemovalResult{}, err
 	}
 	defer func() { returnErr = tx.release(ctx, returnErr) }()
+	if request.RetireFloatingIPs {
+		return server.removeManagedNetworkCascade(ctx, tx)
+	}
+	if tx.retirement != nil {
+		return ManagedNetworkRemovalResult{}, pendingManagedNetworkRetirement(tx.key.networkID)
+	}
 	if addresses, err := floatingIPv4Reservations(ctx, tx.store, tx.key.networkID); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	} else if len(addresses) != 0 {
@@ -296,67 +317,81 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 		}
 		return ManagedNetworkRemovalResult{NetworkID: request.NetworkID}, nil
 	}
+	if err := tx.removeCurrentNetwork(ctx); err != nil {
+		return ManagedNetworkRemovalResult{}, err
+	}
+	return ManagedNetworkRemovalResult{NetworkID: request.NetworkID}, nil
+}
+
+func (tx *managedNetworkTransaction) removeCurrentNetwork(ctx context.Context) error {
 	fd, _, err := tx.host.descriptor()
 	if err != nil {
-		return ManagedNetworkRemovalResult{}, err
-	}
-	bridge, err := tx.inspectBridge(ctx, true)
-	if err != nil {
-		return ManagedNetworkRemovalResult{}, err
-	}
-	if tx.removed && bridge != nil {
-		return ManagedNetworkRemovalResult{}, networkAuthorityCorruptError(
-			"removed network bridge name is occupied; refusing replacement cleanup",
-			nil,
-		)
-	}
-	if bridge != nil {
-		if err := tx.requireChildless(ctx, bridge.ifIndex); err != nil {
-			return ManagedNetworkRemovalResult{}, err
-		}
-		if err := tx.setBridgeState(ctx, false); err != nil {
-			return ManagedNetworkRemovalResult{}, err
-		}
+		return err
 	}
 	if err := tx.beginFirewall(ctx); err != nil {
-		return ManagedNetworkRemovalResult{}, err
+		return err
 	}
-	if err := tx.firewall.RemoveNetwork(ctx, tx.firewallIntent()); err != nil {
-		return ManagedNetworkRemovalResult{}, err
+	if err := tx.lowerBridgeAndRemoveFirewall(ctx, tx.firewall); err != nil {
+		return err
 	}
 	if plan, named := namedRoutingFor(tx.record); named {
 		if err := plan.reconcile(ctx, newDirectRouteNetlink(), fd, false); err != nil {
-			return ManagedNetworkRemovalResult{}, networkAuthorityEffectError("remove named-uplink routing", err)
+			return networkAuthorityEffectError("remove named-uplink routing", err)
 		}
 	}
-	bridge, err = tx.inspectBridge(ctx, true)
+	bridge, err := tx.inspectBridge(ctx, true)
 	if err != nil {
-		return ManagedNetworkRemovalResult{}, err
+		return err
 	}
 	if bridge != nil {
 		if bridge.flags&unix.IFF_UP != 0 {
-			return ManagedNetworkRemovalResult{}, networkAuthorityCorruptError(
+			return networkAuthorityCorruptError(
 				"managed bridge rose during removal",
 				nil,
 			)
 		}
 		if err := tx.requireChildless(ctx, bridge.ifIndex); err != nil {
-			return ManagedNetworkRemovalResult{}, err
+			return err
 		}
 		deleteErr := tx.route.deleteLink(ctx, fd, bridge.ifIndex)
 		after, inspectErr := tx.route.inspectLink(context.WithoutCancel(ctx), fd, tx.record.managedBridge.name)
 		if after != nil || deleteErr != nil || inspectErr != nil {
-			return ManagedNetworkRemovalResult{}, networkAuthorityEffectError(
+			return networkAuthorityEffectError(
 				"remove exact managed bridge",
 				errors.Join(deleteErr, inspectErr,
 					managedBridgeStillPresent(after)),
 			)
 		}
 	}
-	if err := tx.removeRecord(ctx); err != nil {
-		return ManagedNetworkRemovalResult{}, err
+	return tx.removeRecord(ctx)
+}
+
+type networkFirewallRemoval interface {
+	VerifyNetworkRemovable(context.Context, firewall.NetworkIntent) error
+	RemoveNetwork(context.Context, firewall.NetworkIntent) error
+}
+
+func (tx *managedNetworkTransaction) lowerBridgeAndRemoveFirewall(
+	ctx context.Context,
+	lease networkFirewallRemoval,
+) error {
+	intent := tx.firewallIntent()
+	if err := lease.VerifyNetworkRemovable(ctx, intent); err != nil {
+		return err
 	}
-	return ManagedNetworkRemovalResult{NetworkID: request.NetworkID}, nil
+	bridge, err := tx.inspectBridge(ctx, true)
+	if err != nil {
+		return err
+	}
+	if bridge != nil {
+		if err := tx.requireChildless(ctx, bridge.ifIndex); err != nil {
+			return err
+		}
+		if err := tx.setBridgeState(ctx, false); err != nil {
+			return err
+		}
+	}
+	return lease.RemoveNetwork(ctx, intent)
 }
 
 // removePriorBootNetwork retires only logical authority. Old ifindices and namespace inodes
@@ -382,12 +417,14 @@ func (tx *managedNetworkTransaction) removePriorBootNetwork(ctx context.Context)
 	if err := verifyNamedRouting(ctx, fd, tx.record, false); err != nil {
 		return err
 	}
-	tx.firewall, err = firewall.BeginPolicyChange(ctx, tx.mutation, firewall.PolicyBinding{
-		OwnerUID: tx.record.ownerUID, NetworkID: string(tx.record.networkID), BootID: boot,
-		HostNamespace: firewall.NamespaceIdentity{Device: host.device, Inode: host.inode},
-	})
-	if err != nil {
-		return err
+	if tx.firewall == nil {
+		tx.firewall, err = firewall.BeginPolicyChange(ctx, tx.mutation, firewall.PolicyBinding{
+			OwnerUID: tx.record.ownerUID, NetworkID: string(tx.record.networkID), BootID: boot,
+			HostNamespace: firewall.NamespaceIdentity{Device: host.device, Inode: host.inode},
+		})
+		if err != nil {
+			return err
+		}
 	}
 	// Firewall acquisition may reconcile prior-boot intent. Recheck current kernel and
 	// topology absence while both network and firewall mutation locks are retained.
@@ -508,6 +545,14 @@ func acquireManagedNetworkTransaction(
 	}
 	if (claim != nil) != tx.found {
 		return nil, networkAuthorityCorruptError("network claim changed under ownership index", nil)
+	}
+	recordIdentity := tx.record
+	if !tx.found {
+		recordIdentity = networkAuthorityRecord{ownerUID: ownerUID, networkID: networkID}
+	}
+	tx.retirement, err = readManagedNetworkRetirement(ctx, tx.store, recordIdentity)
+	if err != nil {
+		return nil, err
 	}
 	if tx.found {
 		if tx.record.schemaVersion != managedNetworkSchemaVersion || tx.record.configuration == nil {
@@ -729,7 +774,8 @@ func (tx *managedNetworkTransaction) checkOwnerPrefixes(
 	}
 	for _, name := range names {
 		if name == "topologies" || name == "removed" || name == "cancelled" || name == "networkless" ||
-			name == floatingIPDirectory || name == floatingIPDelegationDirectory {
+			name == managedNetworkRetirementDirectory || name == floatingIPDirectory ||
+			name == floatingIPDelegationDirectory {
 			continue
 		}
 		id := strings.TrimSuffix(name, ".json")
@@ -1130,6 +1176,10 @@ type managedNetworkCancellationReceipt struct {
 }
 
 func (tx *managedNetworkTransaction) completeAbsentRemoval(ctx context.Context) error {
+	return tx.completeNetworkAbsence(ctx, false)
+}
+
+func (tx *managedNetworkTransaction) completeNetworkAbsence(ctx context.Context, verifyExistingFirewall bool) error {
 	// CRITICAL: Missing authority never grants cleanup. This path makes no link, route or firewall deletion.
 	// An old removal receipt permits matching cleaned history; a cancellation claim permits no topology history.
 	boot, err := readCurrentBootID(ctx)
@@ -1146,10 +1196,15 @@ func (tx *managedNetworkTransaction) completeAbsentRemoval(ctx context.Context) 
 	if err := tx.requireNoLiveTopologyClaims(ctx); err != nil {
 		return err
 	}
-	tx.firewall, err = firewall.BeginPolicyChange(ctx, tx.mutation, firewall.PolicyBinding{
+	bind := firewall.PolicyBinding{
 		OwnerUID: uint32(tx.key.ownerUID), NetworkID: string(tx.key.networkID), BootID: boot,
 		HostNamespace: firewall.NamespaceIdentity{Device: host.device, Inode: host.inode},
-	})
+	}
+	if verifyExistingFirewall {
+		tx.firewall, err = firewall.BeginHistoricalNetworkRemoval(ctx, tx.mutation, bind)
+	} else {
+		tx.firewall, err = firewall.BeginPolicyChange(ctx, tx.mutation, bind)
+	}
 	if err != nil {
 		return err
 	}
@@ -1214,6 +1269,10 @@ func (tx *managedNetworkTransaction) requireAbsentBridge(ctx context.Context) er
 }
 
 func (tx *managedNetworkTransaction) requireNoLiveTopologyClaims(ctx context.Context) error {
+	return tx.requireNoTopologyClaims(ctx, tx.removed || tx.priorBoot != nil)
+}
+
+func (tx *managedNetworkTransaction) requireNoTopologyClaims(ctx context.Context, allowCleaned bool) error {
 	owners, err := tx.storeRoot.deps.readDirNames(ctx, tx.storeRoot.stateFD)
 	if err != nil {
 		return networkAuthorityEffectError("enumerate network topology claims", err)
@@ -1227,7 +1286,7 @@ func (tx *managedNetworkTransaction) requireNoLiveTopologyClaims(ctx context.Con
 		if err != nil {
 			return err
 		}
-		claimErr := tx.checkAbsentNetworkTopologyClaims(ctx, store)
+		claimErr := tx.checkNetworkTopologyClaims(ctx, store, allowCleaned)
 		claimErr = appendNetworkAuthorityError(
 			claimErr,
 			"close network topology claim owner",
@@ -1243,6 +1302,14 @@ func (tx *managedNetworkTransaction) requireNoLiveTopologyClaims(ctx context.Con
 func (tx *managedNetworkTransaction) checkAbsentNetworkTopologyClaims(
 	ctx context.Context,
 	owner *networkStoreUID,
+) error {
+	return tx.checkNetworkTopologyClaims(ctx, owner, tx.removed || tx.priorBoot != nil)
+}
+
+func (tx *managedNetworkTransaction) checkNetworkTopologyClaims(
+	ctx context.Context,
+	owner *networkStoreUID,
+	allowCleaned bool,
 ) (returnErr error) {
 	fd, err := owner.deps.openAt2(
 		ctx,
@@ -1298,7 +1365,7 @@ func (tx *managedNetworkTransaction) checkAbsentNetworkTopologyClaims(
 		if record.NetworkID != string(tx.key.networkID) {
 			continue
 		}
-		if (!tx.removed && tx.priorBoot == nil) || record.OwnerUID != tx.record.ownerUID ||
+		if !allowCleaned || record.OwnerUID != tx.record.ownerUID ||
 			record.Lifecycle != topologyCleaned ||
 			record.Prefix != tx.record.configuration.l3.prefix.value.String() || record.Gateway != tx.record.configuration.l3.gateway.value.String() {
 			return networkAuthorityCorruptError("network absence conflicts with root-owned topology authority", nil)

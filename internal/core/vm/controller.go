@@ -233,10 +233,8 @@ func (c *Controller) SnapshotCreate(
 	return result, nil
 }
 
-// --- SnapshotRestore ---
-// Loads a snapshot into Firecracker (must already be spawned in snapshot mode
-// with a ready API socket). Handles: LoadSnapshot with network override,
-// vsock reconfiguration, and status update.
+// SnapshotRestore requests an exact root restore and updates the caller's in-memory result.
+// Publishing the restored VM and its clone rows is the caller's transaction.
 func (c *Controller) SnapshotRestore(
 	ctx context.Context,
 	cfg model.SnapshotRestoreConfig,
@@ -266,9 +264,6 @@ func (c *Controller) SnapshotRestore(
 	c.vm.VolumeIDs = nil
 	for _, volume := range result.Volumes {
 		c.vm.VolumeIDs = append(c.vm.VolumeIDs, volume.ID)
-	}
-	if err := c.repo.Upsert(ctx, c.vm); err != nil {
-		return result, err
 	}
 	return result, nil
 }

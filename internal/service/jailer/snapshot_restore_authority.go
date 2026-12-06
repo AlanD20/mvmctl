@@ -84,7 +84,7 @@ func acquireRestoredBackingSetInAnchor(
 				break
 			}
 			admission, busy, err := tryAdmitProtectedBackingInAnchor(
-				ctx, cache, item.kind, item.id, true, anchorCopy, []int{ownerCopy, anchorCopy},
+				ctx, cache, item.kind, item.id, true, anchorCopy, []int{ownerCopy, anchorCopy}, nil,
 			)
 			if err != nil {
 				attemptErr, contended = err, busy

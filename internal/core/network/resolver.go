@@ -33,6 +33,11 @@ func (r *Resolver) ByID(ctx context.Context, networkID string, includeDeleted ..
 	if len(matches) == 0 {
 		return nil, errs.NotFound(errs.CodeNetworkNotFound, fmt.Sprintf("model.NetworkItem not found: %s", networkID))
 	}
+	for _, match := range matches {
+		if match.ID == networkID {
+			return match, nil
+		}
+	}
 	if len(matches) > 1 {
 		return nil, errs.NotFound(errs.CodeNetworkNotFound,
 			fmt.Sprintf("model.NetworkItem ID is ambiguous: %s", networkID))

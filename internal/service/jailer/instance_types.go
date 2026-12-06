@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	instanceRecordSchemaVersion = uint32(6)
+	instanceRecordSchemaVersion = uint32(7)
 	maxInstanceRecordBytes      = 16 * 1024
 )
 
@@ -32,6 +32,14 @@ const (
 	instanceLifecycleActive    instanceLifecycle = "active"
 	instanceLifecycleCleaning  instanceLifecycle = "cleaning"
 	instanceLifecycleCleaned   instanceLifecycle = "cleaned"
+)
+
+type instanceRetirement string
+
+const (
+	instanceRetirementNone     instanceRetirement = "none"
+	instanceRetirementPending  instanceRetirement = "pending"
+	instanceRetirementComplete instanceRetirement = "complete"
 )
 
 type instanceRelayKind string
@@ -159,8 +167,10 @@ type instanceRecord struct {
 	vmID              string
 	networkPlacement  model.VMNetworkPlacement
 	lifecycle         instanceLifecycle
+	retirement        instanceRetirement
 	launchGeneration  uint64
 	cleanupGeneration uint64
+	stoppedRelease    releaseIdentity
 	launch            *instanceLaunchRecord
 	active            *instanceActiveIdentity
 }
@@ -196,12 +206,11 @@ func registerLaunchingInstanceRecord(
 		if existing.vmID != intent.vmID {
 			return instanceRecord{}, instanceValidationError("launching VM identity does not match existing authority")
 		}
-		if existing.lifecycle != instanceLifecycleCleaned {
-			return instanceRecord{}, errs.AlreadyExists(
-				errs.CodeVMAlreadyExists,
-				"vm already has live privileged authority",
-				errs.WithEntity(intent.vmID),
-			)
+		if err := existing.requireRelaunchable(); err != nil {
+			return instanceRecord{}, err
+		}
+		if err := existing.requireRelease(release); err != nil {
+			return instanceRecord{}, err
 		}
 		if existing.networkPlacement != intent.networkPlacement {
 			return instanceRecord{}, instanceValidationError("launch network placement differs from cleaned authority")
@@ -230,6 +239,7 @@ func registerLaunchingInstanceRecord(
 		vmID:              intent.vmID,
 		networkPlacement:  intent.networkPlacement,
 		lifecycle:         instanceLifecycleLaunching,
+		retirement:        instanceRetirementNone,
 		launchGeneration:  launchGeneration,
 		cleanupGeneration: cleanupGeneration,
 		launch:            launch,
@@ -238,6 +248,41 @@ func registerLaunchingInstanceRecord(
 		return instanceRecord{}, err
 	}
 	return record, nil
+}
+
+func (record instanceRecord) requireRelaunchable() error {
+	if err := record.requireNotRetiring(); err != nil {
+		return err
+	}
+	if record.lifecycle != instanceLifecycleCleaned {
+		return errs.AlreadyExists(
+			errs.CodeVMAlreadyExists,
+			"vm already has live privileged authority",
+			errs.WithEntity(record.vmID),
+		)
+	}
+	return nil
+}
+
+func (record instanceRecord) requireNotRetiring() error {
+	if record.retirement != instanceRetirementNone {
+		return instanceStateError(record.vmID, "vm identity is pending removal or retired")
+	}
+	return nil
+}
+
+func (record instanceRecord) releaseIdentity() releaseIdentity {
+	if record.launch != nil {
+		return record.launch.release
+	}
+	return record.stoppedRelease
+}
+
+func (record instanceRecord) requireRelease(release releaseIdentity) error {
+	if record.releaseIdentity() != release {
+		return instanceStateError(record.vmID, "release differs from recorded Firecracker and Jailer pair")
+	}
+	return nil
 }
 
 func activateInstanceRecord(
@@ -298,8 +343,18 @@ func completeInstanceCleanup(record instanceRecord) (instanceRecord, error) {
 		return instanceRecord{}, instanceStateError(record.vmID, "vm cleanup is not in progress")
 	}
 	record.lifecycle = instanceLifecycleCleaned
+	record.stoppedRelease = record.launch.release
 	record.launch = nil
 	record.active = nil
+	return record, nil
+}
+
+func completeInstanceRetirement(record instanceRecord) (instanceRecord, error) {
+	if record.lifecycle != instanceLifecycleCleaned || record.retirement != instanceRetirementPending {
+		return instanceRecord{}, instanceStateError(record.vmID, "vm retirement requires a pending cleaned instance")
+	}
+	record.retirement = instanceRetirementComplete
+	record.stoppedRelease = releaseIdentity{}
 	return record, nil
 }
 
@@ -374,6 +429,19 @@ func validateInstanceRecord(record instanceRecord) error {
 	if record.launchGeneration == 0 {
 		return instanceAtomicError("instance authority launch generation is invalid", nil)
 	}
+	switch record.retirement {
+	case instanceRetirementNone:
+	case instanceRetirementPending:
+		if record.lifecycle != instanceLifecycleCleaning && record.lifecycle != instanceLifecycleCleaned {
+			return instanceAtomicError("pending instance retirement requires cleaning or cleaned authority", nil)
+		}
+	case instanceRetirementComplete:
+		if record.lifecycle != instanceLifecycleCleaned {
+			return instanceAtomicError("completed instance retirement requires cleaned authority", nil)
+		}
+	default:
+		return instanceAtomicError("instance retirement phase is invalid", nil)
+	}
 	switch record.lifecycle {
 	case instanceLifecycleLaunching:
 		if record.cleanupGeneration == math.MaxUint64 || record.cleanupGeneration+1 != record.launchGeneration {
@@ -399,6 +467,13 @@ func validateInstanceRecord(record instanceRecord) error {
 		}
 	default:
 		return instanceAtomicError("instance authority lifecycle is invalid", nil)
+	}
+	if record.lifecycle == instanceLifecycleCleaned && record.retirement != instanceRetirementComplete {
+		if err := validateReleaseIdentityValue(record.stoppedRelease); err != nil {
+			return instanceAtomicError(err.Error(), nil)
+		}
+	} else if record.stoppedRelease != (releaseIdentity{}) {
+		return instanceAtomicError("unexpected stopped release in instance authority", nil)
 	}
 	if record.launch != nil {
 		if record.launch.networkPlacement != record.networkPlacement {

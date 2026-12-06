@@ -20,6 +20,7 @@ import (
 	"mvmctl/internal/infra"
 	"mvmctl/internal/infra/event"
 	"mvmctl/internal/infra/timinglog"
+	"mvmctl/internal/lib/authorityfs"
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/guestcontrolauth"
 	"mvmctl/internal/lib/model"
@@ -75,6 +76,9 @@ func (op *Operation) VMCreate(
 			errs.CodeVMNameCollision,
 			fmt.Sprintf("VM name(s) already exist: %s", strings.Join(existing, ", ")),
 		)
+	}
+	if err := op.refreshKnownReleases(ctx, system.RuntimeArch()); err != nil {
+		return nil, err
 	}
 	// Resolve shared state ONCE before the loop.
 	vmID := crypto.VMID(input.Name, time.Now().Format(time.RFC3339))
@@ -159,15 +163,6 @@ func (op *Operation) VMCreate(
 				resultCh <- vmCreateResult{idx: idx, vmID: vmID, err: execErr}
 				return
 			}
-			// Handle volumes (per VM, inside goroutine for independence).
-			if resolved.Volumes != nil && len(resolved.Volumes) > 0 {
-				op.Services.Volume.SetVolumesState(ctx, resolved.Volumes, model.VolumeStatusAttached, &vmInstance.ID)
-				vmInstance.VolumeIDs = make([]string, len(resolved.Volumes))
-				for i, v := range resolved.Volumes {
-					vmInstance.VolumeIDs[i] = v.ID
-				}
-				op.Repos.VM.Upsert(ctx, vmInstance)
-			}
 			// Audit log per VM.
 			op.AuditLog.LogOperation("vm.create", nil, fmt.Sprintf("name=%s", name))
 			resultCh <- vmCreateResult{idx: idx, vmID: vmID, vm: vmInstance}
@@ -225,14 +220,33 @@ func (op *Operation) vmBuilderCreate(
 			} else {
 				execErr = fmt.Errorf("failed to create VM instance model")
 			}
-		} else if err := op.Repos.VM.Upsert(ctx, vmInstance); err != nil {
-			execErr = fmt.Errorf("upsert VM: %w", err)
-		} else if builder.vsockCID > 0 && builder.vsockToken != "" {
-			if err := op.Services.Vsock.PersistConfig(ctx,
-				builder.vsockCID, builder.vmID, builder.name,
-				builder.vsockUDSPath, builder.vsockPort, builder.vsockToken,
-			); err != nil {
-				execErr = fmt.Errorf("persist vsock config: %w", err)
+		} else if err := op.Repos.VM.Create(ctx, vmInstance); err != nil {
+			execErr = fmt.Errorf("create VM record: %w", err)
+		} else {
+			builder.markCreated("vm_record")
+			if builder.vsockCID > 0 && builder.vsockToken != "" {
+				if err := op.Services.Vsock.PersistConfig(ctx,
+					builder.vsockCID, builder.vmID, builder.name,
+					builder.vsockUDSPath, builder.vsockPort, builder.vsockToken,
+				); err != nil {
+					execErr = fmt.Errorf("persist vsock config: %w", err)
+				}
+			}
+			if execErr == nil && len(resolved.Volumes) > 0 {
+				ids := make([]string, 0, len(resolved.Volumes))
+				for _, vol := range resolved.Volumes {
+					ids = append(ids, vol.ID)
+				}
+				if err := op.Repos.Volume.AttachConfiguredVolumes(
+					ctx,
+					vmInstance.ID,
+					ids,
+					op.admitVolumeBacking,
+				); err != nil {
+					execErr = fmt.Errorf("configure VM volumes: %w", err)
+				} else {
+					vmInstance.VolumeIDs = ids
+				}
 			}
 		}
 	}
@@ -622,7 +636,7 @@ func (op *Operation) vmBuilderCleanup(ctx context.Context, builder *VMCreateBuil
 	}
 	if builder.wasCreated("launch_attempted") {
 		if _, err := jailer.NewVMLifecycleClient().
-			Remove(ctx, jailer.VMCleanupRequest{VMID: builder.vmID}); err != nil {
+			Remove(ctx, jailer.VMRemoveRequest{VMID: builder.vmID, Force: true}); err != nil {
 			return fmt.Errorf("remove partial VM authority: %w", err)
 		}
 	}
@@ -630,12 +644,14 @@ func (op *Operation) vmBuilderCleanup(ctx context.Context, builder *VMCreateBuil
 		return fmt.Errorf("release partial VM lease: %w", err)
 	}
 	if builder.wasCreated("vm_dir") {
-		if err := os.RemoveAll(builder.vmDir); err != nil {
+		if err := authorityfs.RemoveVMCacheDirectory(ctx, op.CacheDir, builder.vmID); err != nil {
 			return fmt.Errorf("remove partial VM directory: %w", err)
 		}
 	}
-	if err := op.Repos.VM.Delete(ctx, builder.vmID); err != nil {
-		return fmt.Errorf("delete partial VM record: %w", err)
+	if builder.wasCreated("vm_record") {
+		if err := op.Repos.VM.Delete(ctx, builder.vmID); err != nil {
+			return fmt.Errorf("delete partial VM record: %w", err)
+		}
 	}
 	return nil
 }
@@ -669,36 +685,13 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 			},
 		}
 	}
-	results := make([]errs.OperationResult, 0)
-	// Report identifiers that couldn't be resolved
-	unresolvedCount := len(input.Identifiers) - len(vms)
-	if unresolvedCount > 0 {
-		slog.Warn(
-			"VM rm: identifier(s) could not be resolved",
-			"unresolved",
-			unresolvedCount,
-			"total",
-			len(input.Identifiers),
-		)
-		results = append(results, errs.OperationResult{
-			Status: "error", Code: string(errs.CodeVMNotFound),
-			Message: fmt.Sprintf("%d VM identifier(s) not found", unresolvedCount),
-		})
-	}
+	results := make([]errs.OperationResult, 0, len(vms))
 	repo := op.Repos.VM
 	for _, vmLocal := range vms {
-		vmDir := infra.GetVMDirByID(vmLocal.ID)
-		if err := vm.NewController(vmLocal, repo).Stop(ctx, input.Force); err != nil {
-			results = append(results, errs.OperationResult{
-				Status: "error", Code: "vm.remove_failed",
-				Item: vmLocal, Message: fmt.Sprintf("stop before remove '%s': %v", vmLocal.Name, err), Exception: err,
-			})
-			continue
-		}
 		// Root removes the exact process set and persistent endpoint authority before
 		// any caller-owned record or artifact can disappear.
 		if _, err := jailer.NewVMLifecycleClient().Remove(
-			ctx, jailer.VMCleanupRequest{VMID: vmLocal.ID},
+			ctx, jailer.VMRemoveRequest{VMID: vmLocal.ID, Force: input.Force},
 		); err != nil {
 			results = append(results, errs.OperationResult{
 				Status: "error", Code: string(errs.CodeVMCgroupCleanupFailed),
@@ -706,6 +699,14 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 			})
 			continue
 		}
+		if err := repo.UpdateStatus(ctx, vmLocal.ID, model.VMStatusStopped); err != nil {
+			results = append(results, errs.OperationResult{
+				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
+				Message: fmt.Sprintf("record stopped state for '%s': %v", vmLocal.Name, err), Exception: err,
+			})
+			continue
+		}
+		vmLocal.Status = model.VMStatusStopped
 		if err := op.Repos.Lease.ReleaseByVM(ctx, vmLocal.ID); err != nil {
 			results = append(results, errs.OperationResult{
 				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
@@ -720,27 +721,14 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 			})
 			continue
 		}
-		// Detach volumes
-		if len(vmLocal.VolumeIDs) > 0 {
-			var vols []*model.VolumeItem
-			for _, vid := range vmLocal.VolumeIDs {
-				v, _ := op.Repos.Volume.Get(ctx, vid)
-				if v != nil {
-					vols = append(vols, v)
-				}
-			}
-			if len(vols) > 0 {
-				_ = op.Services.Volume.SetVolumesState(ctx, vols, model.VolumeStatusAvailable, nil)
-			}
-		}
-		if err := os.RemoveAll(vmDir); err != nil {
+		if err := authorityfs.RemoveVMCacheDirectory(ctx, op.CacheDir, vmLocal.ID); err != nil {
 			results = append(results, errs.OperationResult{
 				Status: "error", Code: "vm.remove_failed", Item: vmLocal,
 				Message: fmt.Sprintf("remove files for '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
 		}
-		// Delete from DB
+		// The database clears exact volume ownership in the same delete.
 		if err := repo.Delete(ctx, vmLocal.ID); err != nil {
 			slog.Warn("failed to delete VM from DB", "vm", vmLocal.Name, "error", err)
 			results = append(results, errs.OperationResult{
@@ -765,26 +753,30 @@ func (op *Operation) VMPrune(ctx context.Context, dryRun bool, includeAll bool) 
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("Failed to list VMs: %v", err), err)
 	}
-	if err := op.reconcileVMRuntimeStatus(ctx, allVMs); err != nil {
+	if err := op.refreshVMRuntimeStatus(ctx, allVMs, !dryRun); err != nil {
 		return nil, err
 	}
 	var removed []string
+	var failures []error
 	for _, vm := range allVMs {
-		if vm.Status == model.VMStatusRunning || vm.Status == model.VMStatusStarting {
-			if !includeAll {
-				continue
-			}
+		if !includeAll && (vm.Status == model.VMStatusRunning || vm.Status == model.VMStatusStarting ||
+			vm.Status == model.VMStatusPaused) {
+			continue
 		}
 		if !dryRun {
 			result := op.VMRemove(ctx, inputs.VMInput{Identifiers: []string{vm.Name}, Force: true})
 			if result.HasErrors() {
-				slog.Warn("Failed to remove VM", "name", vm.Name, "error", infra.JoinStringsPtrs(result))
+				for _, failure := range result.Errors() {
+					failures = append(failures, errs.WrapMsg(
+						errs.CodeCacheCleanFailed, "prune VM "+vm.Name, failure.ToError(), errs.WithEntity(vm.Name),
+					))
+				}
 				continue
 			}
 		}
 		removed = append(removed, vm.Name)
 	}
-	return removed, nil
+	return removed, errors.Join(failures...)
 }
 
 // --- List / ToJSON ---
@@ -1221,7 +1213,7 @@ func (op *Operation) vmRespawnFirecracker(
 		socketPath := vm.RuntimePath(os.Geteuid(), v.ID, infra.VMConsoleSocketFilename)
 		v.RelaySocketPath = &socketPath
 	}
-	if err := op.Repos.VM.Upsert(ctx, v); err != nil {
+	if err := op.Repos.VM.RecordLaunch(ctx, v); err != nil {
 		_, cleanupErr := jailer.NewVMLifecycleClient().Cleanup(
 			context.WithoutCancel(ctx), jailer.VMCleanupRequest{VMID: v.ID},
 		)

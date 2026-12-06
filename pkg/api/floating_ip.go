@@ -7,6 +7,7 @@ import (
 	"mvmctl/internal/core/network"
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/model"
+	networkservice "mvmctl/internal/service/network"
 	"mvmctl/pkg/api/inputs"
 )
 
@@ -68,11 +69,18 @@ func (op *Operation) FloatingIPRemove(
 	ctx context.Context,
 	input inputs.FloatingIPInput,
 ) (*model.FloatingIPItem, error) {
-	item, err := op.FloatingIPGet(ctx, input)
+	if err := input.Validate(); err != nil {
+		return nil, err
+	}
+	managedNetwork, err := (inputs.FloatingIPNetworkInput{Network: input.Network}).Resolve(ctx, op.Repos.Network)
 	if err != nil {
 		return nil, err
 	}
-	removed, err := op.Services.Network.RemoveFloatingIP(ctx, item)
+	item, err := op.resolveFloatingIPMutation(ctx, managedNetwork.ID, input.Identifier)
+	if err != nil {
+		return nil, err
+	}
+	removed, err := op.floatingIPAuthority.RemoveFloatingIP(ctx, item)
 	if err != nil {
 		return nil, err
 	}
@@ -82,4 +90,16 @@ func (op *Operation) FloatingIPRemove(
 		"",
 	)
 	return removed, nil
+}
+
+func (op *Operation) resolveFloatingIPMutation(
+	ctx context.Context,
+	networkID, selector string,
+) (*model.FloatingIPItem, error) {
+	request := networkservice.FloatingIPGetRequest{ID: selector, NetworkID: networkID}
+	if request.Validate() == nil {
+		// Exact inspection includes retirement records and keeps a same-name live resource out of this retry.
+		return op.floatingIPAuthority.InspectFloatingIP(ctx, &model.FloatingIPItem{ID: selector, NetworkID: networkID})
+	}
+	return network.NewFloatingIPResolver(op.floatingIPAuthority).Resolve(ctx, networkID, selector)
 }

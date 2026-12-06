@@ -246,6 +246,12 @@ func (roots *instanceAuthorityRoots) releaseReferencedByOwner(
 			)
 		}
 		record, found, readErr := directories.readRecord(ctx, vmID)
+		if readErr == nil && found && record.retirement == instanceRetirementComplete {
+			// A terminal rename is visible even if the writer's directory sync failed.
+			if err := roots.deps.fsync(ctx, stateFD); err != nil {
+				readErr = instanceAtomicError("seal completed VM retirement", err)
+			}
+		}
 		releaseErr := vmLock.Release(context.WithoutCancel(ctx))
 		closeErr := authority.Release(context.WithoutCancel(ctx))
 		if readErr != nil {
@@ -264,8 +270,7 @@ func (roots *instanceAuthorityRoots) releaseReferencedByOwner(
 		if !found {
 			return false, instanceAtomicError("instance authority record disappeared while locked", nil)
 		}
-		if (record.lifecycle == instanceLifecycleLaunching || record.lifecycle == instanceLifecycleActive ||
-			record.lifecycle == instanceLifecycleCleaning) && record.launch.release == release {
+		if record.releaseIdentity() == release {
 			return true, nil
 		}
 	}

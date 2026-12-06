@@ -184,3 +184,99 @@ func TestRepositoryPersistsClosedVMNetworkPlacement(t *testing.T) {
 		})
 	}
 }
+
+func TestRepositoryFindBySSHKeyIDMatchesExactStoredValue(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	repo := vm.NewRepository(database)
+	item := &model.VMItem{
+		ID: "vm-id", Name: "test-vm", Status: model.VMStatusStopped,
+		NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID:          "image-id", KernelID: "kernel-id", BinaryID: "firecracker-id",
+		ConfigPath: "/config", CloudInitMode: "off", VCPUCount: 1, MemSizeMiB: 128, DiskSizeMiB: 64,
+		RootfsPath: "/rootfs", RootfsSuffix: ".ext4",
+		SSHKeys: []string{"testXkey", `old"key`, "SHA256:Reference"},
+	}
+	require.NoError(t, repo.Upsert(ctx, item))
+
+	for _, tc := range []struct {
+		selector string
+		wantIDs  []string
+	}{
+		{selector: "test_key"},
+		{selector: "SHA256:reference"},
+		{selector: `old"key`, wantIDs: []string{"vm-id"}},
+		{selector: "SHA256:Reference", wantIDs: []string{"vm-id"}},
+	} {
+		t.Run(tc.selector, func(t *testing.T) {
+			rows, err := repo.FindBySSHKeyID(ctx, tc.selector)
+			require.NoError(t, err)
+			var ids []string
+			for _, row := range rows {
+				ids = append(ids, row.ID)
+			}
+			assert.Equal(t, tc.wantIDs, ids)
+		})
+	}
+}
+
+func TestRepositoryDeleteReleasesOnlyOwnedVolumes(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	repo := vm.NewRepository(database)
+	item := &model.VMItem{ID: "target", Name: "target", NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID: "image", KernelID: "kernel", BinaryID: "binary", VolumeIDs: []string{"reassigned"}}
+	require.NoError(t, repo.Create(ctx, item))
+	_, err = database.ExecContext(ctx, `INSERT INTO volumes
+		(id, name, size_bytes, cache_type, path, status, vm_id)
+		VALUES ('unlisted', 'unlisted', 1, 'unsafe', '/owned', 'attached', 'target'),
+		       ('reassigned', 'reassigned', 1, 'unsafe', '/other', 'attached', 'other')`)
+	require.NoError(t, err)
+
+	require.NoError(t, repo.Delete(ctx, item.ID))
+
+	type volumeState struct {
+		ID     string         `db:"id"`
+		Status string         `db:"status"`
+		Owner  sql.NullString `db:"vm_id"`
+	}
+	var volumes []volumeState
+	require.NoError(t, database.SelectContext(ctx, &volumes, "SELECT id, status, vm_id FROM volumes ORDER BY id"))
+	if diff := cmp.Diff([]volumeState{
+		{ID: "reassigned", Status: "attached", Owner: sql.NullString{String: "other", Valid: true}},
+		{ID: "unlisted", Status: "available"},
+	}, volumes); diff != "" {
+		t.Errorf("volume ownership after VM removal (-want +got):\n%s", diff)
+	}
+}
+
+func TestRepositoryRecordLaunchPreservesCurrentVolumesAndCannotRecreateVM(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	repo := vm.NewRepository(database)
+	item := &model.VMItem{ID: "vm", Name: "vm", NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID: "image", KernelID: "kernel", BinaryID: "binary", VolumeIDs: []string{"current"}}
+	require.NoError(t, repo.Create(ctx, item))
+	staleLaunch := *item
+	staleLaunch.VolumeIDs = []string{"removed"}
+	staleLaunch.Status, staleLaunch.PID = model.VMStatusRunning, 1234
+	require.NoError(t, repo.RecordLaunch(ctx, &staleLaunch))
+	current, err := repo.Get(ctx, item.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, item.VolumeIDs, current.VolumeIDs)
+	assert.Equal(t, model.VMStatusRunning, current.Status)
+	assert.Equal(t, 1234, current.PID)
+
+	require.NoError(t, repo.Delete(ctx, item.ID))
+	require.Error(t, repo.RecordLaunch(ctx, &staleLaunch))
+	current, err = repo.Get(ctx, item.ID)
+	require.NoError(t, err)
+	assert.Nil(t, current)
+}

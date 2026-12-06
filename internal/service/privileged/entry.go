@@ -121,6 +121,7 @@ func Run(ctx context.Context, args []string) error {
 		trustedRelease: trustedReleaseHandlerEffects{
 			install: trustedRelease.Install,
 			remove:  trustedRelease.Remove,
+			observe: trustedRelease.Observe,
 		},
 		floatingIPDelegation: floatingIPDelegationHandlerEffects{
 			grant:       grantFloatingIPDelegationWithWorker,
@@ -238,6 +239,7 @@ func run(
 	if err := authorizeCaller(caller, deps.authorization); err != nil {
 		return deliverPreDispatchError(ctx, endpoint, request.action, err, deps.control)
 	}
+	caller.peerPID = peer.Pid
 	disposition, err := dispatch(ctx, request, endpoint, caller, deps)
 	if err != nil && disposition == dispatchUnhandled {
 		return deliverOperationError(ctx, endpoint, request.action, err, deps.control)
@@ -402,8 +404,10 @@ func dispatch(
 		return dispatchHandled, handleVMAPIBroker(ctx, endpoint, caller, request.action, deps.control)
 	case jailer.HostVsockOpenAction:
 		return dispatchHandled, handleHostVsockOpen(ctx, endpoint, caller, deps.control)
-	case jailer.VMAbortAction, jailer.VMCleanupAction, jailer.VMRemoveAction:
+	case jailer.VMAbortAction, jailer.VMCleanupAction:
 		return dispatchHandled, handleVMCleanup(ctx, endpoint, caller, request.action, deps.control)
+	case jailer.VMRemoveAction:
+		return dispatchHandled, handleVMRemove(ctx, endpoint, caller, deps.control)
 	case network.NetworkTrafficPolicyApplyAction:
 		return dispatchHandled, handleApplyNetworkTrafficPolicy(ctx, endpoint, caller, deps.control)
 	case network.VMTrafficPolicyApplyAction:
@@ -450,6 +454,8 @@ func dispatch(
 		)
 	case jailer.TrustedReleaseInstallAction:
 		return dispatchHandled, handleTrustedReleaseInstall(ctx, endpoint, deps.trustedRelease, deps.control)
+	case jailer.TrustedReleaseObserveAction:
+		return dispatchHandled, handleTrustedReleaseObserve(ctx, endpoint, deps.trustedRelease, deps.control)
 	case jailer.TrustedReleaseRemoveAction:
 		return dispatchHandled, handleTrustedReleaseRemove(ctx, endpoint, deps.trustedRelease, deps.control)
 	case loopmount.VMProvisionAction:

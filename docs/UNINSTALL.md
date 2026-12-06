@@ -47,13 +47,16 @@ paths that would include the external default asset mirror are refused.
 
 ## If cleanup stops
 
-The script uses `mvm cache clean --force` for each selected cache, then `mvm host reset` before deleting root
-authority. A cleanup or ownership error stops the operation. Completed deletions are not rolled back; remaining
+The script uses `mvm cache clean --force` for each selected cache. It retires VMs, snapshots, and volumes before
+their dependencies, then runs `mvm host reset` before deleting root authority. A cleanup or ownership error stops
+the operation. Completed deletions are not rolled back; remaining
 files and the error identify what needs attention. Do not replace the refusal with `rm -rf` or flush host firewall
 rules. Unknown files, incompatible legacy layouts, changed administrator state and unresolved runtime ownership
 need diagnosis with a compatible installation.
 
-Once host reset completes, a retry can finish removing installation files. If the final directory removal is
+If ordinary cache deletion stops after protected retirement, a retry requires the original cache and its retained
+quarantine to match the root record. Once host reset completes, a retry can finish removing installation files.
+If the final directory removal is
 interrupted, the retained root-only `/var/lib/.mvmctl-uninstall` may require administrator inspection; a retry
 requires its reset records to remain intact.
 

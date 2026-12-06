@@ -23,6 +23,7 @@ type KeyCreateInput struct {
 
 // ResolvedKeyCreateInput specifies resolved key create input.
 type ResolvedKeyCreateInput struct {
+	Managed    bool
 	Name       string
 	Algorithm  string
 	Bits       *int
@@ -93,6 +94,7 @@ func (i *KeyCreateInput) Resolve() (*ResolvedKeyCreateInput, error) {
 		bits = &i.Bits
 	}
 	return &ResolvedKeyCreateInput{
+		Managed:    i.OutputDir == "",
 		Name:       i.Name,
 		Algorithm:  algorithm,
 		Bits:       bits,

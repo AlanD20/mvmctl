@@ -244,3 +244,70 @@ func TestOperatorFloatingIPReleaseValidationRemainsBeforeEffects(t *testing.T) {
 	require.NotContains(t, domain.Details, "outcome_unknown")
 	require.Nil(t, operatorFloatingIPReleaseOutcome("id", true, nil))
 }
+
+func TestOperatorFloatingIPReleaseResumesExactDurableFence(t *testing.T) {
+	for _, phase := range []floatingIPPhase{floatingIPFencing, floatingIPFenced} {
+		t.Run(string(phase), func(t *testing.T) {
+			ctx := t.Context()
+			_, store := floatingIPStoreFixture(t)
+			records := floatingIPAssociationRecords()
+			for index, record := range records {
+				var before *floatingIPRecord
+				if index > 0 {
+					before = &records[index-1]
+				}
+				require.NoError(t, store.persist(ctx, record, before))
+			}
+			owned := records[len(records)-1]
+			pending := owned
+			pending.Revision++
+			pending.Generation++
+			pending.Phase, pending.Operation = floatingIPFencing, floatingIPRelease
+			pending.BeforeOwner, pending.Owner = owned.Owner, floatingIPOwner{}
+			require.NoError(t, store.persist(ctx, pending, &owned))
+			if phase == floatingIPFenced {
+				fenced := pending
+				fenced.Revision++
+				fenced.Phase = floatingIPFenced
+				require.NoError(t, store.persist(ctx, fenced, &pending))
+				pending = fenced
+			}
+
+			_, err := prepareOperatorFloatingIPRelease(pending, pending.Generation)
+			require.Error(t, err, "the current pending generation cannot stand in for the original generation")
+			other := pending
+			other.Operation = floatingIPRecover
+			_, err = prepareOperatorFloatingIPRelease(other, owned.Generation)
+			require.Error(t, err, "the release command cannot take over a distinct recovery operation")
+			replay, err := prepareOperatorFloatingIPRelease(pending, owned.Generation)
+			require.NoError(t, err)
+			require.Equal(t, pending, replay)
+
+			sync := store.owner.deps.fsync
+			store.owner.deps.fsync = func(context.Context, int) error { return unix.EIO }
+			tx := &managedNetworkTransaction{firewall: &firewall.MutationLease{}}
+			_, err = publishOperatorFloatingIPRelease(ctx, tx, store, pending, replay)
+			require.ErrorIs(t, err, unix.EIO, "a visible fence intent must be durable before starting kernel effects")
+			store.owner.deps.fsync = sync
+			_, err = publishOperatorFloatingIPRelease(ctx, tx, store, pending, replay)
+			require.Error(t, err)
+			require.Equal(t, errs.CodeNetworkFirewallFailed, errs.AsDomainError(err).Code)
+			got, _, _, found, err := store.read(ctx, pending.ID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, pending, got, "a failed fencing retry preserves its exact pending journal")
+
+			// A proven kernel fence permits the real store completion without advancing the generation again.
+			completed, err := completeFloatingIPRecovery(ctx, store, got)
+			require.NoError(t, err)
+			got, _, _, found, err = store.read(ctx, pending.ID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, completed, got)
+			require.Equal(t, owned.Generation+1, got.Generation)
+			require.Equal(t, floatingIPUnassociated, got.Phase)
+			_, err = prepareOperatorFloatingIPRelease(got, owned.Generation)
+			require.Error(t, err, "a terminal record cannot attest which release action completed")
+		})
+	}
+}

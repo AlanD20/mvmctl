@@ -22,3 +22,10 @@ type PolicyReceipt struct {
 func policyOwnershipConflict() error {
 	return errs.New(errs.CodePolicyAlreadyExists, "policy ownership changed or recorded incarnation is absent")
 }
+
+func matchesTrafficPolicyRemoval(currentClaim, currentIncarnation, claim, incarnation string) bool {
+	if incarnation != "" {
+		return currentClaim == claim && currentIncarnation == incarnation
+	}
+	return claim == "" || currentClaim == claim
+}

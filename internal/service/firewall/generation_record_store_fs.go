@@ -102,6 +102,12 @@ func openGenerationRecordStore(
 	ctx context.Context,
 	deps generationRecordStoreDeps,
 	policy generationRecordStorePolicy,
+) (*generationRecordStore, error) {
+	return openGenerationRecordStoreMode(ctx, deps, policy, true)
+}
+
+func openGenerationRecordStoreMode(
+	ctx context.Context, deps generationRecordStoreDeps, policy generationRecordStorePolicy, create bool,
 ) (_ *generationRecordStore, returnErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, generationAuthorityError("open firewall generation record store", err, nil)
@@ -143,7 +149,7 @@ func openGenerationRecordStore(
 		if index >= 3 {
 			resolve = generationRecordManagedResolve
 		}
-		fd, openErr := openGenerationRecordDirectory(ctx, deps, parentFD, name, directoryClass, resolve, policy)
+		fd, openErr := openGenerationRecordDirectory(ctx, deps, parentFD, name, directoryClass, resolve, policy, create)
 		if openErr != nil {
 			return nil, openErr
 		}
@@ -190,6 +196,7 @@ func openGenerationRecordDirectory(
 	directoryClass generationRecordDirectoryClass,
 	resolve uint64,
 	policy generationRecordStorePolicy,
+	create bool,
 ) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return -1, generationAuthorityError("open firewall generation directory "+name, err, nil)
@@ -204,7 +211,7 @@ func openGenerationRecordDirectory(
 		}
 		return fd, nil
 	}
-	if directoryClass == generationRecordAncestorDirectory || !errors.Is(err, unix.ENOENT) {
+	if !create || directoryClass == generationRecordAncestorDirectory || !errors.Is(err, unix.ENOENT) {
 		return -1, generationAuthorityError("open firewall generation directory "+name, err, nil)
 	}
 	if err := ctx.Err(); err != nil {

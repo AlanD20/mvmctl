@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
 	"mvmctl/internal/lib/model"
@@ -67,6 +68,26 @@ func (service *Service) HasFloatingIPs(ctx context.Context, networkID string) (b
 	return len(page.Items) != 0, nil
 }
 
+// invalidateRetiredFloatingIPs uses only exact root-observed tombstones to repair local policy projection.
+func (service *Service) invalidateRetiredFloatingIPs(ctx context.Context, networkID string) error {
+	request := networkservice.FloatingIPListRequest{NetworkID: networkID, Retired: true}
+	for {
+		page, err := service.floating.ListFloatingIPs(ctx, request)
+		if err != nil {
+			return err
+		}
+		for _, record := range page.Items {
+			if err := service.trafficRepo.InvalidateByFloatingIP(ctx, record.ID); err != nil {
+				return err
+			}
+		}
+		if page.NextID == "" {
+			return nil
+		}
+		request.AfterID = page.NextID
+	}
+}
+
 // RemoveFloatingIP retires the exact generation the caller observed.
 func (service *Service) RemoveFloatingIP(
 	ctx context.Context,
@@ -80,10 +101,19 @@ func (service *Service) RemoveFloatingIP(
 		return nil, err
 	}
 	if err := service.trafficRepo.InvalidateByFloatingIP(ctx, item.ID); err != nil {
+		slog.Error("failed to clean up retired floating-IP projections", "id", item.ID, "error", err)
 		return nil, errs.WrapMsg(
 			errs.CodeDatabaseError,
-			"floating IP retired but local policy projection cleanup failed; retry policy removal", err,
-			errs.WithDetails(map[string]any{"root_resource_retired": true, "projection_failed": true}))
+			fmt.Sprintf(
+				"floating IP retirement committed and local policy cleanup failed. Retry removal using full ID %s",
+				item.ID,
+			),
+			err,
+			errs.WithDetails(map[string]any{
+				"id": item.ID, "network_id": item.NetworkID, "generation": result.Generation,
+				"root_resource_retired": true, "projection_failed": true,
+			}),
+		)
 	}
 	return floatingIPProjection(result), nil
 }

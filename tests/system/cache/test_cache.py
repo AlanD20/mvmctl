@@ -35,7 +35,6 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -44,7 +43,6 @@ from tests.system.conftest import (
     _json_success_data,
     _run_mvm,
     _unique_subnet,
-    ensure_vm_deps,
 )
 
 pytestmark = [pytest.mark.system, pytest.mark.domain_cache]
@@ -73,6 +71,7 @@ class _SelectedCacheCase:
         self.config_dir = config_dir
         self.attempted = {"key": set(), "network": set()}
         self.identities = {}
+        self.key_files = {}
         self.initialized = False
 
     def initialize(self):
@@ -113,10 +112,10 @@ class _SelectedCacheCase:
         self.identities[("key", name)] = data["id"]
         assert data["is_default"] is False
         assert any(row["id"] == data["id"] for row in _cache_inventory(self.runner_vm)["key"])
-        for key_path in (data["public_key_path"], data["private_key_path"]):
-            path = Path(key_path)
-            assert path.is_relative_to(self.cache_dir)
-            assert stat.S_ISREG(path.lstat().st_mode)
+        for field, suffix in (("public_key_path", ".pub"), ("private_key_path", "")):
+            path = self.cache_dir / "keys" / f"{name}{suffix}"
+            assert Path(data[field]) == path
+            self.key_files[path] = _prune_backing(path)
 
     def create_network(self):
         name = f"cache-net-{uuid.uuid4().hex[:10]}"
@@ -150,7 +149,7 @@ class _SelectedCacheCase:
 
     def cleanup(self):
         failures = []
-        if not self.initialized:
+        if not self.initialized or not os.path.lexists(self.cache_dir):
             return failures
         for domain in ("network", "key"):
             for name in self.attempted[domain]:
@@ -170,18 +169,14 @@ class _SelectedCacheCase:
                             bridge = shlex.quote(row["bridge"])
                             absent = _guest_run(self.runner_vm, f"ip link show dev {bridge}", check=False)
                             assert absent.returncode != 0, absent.stdout
-                        else:
-                            for key_path in (row["public_key_path"], row["private_key_path"]):
-                                path = Path(key_path)
-                                assert path.is_relative_to(self.cache_dir)
-                                with pytest.raises(FileNotFoundError):
-                                    path.lstat()
                     if domain == "key":
                         # A failed creation must not leave an unpublished keypair.
-                        # Preserve unexpected remnants and fail rather than erase evidence.
                         for suffix in ("", ".pub"):
-                            with pytest.raises(FileNotFoundError):
-                                (self.cache_dir / "keys" / f"{name}{suffix}").lstat()
+                            path = self.cache_dir / "keys" / f"{name}{suffix}"
+                            if os.path.lexists(path):
+                                assert _prune_backing(path) == self.key_files[path]
+                                path.unlink()
+                            assert not os.path.lexists(path), path
                 except (Exception, pytest.fail.Exception) as error:
                     failures.append(f"{domain} cleanup {name}: {error!r}")
             try:
@@ -567,6 +562,20 @@ def _prune_backing(path, *, digest=True):
         content = hashlib.file_digest(source, "sha256").hexdigest() if digest else None
         assert os.fstat(source.fileno()).st_size == info.st_size, path
     return _prune_metadata(info), info.st_size, content
+
+
+def _seed_warm_image(cache):
+    ready = cache / "tmp" / "ready"
+    ready.mkdir(parents=True, exist_ok=True)
+    ready.chmod(0o700)
+    image = ready / f"{uuid.uuid4().hex}{uuid.uuid4().hex}.ext4"
+    temporary = image.with_suffix(".ext4.tmp")
+    lock = image.with_suffix(".ext4.lock")
+    for path in (image, temporary):
+        with path.open("xb") as output:
+            output.write(b"selected-cache-warm-image\n")
+    lock.touch(mode=0o600, exist_ok=False)
+    return image, temporary, lock
 
 
 def _prune_row_identity(domain, row):
@@ -1084,13 +1093,8 @@ class _OwnedCachePrune:
         return boot_id
 
     def preview_marker(self):
-        ready = self.cache_dir / "tmp" / "ready"
-        ready.mkdir(parents=True, exist_ok=True)
-        path = ready / f"preview-{uuid.uuid4().hex}"
-        with path.open("xb") as target:
-            self.staging[path] = (_prune_metadata(os.fstat(target.fileno())), None)
-            target.write(b"owned-warm-preview-must-survive\n")
-        self.staging[path] = (_prune_metadata(path.lstat()), _prune_backing(path))
+        for path in _seed_warm_image(self.cache_dir):
+            self.staging[path] = (_prune_metadata(path.lstat()), _prune_backing(path))
 
     def vm_runtime(self, row):
         inspected = _json_success_data(
@@ -1598,7 +1602,6 @@ class _SnapshotVolumeCacheRetirement(_OwnedCachePrune):
         self.snapshot_id = None
         self.source_volume = None
         self.volume_source = None
-        self.authority_after_removal = None
         self.mirror_receipts = {}
 
     def native(self, *args, timeout=60, lifecycle=False):
@@ -1684,38 +1687,47 @@ class _SnapshotVolumeCacheRetirement(_OwnedCachePrune):
         self.resources = _JailerResources(self.runner_vm)
         self.token = _resources.set(self.resources)
 
-    def remove_assets(self):
+    def finish(self, authority_before, snapshot_id, volume_id):
+        expected = {snapshot_id, volume_id}
         for domain in ("kernel", "image"):
             for identifier in self.receipts[domain]:
                 self.check_bindings(domain, identifier)
-                data = _json_success_data(self.native(
-                    domain, "rm", identifier, "--force", "--json", timeout=120,
-                ).stdout, dict)
-                assert len(data["items"]) == 1 and data["items"][0]["error"] is None
-                assert data["items"][0]["result"]["code"] == f"{domain}.removed"
-                self.assert_absent(domain, identifier)
-            assert not self.inventory(domain)
+                expected.add(identifier)
         for path, (identity, content) in self.staging.items():
             assert _prune_metadata(path.lstat()) == identity and _prune_backing(path) == content
-            path.unlink()  # Only this exact caller-created conversion, never protected/root data.
-        self.staging.clear()
-
-    def finish(self):
-        self.resources.cleanup()
-        self.remove_assets()
-        self.authority_after_removal = self.authority("removed")
+        assert {row["id"] for row in self.resources.rows("snapshot")} == {snapshot_id}
+        assert {row["id"] for row in self.resources.rows("volume")} == {volume_id}
+        assert not self.resources.rows("vm")
+        preview = _json_success_data(self.native(
+            "cache", "prune", "--all", "--dry-run", "--json",
+        ).stdout, dict)
+        assert not {snapshot_id, volume_id}.intersection(preview["pruned_ids"] or [])
+        assert not preview["failed_ids"] and not preview["had_running_vms"]
+        clean_preview = _json_success_data(self.native(
+            "cache", "clean", "--force", "--dry-run", "--json",
+        ).stdout, dict)
+        assert clean_preview["cache_dir_planned"] is True and clean_preview["cache_dir_removed"] is False
+        assert set(clean_preview["prune_result"]["pruned_ids"]) == expected, clean_preview
+        assert {row["id"] for row in self.resources.rows("snapshot")} == {snapshot_id}
+        assert {row["id"] for row in self.resources.rows("volume")} == {volume_id}
         result = self.native("cache", "clean", "--force", "--json", timeout=210)
         data = _json_success_data(result.stdout, dict)
         assert data["cache_dir"] == str(self.cache_dir) and data["cache_dir_removed"] is True
-        assert not data["prune_result"]["failed_ids"] and not data["prune_result"]["had_running_vms"]
-        self.cleaned = True
+        assert data.get("cache_dir_planned", False) is False
+        prune = data["prune_result"]
+        assert set(prune["pruned_ids"]) == expected and len(prune["pruned_ids"]) == len(expected), prune
+        assert not prune["failed_ids"] and not prune["had_running_vms"]
         assert not os.path.lexists(self.cache_dir)
         assert not os.path.lexists(self.cache_dir / ".mvm-protected")
+        self.cleaned = True
         after = self.authority("terminal")
-        for field in ("anchor", "snapshot_locks", "snapshot_lock", "store_use_lock", "bindings", "volume_removal"):
-            assert after[field] == self.authority_after_removal[field], field
-        assert after["store"]["store"] == self.authority_after_removal["store"]["store"]
-        assert after["store"]["snapshot_locks"] == self.authority_after_removal["store"]["snapshot_locks"]
+        for field in ("anchor", "snapshot_locks", "snapshot_lock", "store_use_lock", "volume_removal"):
+            assert after[field] == authority_before[field], field
+        assert after["bindings"].keys() == authority_before["bindings"].keys()
+        for binding, prior in authority_before["bindings"].items():
+            assert after["bindings"][binding]["logical_lock"] == prior["logical_lock"], binding
+        for field in ("store", "snapshot_locks"):
+            assert after["store"][field] == authority_before["store"][field], field
         self.terminal_complete = True
 
     def cleanup(self):
@@ -1723,7 +1735,7 @@ class _SnapshotVolumeCacheRetirement(_OwnedCachePrune):
 
         failures = []
         try:
-            if self.resources is not None and not self.cleaned:
+            if self.resources is not None and not self.cleaned and os.path.lexists(self.cache_dir):
                 self.resources.cleanup()
         except (Exception, pytest.fail.Exception) as error:
             failures.append(f"exact lifecycle cleanup: {error!r}")
@@ -1908,7 +1920,8 @@ assert request['qualification_host'] and (
 assert request['owner'] == 1000 and Path('/proc/sys/kernel/random/boot_id').read_text().strip() == request['boot']
 assert uuid.UUID(hex=request['token']).hex == request['token']
 BOUND = request
-base = Path('/var/lib/mvmctl') / ('qa-cache-retirement-' + BOUND['token'])
+# The operator must traverse the fixture mount. Keep it beside the private authority tree.
+base = Path('/var/lib') / ('mvmctl-qa-cache-retirement-' + BOUND['token'])
 image, mount, receipt = base / 'backing.ext4', base / 'mount', base / 'mount-receipt.json'
 operator = mount / 'operator-1000'
 action = request['action']
@@ -1963,6 +1976,7 @@ def loop_binding(loop):
 
 for path in (Path('/'), Path('/var'), Path('/var/lib'), Path('/var/lib/mvmctl')):
     root_directory(path)
+assert base.parent.stat().st_dev == Path('/var/lib/mvmctl').stat().st_dev
 if action == 'provision':
     assert not os.path.lexists(base), 'never adopt an existing QA mount/backing'
     space = os.statvfs(base.parent)
@@ -2088,8 +2102,8 @@ def _retirement_distinct_parent(runner_vm, output, provisioned):
     ), "administrator fault requires explicit exact qualification-host admission"
     receipt = Path(provisioned["receipt"])
     base = receipt.parent
-    assert base.parent == Path("/var/lib/mvmctl") and receipt.name == "mount-receipt.json"
-    prefix = "qa-cache-retirement-"
+    assert base.parent == Path("/var/lib") and receipt.name == "mount-receipt.json"
+    prefix = "mvmctl-qa-cache-retirement-"
     assert base.name.startswith(prefix) and uuid.UUID(hex=base.name[len(prefix):]).hex == base.name[len(prefix):]
     info = receipt.lstat()
     assert info.st_uid == info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o644
@@ -2217,28 +2231,38 @@ class _CacheMiscArtifacts:
         ready = cache / "tmp" / "ready"
         ready.mkdir(parents=True, exist_ok=True)
         artifacts = [appliance / name for name in ("kernel", "initrd", "root")]
-        artifacts.extend((cache / "bin" / "owned-force-artifact", ready / "owned-force-warm"))
+        artifacts.append(cache / "bin" / "owned-force-artifact")
         for path in artifacts:
             with path.open("xb") as target:
                 target.write(b"exact-selected-cache-misc-artifact\n")
+        warm, temporary, lock = _seed_warm_image(cache)
+        artifacts.extend((warm, temporary))
         # _SelectedCacheCase.initialize also creates this case-owned marker.
         marker = ready / "preview-sentinel"
+        retained = [lock]
         if marker.is_file():
             assert marker.read_bytes() == b"cache-preview-must-preserve-this-file\n"
-            artifacts.append(marker)
+            retained.append(marker)
         self.files = {path: _prune_backing(path) for path in artifacts}
+        self.retained = {path: _prune_backing(path) for path in retained}
         self.directories = {
             path: _prune_metadata(path.lstat()) for path in (appliance, cache / "bin")
         }
 
     def assert_bound(self):
-        for path, receipt in self.files.items():
+        for path, receipt in (self.files | self.retained).items():
             assert _prune_backing(path) == receipt, path
         for path, receipt in self.directories.items():
             assert _prune_metadata(path.lstat()) == receipt, path
 
-    def assert_absent(self):
-        for path in (*self.files, *self.directories):
+    def assert_absent(self, *, entire_cache=False):
+        removed = (*self.files, *self.directories)
+        if entire_cache:
+            removed += tuple(self.retained)
+        else:
+            for path, receipt in self.retained.items():
+                assert _prune_backing(path) == receipt, path
+        for path in removed:
             with pytest.raises(FileNotFoundError):
                 path.lstat()
 
@@ -2382,6 +2406,7 @@ def _require_protected_clean_case(case):
 def _reinitialize_cleaned_cache(case, data, expected_ids, config_before):
     """Acknowledge checked removal before admitting a fresh cache incarnation."""
     assert data["cache_dir"] == str(case.cache_dir) and data["cache_dir_removed"] is True, data
+    assert data.get("cache_dir_planned", False) is False, data
     prune = data["prune_result"]
     assert set(prune["pruned_ids"]) == expected_ids and len(prune["pruned_ids"]) == len(expected_ids), prune
     assert not prune["failed_ids"] and prune["had_running_vms"] is False, prune
@@ -2538,6 +2563,7 @@ class TestCachePruneDryRun:
     ):
         """Aggregate preview preserves both selected cache and global guestfs state."""
         selected_cache_case.prepare()
+        _seed_warm_image(selected_cache_case.cache_dir)
         before = selected_cache_case.snapshot()
         sentinel_before = guestfs_preview_sentinel.snapshot()
         data = _json_success_data(
@@ -2675,6 +2701,7 @@ class TestCacheClean:
     def test_cache_clean_dry_run(self, runner_vm, selected_cache_case, guestfs_preview_sentinel):
         """Clean preview preserves selected cache and the global appliance sentinel."""
         selected_cache_case.prepare()
+        _seed_warm_image(selected_cache_case.cache_dir)
         before = selected_cache_case.snapshot()
         sentinel_before = guestfs_preview_sentinel.snapshot()
         data = _json_success_data(
@@ -2684,9 +2711,9 @@ class TestCacheClean:
         assert guestfs_preview_sentinel.snapshot() == sentinel_before
         assert selected_cache_case.snapshot() == before
         assert data["cache_dir"] == str(selected_cache_case.cache_dir)
-        assert data["cache_dir_removed"] is True  # Planned removal, not an actual deletion.
-        assert "warm_images" in data["prune_result"]["pruned_ids"]
-        assert "guestfs_state" not in data["prune_result"]["pruned_ids"]
+        assert data["cache_dir_planned"] is True
+        assert data["cache_dir_removed"] is False
+        assert not {"warm_images", "guestfs_state"}.intersection(data["prune_result"]["pruned_ids"] or [])
         assert not data["prune_result"]["failed_ids"]
         assert data["prune_result"]["had_running_vms"] is False
 
@@ -2699,7 +2726,7 @@ class TestCacheClean:
         self, runner_vm, owned_cache_prune, owned_cache_preservation, tmp_path,
         monkeypatch, record_property,
     ):
-        """Root host cleanup and cache's process scan independently refuse the live VM."""
+        """Host cleanup refuses a live VM while cache cleanup preserves a VM in another cache."""
         case = owned_cache_prune
         vm = case.create_vm()
         assert case.check_bindings("vm", vm["id"])["status"] == "running"
@@ -2713,11 +2740,13 @@ class TestCacheClean:
         config_b = (tmp_path / "unregistered-clean-config").resolve()
         cache_b.mkdir(mode=0o700)
         config_b.mkdir(mode=0o700)
+        shared_warm = (tmp_path / "other-warm-cache").resolve()
+        shared_warm_before = {path: _prune_backing(path) for path in _seed_warm_image(shared_warm)}
         other = _SelectedCacheCase(runner_vm, cache_b, config_b)
         with monkeypatch.context() as selection:
             selection.setenv("MVM_CACHE_DIR", str(cache_b))
             selection.setenv("MVM_CONFIG_DIR", str(config_b))
-            selection.setenv("MVM_TEMP_DIR", str(cache_b / "tmp"))
+            selection.setenv("MVM_TEMP_DIR", str(shared_warm / "tmp"))
             selection.delenv("MVM_WARM_POOL", raising=False)
             try:
                 other.prepare()
@@ -2730,41 +2759,31 @@ class TestCacheClean:
                 assert host_envelope["error"]["code"] == "cli.failed", host_envelope
                 assert host_envelope["error"]["message"] == f"VMs still running: {vm['id']}", host_envelope
                 assert other.snapshot() == before
-                # Cache clean's earlier legacy comm scanner is a separate refusal,
-                # not the root-owner inventory contract exercised above.
+                config_before = _cache_config_receipt(other)
                 result = _run_mvm(
-                    runner_vm, "cache", "clean", "--force", "--json", check=False, timeout=180
+                    runner_vm, "cache", "clean", "--force", "--json", timeout=180
                 )
-                assert result.returncode != 0, result.stdout
-                envelope = json.loads(result.stdout)
-                assert envelope["schema_version"] == 1 and envelope["status"] == "partial", envelope
-                assert envelope["error"]["code"] == "cache.clean_failed", envelope
-                assert envelope["error"]["message"] == (
-                    f"Orphan process(es) still running (PID(s) {live_pid}: {live_comm}). "
-                    "Kill them manually and re-run ``mvm clean``."
-                ), envelope
-                data = envelope["data"]
-                assert data["cache_dir"] == str(cache_b) and data["cache_dir_removed"] is False, data
-                assert data["prune_result"]["pruned_ids"] == ["warm_images"], data
+                data = _json_success_data(result.stdout, dict)
+                assert data["cache_dir"] == str(cache_b) and data["cache_dir_removed"] is True, data
+                assert data.get("cache_dir_planned", False) is False, data
+                assert not data["prune_result"]["pruned_ids"], data
                 assert not data["prune_result"]["failed_ids"]
                 assert data["prune_result"]["had_running_vms"] is False
-                after = other.snapshot()
-                assert after[0] == before[0] and after[2] == before[2]
-                consumed = {str(cache_b / "bin"), str(cache_b / "tmp" / "ready" / "preview-sentinel")}
-                assert after[1] == {
-                    path: receipt for path, receipt in before[1].items() if path not in consumed
-                }
-                record_property("cache_process_scan_refusal", json.dumps(envelope, sort_keys=True))
+                with pytest.raises(FileNotFoundError):
+                    cache_b.lstat()
+                assert _cache_config_receipt(other) == config_before
+                assert {path: _prune_backing(path) for path in shared_warm_before} == shared_warm_before
+                record_property("unrelated_cache_clean", json.dumps(data, sort_keys=True))
                 record_property("root_owner_host_clean_refusal", json.dumps(host_envelope, sort_keys=True))
             finally:
                 failures = other.cleanup()
-                assert not failures, "Refused cache B teardown failed:\n" + "\n".join(failures)
+                assert not failures, "Cache B teardown failed:\n" + "\n".join(failures)
         assert case.check_bindings("vm", vm["id"])["status"] == "running"
         assert case.guest_boot_id(vm) == boot_before
         assert case.vm_runtime(vm) == runtime_before
         assert case.vm_namespace(vm) == namespace_before
         owned_cache_preservation.assert_preserved()
-        record_property("refusal_live_vm", json.dumps({
+        record_property("preserved_live_vm", json.dumps({
             "vm_id": vm["id"], "boot_id": boot_before, "runtime": runtime_before,
             "namespace": [str(namespace_before[0]), namespace_before[1]],
         }, sort_keys=True))
@@ -2795,6 +2814,7 @@ class TestCachePruneActual:
                 output.write(b"selected-cache-owned-misc-artifact\n")
         warm = cache / "tmp" / "ready" / "preview-sentinel"
         assert warm.read_bytes() == b"cache-preview-must-preserve-this-file\n"
+        warm_image, temporary, lock = _seed_warm_image(cache)
         before = selected_cache_case.snapshot()
         global_before = guestfs_preview_sentinel.snapshot()
         process_before = unrelated_guestfish_process.snapshot()
@@ -2821,7 +2841,7 @@ class TestCachePruneActual:
         assert data["warm_images"] is True
         assert data.get("guestfs_state", False) is False
         assert data["stale_provision_mounts"] is False
-        removed_paths = (*artifacts, appliance, cache / "bin", warm)
+        removed_paths = (*artifacts, appliance, cache / "bin", warm_image, temporary)
         for path in removed_paths:
             with pytest.raises(FileNotFoundError):
                 path.lstat()
@@ -2831,6 +2851,8 @@ class TestCachePruneActual:
         removed = {str(path) for path in removed_paths}
         expected_files = {path: value for path, value in before[1].items() if path not in removed}
         assert after[1] == expected_files
+        assert after[1][str(warm)] == before[1][str(warm)]
+        assert after[1][str(lock)] == before[1][str(lock)]
         record_property("misc_selected_artifacts_removed", json.dumps(sorted(removed)))
         record_property(
             "misc_global_appliance_after", json.dumps(guestfs_preview_sentinel.snapshot(), default=bytes.hex)
@@ -2865,7 +2887,7 @@ class TestCachePruneActual:
             _run_mvm(runner_vm, "cache", "prune", "misc", "--force", "--json").stdout,
             dict,
         )
-        # GetBinDir creates its fixed directory even when no service file remains.
+        # Service binary cleanup also succeeds when the fixed directory is already absent.
         assert retry == {
             "service_binaries": True, "appliance": False, "warm_images": False,
             "guestfs_state": False, "stale_provision_mounts": False,
@@ -3034,7 +3056,7 @@ class TestCachePruneAll:
             case.check_bindings(domain, item_id)
         expected = {
             vm["name"], network["name"], vm["image_id"], vm["kernel_id"],
-            owned_cache_release.version, "appliance",
+            owned_cache_release.version, "appliance", "warm_images",
         }
         owned_cache_release.assert_bound()
         data = _json_success_data(
@@ -3104,9 +3126,9 @@ class TestZzzDestructive:
                 _run_mvm(runner_vm, "cache", "clean", "--force", "--json", timeout=180).stdout,
                 dict,
             )
-            artifacts.assert_absent()
+            artifacts.assert_absent(entire_cache=True)
             owned_cache_preservation.assert_preserved()
-            _reinitialize_cleaned_cache(case, data, {"appliance", "warm_images"}, config_before)
+            _reinitialize_cleaned_cache(case, data, {"appliance"}, config_before)
             assert not case.inventory("key")
             for row in key_before:
                 for field in ("public_key_path", "private_key_path"):
@@ -3297,13 +3319,10 @@ class TestProtectedCacheRetirement:
         assert state(restored[0]["id"]) == captured_state
         assert case.native("exec", restored[0]["id"], "--", "sha256sum", "/dev/vdb").stdout.split()[0] == captured_hash
         remove("vm", restored[0]["id"])
-        remove("volume", restored_volumes[0]["id"])
-        remove("snapshot", snapshot["id"])
-        case.resources.cleanup()  # Check exact receipt-owned absence, not inventory-difference cleanup.
-        after_snapshot_removal = case.authority("removed")
+        before_clean = case.authority("captured")
         for field in ("anchor", "snapshot_locks", "snapshot_lock", "store_use_lock", "volume_removal"):
-            assert after_snapshot_removal[field] == original_lock[field], field
-        case.finish()
+            assert before_clean[field] == original_lock[field], field
+        case.finish(before_clean, snapshot["id"], restored_volumes[0]["id"])
         record_property("captured_guest_state", json.dumps(captured_state))
         record_property("captured_volume_sha256", captured_hash)
         record_property("filesystem_layout", filesystem_layout)
@@ -3339,7 +3358,7 @@ class TestCacheCleanActual:
             _run_mvm(runner_vm, "cache", "clean", "--force", "--json", timeout=180).stdout,
             dict,
         )
-        artifacts.assert_absent()
+        artifacts.assert_absent(entire_cache=True)
         owned_cache_preservation.assert_preserved()
         _reinitialize_cleaned_cache(case, data, expected, config_before)
         case.reuse_release()

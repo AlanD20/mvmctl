@@ -345,7 +345,9 @@ Import an existing public key.
 Generate a new SSH keypair (ed25519, rsa, or ecdsa).
 .TP
 .BR key\ rm
-Remove a key from the cache.
+Remove an unused key registration and its verified managed key files.
+Imported originals and explicitly selected output files are preserved.
+Changed files and VM references block removal even with \fB\-\-force\fR.
 .TP
 .BR key\ default
 Set one or more keys as defaults. Use \fB\-\-clear\fR without selectors to clear them.
@@ -372,7 +374,8 @@ Show detailed information about a snapshot.
 Restore a VM from a snapshot.
 .TP
 .BR snapshot\ rm
-Remove one or more snapshots.
+Remove one or more snapshots. Each selector identifies a single snapshot.
+An ambiguous selector rejects the batch before any removal.
 .SS Cache Management
 .TP
 .BR cache\ init

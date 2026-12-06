@@ -24,6 +24,7 @@ const (
 
 // trustedReleaseClient is the private API-side effect boundary for the root-owned release store.
 type trustedReleaseClient interface {
+	Observe(context.Context, jailer.TrustedReleaseObserveRequest) (jailer.TrustedReleaseObserveResult, error)
 	Install(
 		context.Context,
 		jailer.TrustedReleaseInstallRequest,

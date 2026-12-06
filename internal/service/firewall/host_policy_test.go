@@ -1,6 +1,7 @@
 package firewall
 
 import (
+	"encoding/binary"
 	"strings"
 	"testing"
 
@@ -9,6 +10,28 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHostInputEstablishedRequiresReplyDirection(t *testing.T) {
+	intent := compatibilityIntent()
+	generation, err := compileGeneration(intent)
+	require.NoError(t, err)
+
+	rule := requireCompiledRule(t, generation, "inet.input.established."+intent.networks[0].id)
+	mask := binary.NativeEndian.AppendUint32(nil, expr.CtStateBitESTABLISHED|expr.CtStateBitRELATED)
+	want := []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: expectedInterfaceName("mvmbr0")},
+		&expr.Ct{Register: 1, Key: expr.CtKeyDIRECTION},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{1}}, // Linux conntrack reply direction.
+		&expr.Ct{Register: 1, Key: expr.CtKeySTATE},
+		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: mask, Xor: make([]byte, 4)},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)},
+		&expr.Verdict{Kind: expr.VerdictAccept},
+	}
+	if diff := cmp.Diff(want, rule.Exprs); diff != "" {
+		t.Errorf("host-reply rule (-want +got):\n%s", diff)
+	}
+}
 
 func TestHostTrafficCompilerRestrictsGatewayAndSource(t *testing.T) {
 	// Rationale: A host allow must not become a wildcard host-address, protocol, port or source-VM grant.

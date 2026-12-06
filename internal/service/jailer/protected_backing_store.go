@@ -15,18 +15,18 @@ import (
 func protectBacking(
 	ctx context.Context, cache *managedCacheLease, kind, id string, expectedBytes uint64, create bool,
 ) (_ *protectedBackingLease, returnErr error) {
-	return protectBackingWithKernelImport(ctx, cache, kind, id, expectedBytes, create, -1, false)
+	return protectBackingWithKernelImport(ctx, cache, kind, id, expectedBytes, create, -1, false, nil)
 }
 
 func protectBackingFromSource(
 	ctx context.Context, cache *managedCacheLease, kind, id string, expectedBytes uint64, create bool, snapshotFD int,
 ) (_ *protectedBackingLease, returnErr error) {
-	return protectBackingWithKernelImport(ctx, cache, kind, id, expectedBytes, create, snapshotFD, false)
+	return protectBackingWithKernelImport(ctx, cache, kind, id, expectedBytes, create, snapshotFD, false, nil)
 }
 
 func protectBackingWithKernelImport(
 	ctx context.Context, cache *managedCacheLease, kind, id string, expectedBytes uint64, create bool,
-	snapshotFD int, explicitKernelImport bool,
+	snapshotFD int, explicitKernelImport bool, peer *kernelProjectionAdmission,
 ) (_ *protectedBackingLease, returnErr error) {
 	if err := validateActiveManagedCacheLease(cache); err != nil {
 		return nil, err
@@ -44,7 +44,7 @@ func protectBackingWithKernelImport(
 	if err != nil {
 		return nil, err
 	}
-	return protectBackingInAnchor(
+	return protectBackingInAnchorWithKernelPeer(
 		ctx,
 		cache,
 		kind,
@@ -55,6 +55,7 @@ func protectBackingWithKernelImport(
 		explicitKernelImport,
 		anchorFD,
 		retained,
+		peer,
 	)
 }
 
@@ -63,8 +64,17 @@ func protectBackingWithKernelImport(
 func protectBackingInAnchor(
 	ctx context.Context, cache *managedCacheLease, kind, id string, expectedBytes uint64, create bool,
 	snapshotFD int, explicitKernelImport bool, anchorFD int, retained []int,
-) (_ *protectedBackingLease, returnErr error) {
-	admission, _, err := tryAdmitProtectedBackingInAnchor(ctx, cache, kind, id, create, anchorFD, retained)
+) (*protectedBackingLease, error) {
+	return protectBackingInAnchorWithKernelPeer(
+		ctx, cache, kind, id, expectedBytes, create, snapshotFD, explicitKernelImport, anchorFD, retained, nil,
+	)
+}
+
+func protectBackingInAnchorWithKernelPeer(
+	ctx context.Context, cache *managedCacheLease, kind, id string, expectedBytes uint64, create bool,
+	snapshotFD int, explicitKernelImport bool, anchorFD int, retained []int, peer *kernelProjectionAdmission,
+) (*protectedBackingLease, error) {
+	admission, _, err := tryAdmitProtectedBackingInAnchor(ctx, cache, kind, id, create, anchorFD, retained, peer)
 	if err != nil {
 		return nil, err
 	}
@@ -87,6 +97,7 @@ type protectedBackingAdmission struct {
 
 func tryAdmitProtectedBackingInAnchor(
 	ctx context.Context, cache *managedCacheLease, kind, id string, create bool, anchorFD int, retained []int,
+	peer *kernelProjectionAdmission,
 ) (_ *protectedBackingAdmission, contended bool, returnErr error) {
 	ownerFD := retained[len(retained)-2]
 	defer func() {
@@ -112,7 +123,7 @@ func tryAdmitProtectedBackingInAnchor(
 	// Never take the logical lock while holding the cache publication lock. The retained
 	// shared store-use authority prevents retirement between admission and publication.
 	logicalFD, logical, busy, err := tryLockProtectedLogicalInAnchor(
-		ctx, cache.ownerUID, cache.identity, kind, id, create, ownerFD,
+		ctx, cache.ownerUID, cache.identity, kind, id, create, ownerFD, peer,
 	)
 	if err != nil {
 		return nil, busy, err

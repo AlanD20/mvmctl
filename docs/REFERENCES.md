@@ -366,7 +366,10 @@ The binary resolver tries selectors in priority order:
 | `mvm bin ls` | `-r, --remote`, `--limit`, `--json`, `--long` | List local (and optionally remote) Firecracker versions |
 | `mvm bin pull` | `TYPE[:VERSION]`, `--default, -d`, `--force, -f` | Install one root-authoritative release |
 | `mvm bin default` | `SELECTOR` | Set a binary as the active default |
-| `mvm bin rm` | `TYPE:EXACT_VERSION...`, `-f, --force` | Remove exact releases; force hides local advisories only |
+| `mvm bin rm` | `TYPE:EXACT_VERSION...`, `-f, --force` | Remove exact releases without VM or snapshot references |
+
+Running and stopped VMs and saved snapshots retain their exact pair. The catalog checks the current
+root-owned releases when listing or selecting a known version.
 
 ```
 # List local and remote versions
@@ -423,12 +426,12 @@ Root authorization and ownership checks still apply: a missing or inadmissible r
 delete files. On success, the result reports `caller_artifacts_retained: true`; caller-owned source files, the VM
 directory and staging artifacts are preserved. This is not a filesystem orphan sweep.
 
-VM launch and process control use typed root lifecycle transactions and schema-6 instance records separating operator
+VM launch and process control use typed root lifecycle transactions and schema-7 instance records separating operator
 ownership from per-VM execution credentials. PID values in
 output are display projections, never signaling authority. List observes its complete VM selection before filtering
 status and propagates observation failures; inspect/get also propagate them. Paused display state requires an observed
-live process. Stop preserves endpoint reservations and traffic grants for restart; remove invalidates them through
-root before local deletion. Without `--force`, stop requests guest shutdown through an identity-bound Firecracker API
+live process. Stop preserves endpoint reservations and traffic grants for restart. Removal records retirement before
+shutdown and invalidates endpoint authority through root before local deletion. Without `--force`, stop requests guest shutdown through an identity-bound Firecracker API
 connection and waits on the exact process before authoritative cleanup.
 
 Typed launch now includes console relay composition and raw data volumes with release-derived device limits,
@@ -568,7 +571,7 @@ The network resolver tries selectors in priority order:
 | Command | Flags | Description |
 |---------|-------|-------------|
 | `mvm network create` | `[NAME]`, `--subnet`, `--ipv4-gateway`, `--uplink`, `--uplink-gateway`, `--no-nat`, `--default, -d` | Create a named bridge network without prompting |
-| `mvm network rm` | `[SELECTORS]...`, `-f, --force` | Remove one or more networks |
+| `mvm network rm` | `SELECTORS...`, `-f, --force` | Remove unused networks. Force also retires their unassociated floating IPs. |
 | `mvm network ls` | `--json, --long` | List all networks |
 | `mvm network inspect` | `[SELECTOR]`, `--json` | Show network details, IP leases, and active firewall rules |
 | `mvm network default` | `[SELECTOR]` | Set a network as the default for VM creation |
@@ -618,6 +621,7 @@ complete lowercase 32-character grant ID.
 Association and renewal require a positive whole-second duration, such as `10s`; inspect and release forbid it.
 There is no implicit guest lease. Host assignments are persistent and require no renewal grant. Optional host
 `--generation` binds an earlier observation; omission performs a fresh root observation before compare-and-swap.
+If release stops during fencing, retry with the full floating IP ID and the original `--generation`.
 Association/transfer wait for exact guest alias acknowledgement. Errors after kernel commit do not imply rollback;
 inspect before retrying. A persistent lifetime with zero remaining lease is not expired.
 Stored permission does not prove session readiness.
@@ -687,8 +691,9 @@ mvm policy traffic rm POLICY_ID --from-vm --to-host --force
 
 Operators can select any destination port, but every policy must explicitly name its protocol and port/range.
 The service must listen on the gateway or a suitable wildcard address; the policy does not expose a localhost-only
-listener. `--from-network` grants the selected network's VMs access to its own gateway. Host-to-VM access is not
-managed by these policies. JSON lists separate `network_to_vm`, `vm_to_vm`, `network_to_host`, `vm_to_host`,
+listener. `--from-network` grants the selected network's VMs access to its own gateway. Revoking a grant blocks
+established guest-to-host traffic unless another rule still allows it. Replies to host-initiated connections remain
+allowed. JSON lists separate `network_to_vm`, `vm_to_vm`, `network_to_host`, `vm_to_host`,
 `network_to_floating_ip` and `vm_to_floating_ip` arrays.
 
 `--to-floating-ip` selects an exact reservation destination. `--to-network` resolves its network (the default
@@ -721,10 +726,13 @@ The key resolver tries selectors in priority order:
 | `mvm key ls` | `--json, --long` | List all SSH keys |
 | `mvm key import` | `NAME`, `PATH`, `--default, -d`, `-f, --force` | Import an existing public key to the cache |
 | `mvm key create` | `NAME`, `--algorithm, -a`, `--bits`, `--comment`, `--out`, `--default, -d`, `-f, --force` | Generate a new SSH keypair |
-| `mvm key rm` | `[SELECTORS]...`, `-f, --force` | Remove one or more SSH keys |
+| `mvm key rm` | `SELECTORS...`, `-f, --force` | Remove unused key registrations and verified managed key files |
 | `mvm key inspect` | `[SELECTOR]`, `--json` | Inspect an SSH key |
 | `mvm key default` | `[SELECTORS]...`, `--clear` | Set default SSH keys, or clear with `--clear` |
 | `mvm key export` | `[SELECTOR]`, `[PATH]`, `-f, --force` | Export a keypair to a directory |
+
+Removal preserves imported originals and explicitly selected output files. It deletes verified cache copies and
+default-cache generated pairs. A changed managed file or VM reference blocks removal even with `--force`.
 
 ---
 
@@ -749,19 +757,21 @@ Cache management.
 |---------|-------------|
 | `mvm cache init` | Initialize all cache resources |
 | `mvm cache prune [RESOURCE]` | Prune cache resources: `vm`, `network`, `image`, `kernel`, `binary`, `misc` |
-| `mvm cache clean` | Completely clean all cache: prune everything, host clean, remove cache dir |
+| `mvm cache clean` | Remove the selected cache, including its VMs, snapshots, volumes, and networks |
 
 **`cache prune` flags:**
 
 | Flag | Description |
 |------|-------------|
-| `--all, -a` | Include protected items for the selected resource type. With no resource, prune all types. |
+| `--all, -a` | Expand the selection for the resource type. With no resource, prune all types. Dependency checks still apply. |
 | `--dry-run` | Show what would be removed without removing |
 | `--force, -f` | Skip confirmation prompts |
 
 Cache cleanup uses typed VM/network operations and no longer offers to rerun the ordinary CLI through sudo or
 checks for a raw `ip` executable. It no longer performs arbitrary unmounts through the removed raw provisioner.
-Inspection and cleanup failures propagate instead of being reported as empty cache or successful cleanup.
+Prune retains snapshots and data volumes. Complete clean retires them after VM removal and stops at the first
+failed cleanup stage. A JSON preview sets `cache_dir_planned`. Completed removal sets `cache_dir_removed`.
+Mounted data and changed cache paths block complete clean.
 `mvm run provision` is removed.
 
 Omit `RESOURCE` to get an error unless `--all` is passed. Each per-resource prune subcommand (`vm`, `network`, `image`, `kernel`, `binary`, `misc`) prompts for confirmation unless `--force` is set.

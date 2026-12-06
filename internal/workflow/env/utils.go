@@ -13,6 +13,7 @@ import (
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/workflow"
+	"mvmctl/pkg/errs"
 )
 
 // InferStepType extracts the step type from a full step name.
@@ -68,31 +69,53 @@ func StructToMap(v any) model.ResourceMap {
 	return m
 }
 
-// ResolveWorkflowID returns the workflow ID for a given spec path or ID.
-// If the input looks like a file path (contains / or .), it's treated as
-// a spec path and hashed. Otherwise it tries exact match, then prefix match
-// against existing workflow state directories.
-func ResolveWorkflowID(specOrID string) string {
-	if strings.Contains(specOrID, "/") || strings.Contains(specOrID, "\\") || strings.Contains(specOrID, ".") {
-		return crypto.WorkflowID(specOrID)
+// ResolveWorkflowID hashes spec paths and resolves exact workflow IDs or unique prefixes.
+// An unmatched identifier is returned unchanged so the caller can report missing state.
+func ResolveWorkflowID(specOrID string) (string, error) {
+	if strings.TrimSpace(specOrID) == "" {
+		return "", errs.New(errs.CodeValidationFailed, "workflow identifier or spec path is required")
+	}
+	if strings.ContainsAny(specOrID, `/\.`) {
+		return crypto.WorkflowID(specOrID), nil
 	}
 
 	statesDir := infra.GetWorkflowsStateDir()
-	// Try exact match first
-	if _, err := os.Stat(filepath.Join(statesDir, specOrID)); err == nil {
-		return specOrID
-	}
-	// Prefix match: scan directories for one starting with the given prefix
-	entries, err := os.ReadDir(statesDir)
-	if err != nil {
-		return specOrID
-	}
-	for _, entry := range entries {
-		if entry.IsDir() && strings.HasPrefix(entry.Name(), specOrID) {
-			return entry.Name()
+	info, err := os.Lstat(filepath.Join(statesDir, specOrID))
+	if err == nil {
+		if !info.IsDir() {
+			return "", errs.New(
+				errs.CodeValidationFailed,
+				fmt.Sprintf("workflow state %q is not a directory", specOrID),
+			)
 		}
+		return specOrID, nil
 	}
-	return specOrID
+	if !os.IsNotExist(err) {
+		return "", errs.WrapMsg(errs.CodeInternal, "check exact workflow ID", err)
+	}
+
+	entries, err := os.ReadDir(statesDir)
+	if os.IsNotExist(err) {
+		return specOrID, nil
+	}
+	if err != nil {
+		return "", errs.WrapMsg(errs.CodeInternal, "read workflow state directory", err)
+	}
+
+	var match string
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), specOrID) {
+			continue
+		}
+		if match != "" {
+			return "", errs.New(errs.CodeValidationFailed, fmt.Sprintf("workflow ID %q is ambiguous", specOrID))
+		}
+		match = entry.Name()
+	}
+	if match != "" {
+		return match, nil
+	}
+	return specOrID, nil
 }
 
 // BareStepName extracts the resource name from the full step name.
@@ -122,17 +145,20 @@ func (s *ExecStep) MergeEnv(kv map[string]string) {
 // resolveDiffInput resolves specOrID to a spec file path and state directory.
 // If specOrID matches a workflow ID (exact or prefix), the spec path is read
 // from the saved state. Otherwise it's treated as a file path.
-func resolveDiffInput(specOrID string) (specPath, stateDir string) {
-	wfID := ResolveWorkflowID(specOrID)
+func resolveDiffInput(specOrID string) (specPath, stateDir string, err error) {
+	wfID, err := ResolveWorkflowID(specOrID)
+	if err != nil {
+		return "", "", err
+	}
 	sd := infra.GetWorkflowsStateDirByID(wfID)
 
 	if _, err := os.Stat(sd); err == nil {
 		// Resolved as workflow ID — read saved spec path.
 		if wfState, rErr := workflow.ReadWorkflowState(sd); rErr == nil && wfState != nil && wfState.SpecPath != "" {
-			return wfState.SpecPath, sd
+			return wfState.SpecPath, sd, nil
 		}
 	}
 
 	// Not a workflow ID — use as file path, no state dir.
-	return specOrID, ""
+	return specOrID, "", nil
 }

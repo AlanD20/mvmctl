@@ -2,13 +2,11 @@ package api
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"mvmctl/internal/core/vm"
 	"mvmctl/internal/infra"
@@ -274,10 +272,10 @@ func (op *Operation) SnapshotRestore(
 	if projection.CloudInit {
 		item.CloudInitMode = string(model.CloudInitModeISO)
 	}
-	vmRecordAttempted = true
-	if err := op.Repos.VM.Upsert(ctx, item); err != nil {
+	if err := op.Repos.VM.Create(ctx, item); err != nil {
 		return nil, err
 	}
+	vmRecordAttempted = true
 	if projection.VsockCID != nil && snapshot.ExtraConfig != nil &&
 		snapshot.ExtraConfig.VsockCID == int(*projection.VsockCID) {
 		vsockRecordAttempted = true
@@ -290,7 +288,8 @@ func (op *Operation) SnapshotRestore(
 		}
 	}
 	rootAttempted = true
-	restored, err := vm.NewController(item, op.Repos.VM).SnapshotRestore(ctx, model.SnapshotRestoreConfig{
+	completed := *item
+	restored, err := vm.NewController(&completed, op.Repos.VM).SnapshotRestore(ctx, model.SnapshotRestoreConfig{
 		CacheRoot: op.CacheDir, SnapshotID: snapshot.ID, Resume: input.Resume,
 	})
 	if err != nil {
@@ -308,41 +307,29 @@ func (op *Operation) SnapshotRestore(
 		return []*model.VMItem{item}, errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
 			"restore outcome requires inspection of VM "+vmID, err)
 	}
+	clones := make([]model.VolumeItem, 0, len(restored.Volumes))
 	for _, volume := range restored.Volumes {
-		if err := op.Repos.Volume.Upsert(
-			ctx,
-			&model.VolumeItem{
-				ID:   volume.ID,
-				Name: input.Name + "-" + volume.GuestDriveID,
-				SizeBytes: int64(
-					volume.Bytes,
-				),
-				Format:     model.VolumeFormatRaw,
-				Path:       filepath.Join(op.CacheDir, "volumes", volume.ID+".raw"),
-				Status:     model.VolumeStatusAttached,
-				VMID:       &item.ID,
-				IsReadOnly: volume.ReadOnly,
-				CacheType:  volume.CacheType,
-				CreatedAt:  created,
-				UpdatedAt:  created,
-			},
-		); err != nil {
-			return []*model.VMItem{item}, err
-		}
+		clones = append(clones, model.VolumeItem{
+			ID:         volume.ID,
+			Name:       input.Name + "-" + volume.GuestDriveID,
+			SizeBytes:  int64(volume.Bytes),
+			Format:     model.VolumeFormatRaw,
+			Path:       filepath.Join(op.CacheDir, "volumes", volume.ID+".raw"),
+			Status:     model.VolumeStatusAttached,
+			VMID:       &completed.ID,
+			IsReadOnly: volume.ReadOnly,
+			CacheType:  volume.CacheType,
+			CreatedAt:  created,
+			UpdatedAt:  created,
+		})
+	}
+	if err := op.Repos.VM.RecordSnapshotRestore(ctx, &completed, clones); err != nil {
+		return []*model.VMItem{item}, errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
+			"snapshot restored at root. Local projection failed for VM "+vmID+". Inspect the VM before recovery", err,
+			errs.WithEntity(vmID), errs.WithDetails(map[string]any{"root_restored": true, "projection_failed": true}))
 	}
 	op.AuditLog.LogOperation("snapshot.restore", map[string]any{"snapshot_id": snapshot.ID, "vm_id": vmID}, "")
-	return []*model.VMItem{item}, nil
-}
-
-// validateManagedSnapshotID admits an exact identity for typed root snapshot operations.
-func validateManagedSnapshotID(snapshotID string) error {
-	if len(snapshotID) != 64 || snapshotID != strings.ToLower(snapshotID) {
-		return fmt.Errorf("invalid snapshot identity")
-	}
-	if _, err := hex.DecodeString(snapshotID); err != nil {
-		return fmt.Errorf("invalid snapshot identity: %w", err)
-	}
-	return nil
+	return []*model.VMItem{&completed}, nil
 }
 
 // --- SnapshotList ---
@@ -374,7 +361,7 @@ func (op *Operation) SnapshotInspect(
 		if len(input.Identifiers) != 1 {
 			return nil, err
 		}
-		if identityErr := validateManagedSnapshotID(input.Identifiers[0]); identityErr != nil {
+		if identityErr := inputs.ValidateManagedSnapshotID(input.Identifiers[0]); identityErr != nil {
 			return nil, err
 		}
 		projection, rootErr := jailersvc.NewVMSnapshotClient().Inspect(ctx, jailersvc.VMSnapshotRequest{
@@ -419,67 +406,47 @@ func (op *Operation) SnapshotInspect(
 
 // --- SnapshotRemove ---
 
-// SnapshotRemove removes one or more snapshots.
-// Uses input.Resolve to resolve identifiers (name or ID prefix), then processes
-// each resolved snapshot. Returns a BatchResult (matches VMRemove pattern).
+// SnapshotRemove resolves the complete scope before removing any protected snapshot.
 func (op *Operation) SnapshotRemove(ctx context.Context, input inputs.SnapshotInput) *errs.BatchResult {
-	snapshots, resolveErr := input.Resolve(ctx, op.Repos.Snapshot)
-	// Canonical IDs remain removable after root publication or staging succeeded but
-	// local bookkeeping failed. Root still authenticates the exact protected entry.
-	for _, identifier := range input.Identifiers {
-		if err := validateManagedSnapshotID(identifier); err != nil {
-			continue
-		}
-		found := false
-		for _, snapshot := range snapshots {
-			if snapshot.ID == identifier {
-				found = true
-				break
-			}
-		}
-		if !found {
-			snapshots = append(snapshots, &model.SnapshotItem{ID: identifier, Name: identifier})
-		}
-	}
-
-	results := make([]errs.OperationResult, 0, len(input.Identifiers))
-
-	// Report unresolvable identifiers as batch errors
-	if resolveErr != nil && len(snapshots) == 0 {
+	snapshots, err := input.ResolveForRemove(ctx, op.Repos.Snapshot)
+	if err != nil {
 		return &errs.BatchResult{
 			Items: []errs.OperationResult{
-				{Status: "error", Code: string(errs.CodeSnapshotRemoveFailed), Message: resolveErr.Error()},
+				{Status: "error", Code: string(errs.CodeSnapshotRemoveFailed), Message: err.Error()},
 			},
 		}
 	}
 
+	results := make([]errs.OperationResult, 0, len(snapshots))
+
 	for _, snap := range snapshots {
-		if _, err := jailersvc.NewVMSnapshotClient().Remove(ctx, jailersvc.VMSnapshotRequest{
-			CacheRoot: op.CacheDir, SnapshotID: snap.ID,
-		}); err != nil {
+		if err := op.removeResolvedSnapshot(ctx, snap); err != nil {
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeSnapshotRemoveFailed), Item: snap,
-				Message: "protected snapshot removal failed: " + err.Error(),
+				Status:    "error",
+				Code:      string(errs.CodeSnapshotRemoveFailed),
+				Item:      snap,
+				Message:   err.Error(),
+				Exception: err,
 			})
 			continue
 		}
-
-		// Remove from DB
-		if err := op.Repos.Snapshot.Delete(ctx, snap.ID); err != nil {
-			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeSnapshotRemoveFailed),
-				Item:    snap,
-				Message: fmt.Sprintf("failed to delete snapshot record: %v", err),
-			})
-			continue
-		}
-
-		op.AuditLog.LogOperation("snapshot.remove",
-			map[string]any{"snapshot_id": snap.ID, "name": snap.Name}, "")
 		results = append(results, errs.OperationResult{
 			Status: "success", Code: "snapshot.removed",
 			Item: snap, Message: fmt.Sprintf("removed snapshot: %s", snap.Name),
 		})
 	}
 	return &errs.BatchResult{Items: results}
+}
+
+func (op *Operation) removeResolvedSnapshot(ctx context.Context, snap *model.SnapshotItem) error {
+	if _, err := jailersvc.NewVMSnapshotClient().Remove(ctx, jailersvc.VMSnapshotRequest{
+		CacheRoot: op.CacheDir, SnapshotID: snap.ID,
+	}); err != nil {
+		return errs.WrapMsg(errs.CodeSnapshotRemoveFailed, "protected snapshot removal failed", err)
+	}
+	if err := op.Repos.Snapshot.Delete(ctx, snap.ID); err != nil {
+		return errs.WrapMsg(errs.CodeSnapshotRemoveFailed, "failed to delete snapshot record", err)
+	}
+	op.AuditLog.LogOperation("snapshot.remove", map[string]any{"snapshot_id": snap.ID, "name": snap.Name}, "")
+	return nil
 }

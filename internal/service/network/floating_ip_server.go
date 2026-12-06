@@ -118,9 +118,12 @@ func (server *FloatingIPServer) RemoveFloatingIP(
 		return FloatingIPResult{}, err
 	}
 	defer func() { returnErr = tx.release(ctx, returnErr) }()
-	if err := admitFloatingIPRetirement(ctx, tx); err != nil {
-		return FloatingIPResult{}, err
-	}
+	return retireFloatingIP(ctx, tx, request)
+}
+
+func retireFloatingIP(
+	ctx context.Context, tx *managedNetworkTransaction, request FloatingIPRemoveRequest,
+) (_ FloatingIPResult, returnErr error) {
 	store, err := openFloatingIPStore(ctx, tx.store, false)
 	if err != nil {
 		return FloatingIPResult{}, err
@@ -147,6 +150,10 @@ func (server *FloatingIPServer) RemoveFloatingIP(
 			(request.ExpectedGeneration == ^uint64(0) || request.ExpectedGeneration+1 != record.Generation) {
 			return FloatingIPResult{}, networkAuthorityValidationError("floating-IP removal generation is stale")
 		}
+		// The prior rename may be visible even when its directory sync failed.
+		if err := store.owner.deps.fsync(ctx, store.owner.stateFD); err != nil {
+			return FloatingIPResult{}, networkAuthorityEffectError("sync floating-IP retirement", err)
+		}
 		return record.result(), nil
 	}
 	if record.Generation != request.ExpectedGeneration || record.Generation == ^uint64(0) {
@@ -154,33 +161,40 @@ func (server *FloatingIPServer) RemoveFloatingIP(
 			"floating-IP removal generation is stale or exhausted",
 		)
 	}
-	if record.Phase != floatingIPUnassociated || record.Revision == ^uint64(0) {
-		return FloatingIPResult{}, networkAuthorityValidationError(
-			"floating-IP removal requires completed ownership fencing and an available revision",
-		)
-	}
-	if err := retireFloatingIPResourceDelegations(ctx, tx, record); err != nil {
+	next, err := floatingIPRetirementRecord(record)
+	if err != nil {
 		return FloatingIPResult{}, err
+	}
+	if err := admitFloatingIPRetirement(ctx, tx); err != nil {
+		return FloatingIPResult{}, err
+	}
+	if err := retireAdmittedFloatingIP(ctx, tx, store, record, next); err != nil {
+		return FloatingIPResult{}, err
+	}
+	return next.result(), nil
+}
+
+func retireAdmittedFloatingIP(
+	ctx context.Context, tx *managedNetworkTransaction, store *floatingIPStore, record, next floatingIPRecord,
+) error {
+	if err := retireFloatingIPResourceDelegations(ctx, tx, record); err != nil {
+		return err
 	}
 	if tx.priorBoot == nil {
 		if _, err := recoverFloatingIPOwnership(ctx, tx, store, record); err != nil {
-			return FloatingIPResult{}, err
+			return err
 		}
 		if err := tx.firewall.RemoveFloatingIP(ctx, floatingIPFirewallBinding(record, floatingIPOwner{})); err != nil {
-			return FloatingIPResult{}, err
+			return err
 		}
 	}
-	previous := record
-	record.Revision++
-	record.Retired = true
-	record.Generation++
-	if err := store.persist(ctx, record, &previous); err != nil {
-		return FloatingIPResult{}, err
-	}
-	return record.result(), nil
+	return store.persist(ctx, next, &record)
 }
 
 func admitFloatingIPRetirement(ctx context.Context, tx *managedNetworkTransaction) error {
+	if tx.retirement != nil {
+		return pendingManagedNetworkRetirement(tx.key.networkID)
+	}
 	if tx.found && tx.priorBoot != nil && !tx.removed && !tx.cancelled {
 		// The per-record retirement guard permits only stable unassociated reservations.
 		// The retained index/network locks suffice for logical retirement after reboot. Recreating
@@ -191,6 +205,9 @@ func admitFloatingIPRetirement(ctx context.Context, tx *managedNetworkTransactio
 }
 
 func admitFloatingIPNetwork(ctx context.Context, tx *managedNetworkTransaction) error {
+	if tx.retirement != nil {
+		return pendingManagedNetworkRetirement(tx.key.networkID)
+	}
 	if !tx.found || tx.removed || tx.cancelled {
 		return errs.NotFound(errs.CodeNetworkNotFound, string(tx.key.networkID))
 	}

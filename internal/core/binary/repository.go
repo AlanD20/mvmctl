@@ -51,4 +51,20 @@ type Repository interface {
 	) error
 	// RemoveReleaseProjection soft-deletes the exact architecture/version release slot.
 	RemoveReleaseProjection(ctx context.Context, architecture, version string) error
+	// WriteReleaseProjection serializes an authoritative release observation with its local projection writes.
+	WriteReleaseProjection(ctx context.Context, write func(ReleaseProjectionWriter) error) error
+}
+
+// ReleaseProjectionWriter exposes only binary projection operations inside one SQLite writer transaction.
+type ReleaseProjectionWriter interface {
+	ListAll(ctx context.Context, architecture string) ([]*model.BinaryItem, error)
+	GetDefault(ctx context.Context, typ, architecture string) (*model.BinaryItem, error)
+	ReplaceReleaseProjection(
+		ctx context.Context,
+		architecture, version string,
+		pair *model.BinaryPair,
+		setDefault bool,
+	) error
+	RemoveReleaseProjection(ctx context.Context, architecture, version string) error
+	MarkReleaseProjectionAbsent(ctx context.Context, architecture, version string) error
 }

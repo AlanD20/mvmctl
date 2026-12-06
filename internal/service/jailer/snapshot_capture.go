@@ -25,12 +25,42 @@ func (server *VMSnapshotServer) Capture(
 		return model.SnapshotCaptureResult{}, err
 	}
 	caller := instanceCaller{uid: ownerUID, gid: ownerGID}
+	// Discover the slot, then reacquire VM authority beneath the release lock.
+	observed, err := server.instances.lockOwnedInstance(ctx, caller, request.VMID)
+	if err != nil {
+		return model.SnapshotCaptureResult{}, err
+	}
+	release := observed.record.releaseIdentity()
+	generation := observed.record.launchGeneration
+	if err := errors.Join(
+		observed.record.requireNotRetiring(),
+		observed.Release(context.WithoutCancel(ctx)),
+	); err != nil {
+		return model.SnapshotCaptureResult{}, err
+	}
+	prepared, err := server.releases.prepareInstalled(ctx, releaseSlotForIdentity(release))
+	if err != nil {
+		return model.SnapshotCaptureResult{}, err
+	}
+	defer func() { returnErr = errors.Join(returnErr, prepared.Release(context.WithoutCancel(ctx))) }()
 	locked, err := server.instances.lockOwnedInstance(ctx, caller, request.VMID)
 	if err != nil {
 		return model.SnapshotCaptureResult{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, locked.Release(context.WithoutCancel(ctx))) }()
 	record := locked.record
+	if err := record.requireNotRetiring(); err != nil {
+		return model.SnapshotCaptureResult{}, err
+	}
+	if record.launchGeneration != generation || prepared.snapshot().identity != release {
+		return model.SnapshotCaptureResult{}, instanceStateError(
+			request.VMID,
+			"snapshot source generation or installed release changed",
+		)
+	}
+	if err := record.requireRelease(release); err != nil {
+		return model.SnapshotCaptureResult{}, err
+	}
 	if err := requireVMRootfsExportIdle(ctx, locked.directories, record); err != nil {
 		return model.SnapshotCaptureResult{}, err
 	}

@@ -40,6 +40,9 @@ func (server *VMRootfsExportServer) Export(
 	}
 	defer func() { returnErr = errors.Join(returnErr, locked.Release(context.WithoutCancel(ctx))) }()
 	record := locked.record
+	if err := record.requireNotRetiring(); err != nil {
+		return VMRootfsExportResult{}, err
+	}
 	if (record.lifecycle == instanceLifecycleActive && record.launch == nil) ||
 		(record.lifecycle != instanceLifecycleActive && record.lifecycle != instanceLifecycleCleaned) {
 		return VMRootfsExportResult{}, instanceStateError(

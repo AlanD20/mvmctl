@@ -87,9 +87,19 @@ func (op *Operation) FloatingIPRelease(
 	if err := input.Validate(); err != nil {
 		return nil, err
 	}
-	resource, err := op.FloatingIPGet(ctx, inputs.FloatingIPInput{Network: input.Network, Identifier: input.Identifier})
+	managedNetwork, err := (inputs.FloatingIPNetworkInput{Network: input.Network}).Resolve(ctx, op.Repos.Network)
 	if err != nil {
 		return nil, err
+	}
+	resource, err := op.resolveFloatingIPMutation(ctx, managedNetwork.ID, input.Identifier)
+	if err != nil {
+		return nil, err
+	}
+	if (resource.Phase == "fencing" || resource.Phase == "fenced") && resource.ID != input.Identifier {
+		return nil, errs.New(
+			errs.CodeValidationFailed,
+			"retry pending floating-IP release using its full ID and original generation",
+		)
 	}
 	result, err := op.Services.Network.ReleaseFloatingIP(
 		ctx,

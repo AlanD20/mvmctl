@@ -24,6 +24,8 @@ import (
 )
 
 type fakeTrustedReleaseClient struct {
+	observe func(context.Context, jailer.TrustedReleaseObserveRequest) (jailer.TrustedReleaseObserveResult, error)
+	current *jailer.TrustedReleaseInstallResult
 	install func(
 		context.Context,
 		jailer.TrustedReleaseInstallRequest,
@@ -42,14 +44,44 @@ func (client *fakeTrustedReleaseClient) Install(
 	payload io.ReadCloser,
 	payloadLength uint64,
 ) (jailer.TrustedReleaseInstallResult, error) {
-	return client.install(ctx, request, payload, payloadLength)
+	result, err := client.install(ctx, request, payload, payloadLength)
+	if err == nil && client.observe == nil {
+		client.current = &result
+	}
+	return result, err
 }
 
 func (client *fakeTrustedReleaseClient) Remove(
 	ctx context.Context,
 	request jailer.TrustedReleaseRemoveRequest,
 ) (jailer.TrustedReleaseRemoveResult, error) {
-	return client.remove(ctx, request)
+	result, err := client.remove(ctx, request)
+	if err == nil && client.observe == nil {
+		client.current = nil
+	}
+	return result, err
+}
+
+func (client *fakeTrustedReleaseClient) Observe(
+	ctx context.Context, request jailer.TrustedReleaseObserveRequest,
+) (jailer.TrustedReleaseObserveResult, error) {
+	if client.observe != nil {
+		return client.observe(ctx, request)
+	}
+	result := jailer.TrustedReleaseObserveResult{}
+	for _, slot := range request.Slots {
+		entry := jailer.TrustedReleaseObservation{Slot: slot, State: "absent"}
+		if client.current != nil && client.current.Slot == slot {
+			entry.State = "present"
+			entry.Manifest = &jailer.TrustedReleaseManifestProjection{
+				ArchiveSHA256: client.current.ArchiveSHA256,
+				Firecracker:   client.current.Firecracker,
+				Jailer:        client.current.Jailer,
+			}
+		}
+		result.Releases = append(result.Releases, entry)
+	}
+	return result, nil
 }
 
 type orderedBinaryProjectionRepo struct {
@@ -64,6 +96,22 @@ type orderedBinaryProjectionRepo struct {
 	defaultErr            error
 	replaceErr            error
 	removeErr             error
+}
+
+func (repo *orderedBinaryProjectionRepo) WriteReleaseProjection(
+	ctx context.Context, write func(binary.ReleaseProjectionWriter) error,
+) error {
+	return repo.Repository.WriteReleaseProjection(
+		ctx,
+		func(binary.ReleaseProjectionWriter) error { return write(repo) },
+	)
+}
+
+func (repo *orderedBinaryProjectionRepo) MarkReleaseProjectionAbsent(
+	ctx context.Context,
+	architecture, version string,
+) error {
+	return repo.Repository.(*testutil.BinaryRepo).MarkReleaseProjectionAbsent(ctx, architecture, version)
 }
 
 func (repo *orderedBinaryProjectionRepo) GetDefault(

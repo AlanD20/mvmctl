@@ -208,19 +208,10 @@ func (server *FloatingIPServer) ReleaseFloatingIP(
 	if !found || record.NetworkID != request.NetworkID {
 		return FloatingIPResult{}, networkAuthorityValidationError("floating-IP reservation is missing")
 	}
-	if err := admitFloatingIPOperatorGeneration(record, request.ExpectedGeneration); err != nil {
+	next, err := prepareOperatorFloatingIPRelease(record, request.ExpectedGeneration)
+	if err != nil {
 		return FloatingIPResult{}, err
 	}
-	if record.Phase != floatingIPOwned {
-		return FloatingIPResult{}, networkAuthorityValidationError("floating IP is already unassociated")
-	}
-	next := record
-	next.Revision++
-	next.Generation++
-	next.Phase = floatingIPFencing
-	next.Operation = floatingIPRelease
-	next.BeforeOwner = record.Owner
-	next.Owner = floatingIPOwner{}
 	publicationAttempted = true
 	record, err = publishOperatorFloatingIPRelease(ctx, tx, store, record, next)
 	if err != nil {
@@ -230,6 +221,39 @@ func (server *FloatingIPServer) ReleaseFloatingIP(
 	result.AuthorityState = "absent"
 	result.AliasSynchronization = "pending"
 	return result, nil
+}
+
+func prepareOperatorFloatingIPRelease(record floatingIPRecord, generation uint64) (floatingIPRecord, error) {
+	if record.Operation == floatingIPRelease &&
+		(record.Phase == floatingIPFencing || record.Phase == floatingIPFenced) {
+		revisions := uint64(1)
+		if record.Phase == floatingIPFencing {
+			revisions++
+		}
+		if generation == 0 || generation == ^uint64(0) ||
+			record.Generation != generation+1 || record.Revision > ^uint64(0)-revisions {
+			return floatingIPRecord{}, errs.New(
+				errs.CodeValidationFailed,
+				"pending floating-IP release requires its original generation and an available revision",
+				errs.WithClass(errs.ClassConflict),
+			)
+		}
+		return record, nil
+	}
+	if err := admitFloatingIPOperatorGeneration(record, generation); err != nil {
+		return floatingIPRecord{}, err
+	}
+	if record.Phase != floatingIPOwned {
+		return floatingIPRecord{}, networkAuthorityValidationError("floating IP is already unassociated")
+	}
+	next := record
+	next.Revision++
+	next.Generation++
+	next.Phase = floatingIPFencing
+	next.Operation = floatingIPRelease
+	next.BeforeOwner = record.Owner
+	next.Owner = floatingIPOwner{}
+	return next, nil
 }
 
 // operatorFloatingIPReleaseOutcome preserves pre-effect validation classes and never claims a committed release.
@@ -248,7 +272,12 @@ func publishOperatorFloatingIPRelease(
 	store *floatingIPStore,
 	before, next floatingIPRecord,
 ) (floatingIPRecord, error) {
-	if err := store.persist(ctx, next, &before); err != nil {
+	if next == before {
+		// A prior journal rename can be visible even when its directory sync failed.
+		if err := store.owner.deps.fsync(ctx, store.owner.stateFD); err != nil {
+			return before, networkAuthorityEffectError("sync pending floating-IP release", err)
+		}
+	} else if err := store.persist(ctx, next, &before); err != nil {
 		return before, err
 	}
 	return fenceFloatingIPOwnership(ctx, tx, store, next)

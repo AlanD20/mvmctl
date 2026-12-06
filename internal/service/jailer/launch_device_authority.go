@@ -252,11 +252,17 @@ func readVMLaunchDeviceAuthority(
 		metadata.NetworkPlacement != record.launch.networkPlacement ||
 		metadata.ExecutionUID != record.launch.executionIdentity.uid || metadata.ExecutionGID != record.launch.executionIdentity.gid ||
 		metadata.HostBootID != record.launch.hostBootID || metadata.LaunchGeneration != record.launchGeneration ||
-		metadata.Release.Version != record.launch.release.version ||
-		metadata.Release.Architecture != record.launch.release.architecture || metadata.FirecrackerSHA256 != record.launch.release.firecrackerSHA256 || metadata.JailerSHA256 != record.launch.release.jailerSHA256 {
+		metadata.releaseIdentity() != record.releaseIdentity() {
 		return vmLaunchDeviceAuthority{}, instanceStateError(record.vmID, "launch device authority binding differs")
 	}
 	return metadata, nil
+}
+
+func (metadata vmLaunchDeviceAuthority) releaseIdentity() releaseIdentity {
+	return releaseIdentity{
+		version: metadata.Release.Version, architecture: metadata.Release.Architecture,
+		firecrackerSHA256: metadata.FirecrackerSHA256, jailerSHA256: metadata.JailerSHA256,
+	}
 }
 
 func (metadata vmLaunchDeviceAuthority) validate() error {

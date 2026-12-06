@@ -398,18 +398,20 @@ func finishLifecycleCleanup(ctx context.Context, cleanup *cleanupLease, recoverT
 	return cleanup.Release(context.WithoutCancel(ctx))
 }
 
-// Remove completes Stop first, then invalidates the exact stopped endpoint's grants.
-// The cleaned instance tombstone remains available for idempotent retry.
+// Remove fences the exact VM generation before shutdown, then retires its persistent authority.
 func (server *VMLifecycleServer) Remove(
 	ctx context.Context,
 	ownerUID, ownerGID uint32,
-	request VMCleanupRequest,
+	request VMRemoveRequest,
 ) (_ VMCleanupResult, returnErr error) {
-	result, err := server.Cleanup(ctx, ownerUID, ownerGID, request)
-	if err != nil {
+	if err := request.Validate(); err != nil {
 		return VMCleanupResult{}, err
 	}
-	locked, err := server.instances.lockOwnedInstance(ctx, instanceCaller{uid: ownerUID, gid: ownerGID}, request.VMID)
+	if ctx == nil {
+		return VMCleanupResult{}, instanceStateError(request.VMID, "VM removal context is required")
+	}
+	caller := instanceCaller{uid: ownerUID, gid: ownerGID}
+	locked, err := server.instances.lockOwnedInstance(ctx, caller, request.VMID)
 	if err != nil {
 		return VMCleanupResult{}, err
 	}
@@ -420,16 +422,70 @@ func (server *VMLifecycleServer) Remove(
 			locked.Release(context.WithoutCancel(ctx)),
 		)
 	}()
-	if locked.record.lifecycle != instanceLifecycleCleaned {
-		return VMCleanupResult{}, instanceStateError(request.VMID, "final VM removal requires cleaned authority")
+	generation := locked.record.launchGeneration
+	if err := locked.beginRetirement(ctx, caller); err != nil {
+		return VMCleanupResult{}, err
 	}
-	retained, err := locked.vmLock.retainTopologyAuthority(ctx)
+	result := VMCleanupResult{VMID: request.VMID, Cleaned: true}
+	if locked.record.retirement == instanceRetirementComplete {
+		return result, nil
+	}
+	cleanup, err := server.instances.beginLockedLifecycleCleanup(ctx, caller, locked)
 	if err != nil {
 		return VMCleanupResult{}, err
 	}
+	if cleanup != nil {
+		if err := finishLifecycleStop(ctx, cleanup, request.Force); err != nil {
+			return VMCleanupResult{}, err
+		}
+		locked, err = server.instances.lockOwnedInstance(ctx, caller, request.VMID)
+		if err != nil {
+			return VMCleanupResult{}, err
+		}
+	}
+	if locked.record.lifecycle != instanceLifecycleCleaned || locked.record.launchGeneration != generation ||
+		locked.record.retirement == instanceRetirementNone {
+		return VMCleanupResult{}, instanceStateError(request.VMID, "final VM removal requires its cleaned generation")
+	}
+	if locked.record.retirement == instanceRetirementComplete {
+		// A concurrent removal may have replaced the record before reporting an fsync error.
+		return result, locked.directories.writeRecord(ctx, locked.record)
+	}
+	if err := finishVMRetirement(ctx, locked, caller); err != nil {
+		return VMCleanupResult{}, err
+	}
+	return result, nil
+}
+
+func (locked *lockedInstance) beginRetirement(ctx context.Context, caller instanceCaller) error {
+	record := locked.record
+	if record.lifecycle != instanceLifecycleCleaned {
+		var err error
+		record, err = beginInstanceCleanup(caller, record)
+		if err != nil {
+			return err
+		}
+	}
+	if record.retirement == instanceRetirementNone {
+		record.retirement = instanceRetirementPending
+	}
+	// A previous rename may have succeeded before its directory fsync failed.
+	// Re-publish even on retry so no effect depends on an uncertain intent.
+	if err := locked.directories.writeRecord(ctx, record); err != nil {
+		return err
+	}
+	locked.record = record
+	return nil
+}
+
+func finishVMRetirement(ctx context.Context, locked *lockedInstance, caller instanceCaller) (returnErr error) {
+	retained, err := locked.vmLock.retainTopologyAuthority(ctx)
+	if err != nil {
+		return err
+	}
 	hold, err := retained.transferProductionHold(ctx)
 	if err != nil {
-		return VMCleanupResult{}, errors.Join(err, retained.Release(context.WithoutCancel(ctx)))
+		return errors.Join(err, retained.Release(context.WithoutCancel(ctx)))
 	}
 	defer func() {
 		returnErr = appendInstanceOperationError(
@@ -440,17 +496,21 @@ func (server *VMLifecycleServer) Remove(
 	}()
 	if locked.record.networkPlacement == model.VMNetworkPlacementManaged {
 		if err := network.ForgetVMEndpoint(ctx, hold, locked.record.launchGeneration); err != nil {
-			return VMCleanupResult{}, err
+			return err
 		}
 	}
-	if err := retireRemovedVMExecution(ctx, locked, instanceCaller{uid: ownerUID, gid: ownerGID}); err != nil {
-		return VMCleanupResult{}, err
+	if err := retireRemovedVMExecution(ctx, locked, caller); err != nil {
+		return err
 	}
 	if err := removeStoppedVMLaunchDeviceAuthority(ctx, locked.record); err != nil {
-		return VMCleanupResult{}, err
+		return err
 	}
-	if err := firewall.ForgetVMLabels(ctx, ownerUID, request.VMID); err != nil {
-		return VMCleanupResult{}, err
+	if err := firewall.ForgetVMLabels(ctx, caller.uid, locked.record.vmID); err != nil {
+		return err
 	}
-	return result, nil
+	record, err := completeInstanceRetirement(locked.record)
+	if err != nil {
+		return err
+	}
+	return locked.directories.writeRecord(ctx, record)
 }

@@ -99,6 +99,11 @@ CREATE TABLE volumes (
 CREATE INDEX idx_volumes_vm ON volumes(vm_id);
 CREATE INDEX idx_volumes_name ON volumes(name);
 
+-- VOLUME REMOVALS: Keep publications fenced through an uncertain root outcome.
+CREATE TABLE volume_removals (
+    volume_id TEXT NOT NULL PRIMARY KEY REFERENCES volumes(id) ON DELETE RESTRICT
+);
+
 -- NETWORKS: Named network definitions
 CREATE TABLE networks (
     id TEXT PRIMARY KEY,
@@ -197,6 +202,13 @@ CREATE INDEX idx_vm_instances_name ON vm_instances(name);
 CREATE INDEX idx_vm_instances_status ON vm_instances(status);
 CREATE INDEX idx_vm_instances_jailer_binary ON vm_instances(jailer_binary_id);
 
+-- A removed VM releases only the data volumes it still owns.
+CREATE TRIGGER release_removed_vm_volumes AFTER DELETE ON vm_instances
+BEGIN
+    UPDATE volumes SET vm_id = NULL, status = 'available', updated_at = CURRENT_TIMESTAMP
+    WHERE vm_id = OLD.id;
+END;
+
 -- HOST_STATE: Host initialization state (singleton, always id=1)
 CREATE TABLE host_state (
     id INTEGER PRIMARY KEY,
@@ -266,6 +278,14 @@ CREATE TABLE ssh_keys (
     comment TEXT NOT NULL,
     private_key_path TEXT NULL,
     public_key_path TEXT NOT NULL,
+    managed_key_identity TEXT NOT NULL DEFAULT '' CHECK (
+        managed_key_identity IN ('', 'external') OR (
+            (length(managed_key_identity) = 64 OR (
+                private_key_path IS NOT NULL AND length(managed_key_identity) = 128
+            ))
+            AND managed_key_identity NOT GLOB '*[^0-9a-f]*'
+        )
+    ),
     is_default INTEGER DEFAULT 0 NOT NULL,  -- Boolean: 0 or 1
     is_present INTEGER DEFAULT 0 NOT NULL,  -- Boolean: 0=file missing, 1=file exists
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
@@ -400,6 +420,10 @@ CREATE INDEX idx_network_host_traffic_source ON network_host_traffic_policies(so
 
 
 -- Root reservation identity; no local floating-IP ownership projection.
+CREATE TABLE retired_floating_ip_projections (
+    resource_id TEXT PRIMARY KEY NOT NULL CHECK(length(resource_id) = 32 AND resource_id NOT GLOB '*[^0-9a-f]*')
+);
+
 CREATE TABLE vm_floating_ip_traffic_policies (
     id TEXT PRIMARY KEY CHECK(length(id) = 64 AND id NOT GLOB '*[^0-9a-f]*'),
     source_vm_id TEXT NOT NULL,

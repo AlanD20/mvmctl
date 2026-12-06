@@ -34,6 +34,18 @@ func (request NetworkTrafficPolicyRequest) Validate() error {
 	if err := validatePolicyOwnership(request.ClaimID, request.Incarnation); err != nil {
 		return err
 	}
+	return request.validateGrant()
+}
+
+// ValidateRemoval admits the observed incarnation of a grant created without a workflow claim.
+func (request NetworkTrafficPolicyRequest) ValidateRemoval() error {
+	if err := validatePolicyRemovalOwnership(request.ClaimID, request.Incarnation); err != nil {
+		return err
+	}
+	return request.validateGrant()
+}
+
+func (request NetworkTrafficPolicyRequest) validateGrant() error {
 	if !networkIDPattern.MatchString(request.SourceNetworkID) || !vmIDPattern.MatchString(request.DestinationVMID) {
 		return errs.New(errs.CodeValidationFailed, "traffic policy requires canonical network and VM identifiers")
 	}
@@ -67,6 +79,18 @@ func (request VMTrafficPolicyRequest) Validate() error {
 	if err := validatePolicyOwnership(request.ClaimID, request.Incarnation); err != nil {
 		return err
 	}
+	return request.validateGrant()
+}
+
+// ValidateRemoval admits the observed incarnation of a grant created without a workflow claim.
+func (request VMTrafficPolicyRequest) ValidateRemoval() error {
+	if err := validatePolicyRemovalOwnership(request.ClaimID, request.Incarnation); err != nil {
+		return err
+	}
+	return request.validateGrant()
+}
+
+func (request VMTrafficPolicyRequest) validateGrant() error {
 	if !vmIDPattern.MatchString(request.SourceVMID) || !vmIDPattern.MatchString(request.DestinationVMID) ||
 		request.SourceVMID == request.DestinationVMID {
 		return errs.New(errs.CodeValidationFailed, "traffic policy requires distinct canonical VM identifiers")
@@ -127,4 +151,11 @@ func validatePolicyOwnership(claim, incarnation string) error {
 		return errs.New(errs.CodeValidationFailed, "invalid policy ownership tokens")
 	}
 	return nil
+}
+
+func validatePolicyRemovalOwnership(claim, incarnation string) error {
+	if claim == "" && policyOwnershipToken.MatchString(incarnation) {
+		return nil
+	}
+	return validatePolicyOwnership(claim, incarnation)
 }

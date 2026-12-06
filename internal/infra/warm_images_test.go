@@ -63,3 +63,28 @@ func TestAdmitWarmTempRootRejectsWorldWritableNonStickyDirectory(t *testing.T) {
 	err := admitWarmTempRoot(root, os.Getuid())
 	assert.ErrorContains(t, err, "not a trusted sticky directory")
 }
+
+func TestWarmImagesCleanupLocationResolvesProducerPaths(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "cache")
+	override := filepath.Join(root, "temp")
+	for _, tc := range []struct {
+		name     string
+		pool     string
+		temp     string
+		anchor   string
+		relative string
+	}{
+		{name: "default", anchor: "/tmp", relative: "mvmctl-1234/ready"},
+		{name: "temporary override", temp: override, anchor: override, relative: "ready"},
+		{name: "disk takes precedence", pool: "disk", temp: override, anchor: cache, relative: "images/ready"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MVM_WARM_POOL", tc.pool)
+			t.Setenv("MVM_TEMP_DIR", tc.temp)
+			anchor, relative := WarmImagesCleanupLocation(cache, 1234)
+			assert.Equal(t, tc.anchor, anchor)
+			assert.Equal(t, tc.relative, relative)
+		})
+	}
+}

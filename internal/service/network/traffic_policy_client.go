@@ -43,7 +43,7 @@ func (client *TrafficPolicyClient) RemoveNetworkTrafficPolicy(
 	ctx context.Context,
 	request NetworkTrafficPolicyRequest,
 ) (TrafficPolicyMutationResult, error) {
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateRemoval(); err != nil {
 		return TrafficPolicyMutationResult{}, err
 	}
 	return exchangeTrafficPolicy(ctx, client, NetworkTrafficPolicyRemoveAction, request, request.PolicyID())
@@ -54,7 +54,7 @@ func (client *TrafficPolicyClient) RemoveVMTrafficPolicy(
 	ctx context.Context,
 	request VMTrafficPolicyRequest,
 ) (TrafficPolicyMutationResult, error) {
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateRemoval(); err != nil {
 		return TrafficPolicyMutationResult{}, err
 	}
 	return exchangeTrafficPolicy(ctx, client, VMTrafficPolicyRemoveAction, request, request.PolicyID())

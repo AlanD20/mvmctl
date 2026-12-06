@@ -3,6 +3,8 @@ package inputs
 import (
 	"context"
 	"fmt"
+	"strings"
+
 	"mvmctl/internal/core/image"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
@@ -19,6 +21,11 @@ func (i *ImageInput) Validate() error {
 	if len(i.Identifiers) == 0 {
 		return fmt.Errorf("at least one image identifier is required")
 	}
+	for _, identifier := range i.Identifiers {
+		if strings.TrimSpace(identifier) == "" {
+			return errs.New(errs.CodeValidationFailed, "image identifier must not be blank")
+		}
+	}
 	return nil
 }
 
@@ -31,11 +38,14 @@ func (i *ImageInput) Resolve(ctx context.Context, repo image.Repository) ([]*mod
 	}
 	resolver := image.NewResolver(repo)
 	result := resolver.ResolveMany(ctx, i.Identifiers, i.IncludeDeleted)
-	if result == nil || len(result.Items) == 0 {
+	if len(result.Items) == 0 {
 		if len(result.Errors) > 0 {
 			return nil, errs.NotFound(errs.CodeImageNotFound, result.Errors[0])
 		}
 		return nil, errs.NotFound(errs.CodeImageNotFound, "No images found matching identifiers")
+	}
+	if len(result.Errors) > 0 {
+		return result.Items, fmt.Errorf("partial resolve failures: %s", strings.Join(result.Errors, "; "))
 	}
 	return result.Items, nil
 }

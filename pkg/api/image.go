@@ -70,44 +70,40 @@ type ImageAPI interface {
 }
 
 // ImagePrune prunes unused images.
-// queries Repository for
-// referenced images instead of using img.VMs field.
 func (op *Operation) ImagePrune(ctx context.Context, dryRun bool, includeAll bool) ([]string, error) {
+	return op.imagePrune(ctx, dryRun, includeAll, nil)
+}
+
+func (op *Operation) imagePrune(
+	ctx context.Context, dryRun, includeAll bool, plannedSnapshots cacheSnapshotRetirements,
+) ([]string, error) {
 	allImages, err := op.Repos.Image.ListAll(ctx)
 	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("Failed to list images: %v", err), err)
+		return nil, errs.WrapMsg(errs.CodeDatabaseError, "list images", err)
 	}
-	defaultItem, _ := op.Repos.Image.GetDefault(ctx)
+	defaultItem, err := op.Repos.Image.GetDefault(ctx)
+	if err != nil {
+		return nil, errs.WrapMsg(errs.CodeDatabaseError, "look up default image", err)
+	}
 	var defaultID string
 	if defaultItem != nil {
 		defaultID = defaultItem.ID
 	}
-	// Get referenced image IDs from VMs pattern)
-	allVMs, _ := op.Repos.VM.ListAll(ctx)
-	referencedIDs := make(map[string]bool)
-	for _, vm := range allVMs {
-		if vm.ImageID != "" {
-			referencedIDs[vm.ImageID] = true
-		}
+	vms, snapshotRefs, err := op.imageReferences(ctx, allImages, plannedSnapshots)
+	if err != nil {
+		return nil, err
 	}
 	var removed []string
 	for _, img := range allImages {
-		if !includeAll {
-			if img.ID == defaultID {
-				continue
-			}
-			if referencedIDs[img.ID] {
-				continue
-			}
+		if snapshotRefs[img.ID] > 0 || (!includeAll && (img.ID == defaultID || len(vms[img.ID]) > 0)) {
+			continue
 		}
 		if !dryRun {
 			// Calls ImageRemove through the full remove pipeline (BatchResult, VM reference, etc.)
 			result := op.ImageRemove(ctx, inputs.ImageInput{Identifiers: []string{img.ID}}, includeAll)
-			if result.HasErrors() {
-				for _, r := range result.Errors() {
-					slog.Warn("Failed to remove image", "id", img.ID, "error", r.Message)
-				}
-				continue
+			for _, failure := range result.Errors() {
+				return removed, errs.WrapMsg(errs.CodeCacheCleanFailed, "prune image "+img.ID,
+					failure.ToError(), errs.WithEntity(img.ID))
 			}
 		}
 		removed = append(removed, img.ID)
@@ -358,10 +354,12 @@ func (op *Operation) ImagePullWithResult(
 	}
 	// Clean up old entry of the same version (existing is already looked up by version+type).
 	if existing != nil && existing.ID != imageItem.ID {
-		removed := op.Services.Image.RemoveImageFiles(ctx, existing)
-		_ = op.Repos.Image.SoftDelete(ctx, existing.ID)
-		if len(removed) > 0 {
-			slog.Info("Cleaned up old image files", "count", len(removed), "type", spec.Type)
+		err := op.Services.Image.RemoveImageFiles(ctx, existing)
+		if err == nil {
+			err = op.Repos.Image.SoftDelete(ctx, existing.ID)
+		}
+		if err != nil {
+			slog.Warn("Could not retire replaced image", "id", existing.ID, "error", err)
 		}
 	}
 	tl.Stage("finalize")
@@ -593,16 +591,8 @@ func (op *Operation) ImageImportWithResult(
 	}
 	// Clean up old image files of the same version.
 	if existing != nil && existing.Version == imageItem.Version && existing.ID != imageItem.ID {
-		removed := op.Services.Image.RemoveImageFiles(ctx, existing)
-		// Hard-delete when no VMs reference the old image, soft-delete otherwise.
-		vms, vmErr := op.Repos.VM.GetByImageIDs(ctx, []string{existing.ID})
-		if vmErr == nil && len(vms) == 0 {
-			_ = op.Repos.Image.Delete(ctx, existing.ID)
-		} else {
-			_ = op.Repos.Image.SoftDelete(ctx, existing.ID)
-		}
-		if len(removed) > 0 {
-			slog.Info("Cleaned up old image files", "count", len(removed), "id", imageItem.ID)
+		if err := op.retireReplacedImportedImage(ctx, existing); err != nil {
+			slog.Warn("Could not retire replaced image", "id", existing.ID, "error", err)
 		}
 	}
 	tl.Stage("finalize")
@@ -679,38 +669,30 @@ func (op *Operation) ImageRemove(ctx context.Context, input inputs.ImageInput, f
 			},
 		}
 	}
-	// Batch-enrich with VM references
-	op.Enr.EnrichImage(ctx, images, "vm")
+	vms, snapshotRefs, refErr := op.imageReferences(ctx, images, nil)
 	for _, img := range images {
+		if refErr != nil {
+			results = append(results, imageRemovalError(img, refErr))
+			continue
+		}
+		img.VMs = vms[img.ID]
+		const imageInUse errs.Code = "image.in_use"
+		if count := snapshotRefs[img.ID]; count > 0 {
+			err := errs.New(imageInUse, fmt.Sprintf("Image '%s' is in use by %d snapshot(s)", img.ID, count))
+			results = append(results, imageRemovalError(img, err))
+			continue
+		}
 		if !force && len(img.VMs) > 0 {
-			results = append(results, errs.OperationResult{
-				Status:    "error",
-				Code:      "image.in_use",
-				Message:   fmt.Sprintf("Image '%s' is in use by %d VM(s)", img.ID, len(img.VMs)),
-				Exception: fmt.Errorf("image in use by %d VMs", len(img.VMs)),
-			})
+			err := errs.New(imageInUse, fmt.Sprintf("Image '%s' is in use by %d VM(s)", img.ID, len(img.VMs)))
+			results = append(results, imageRemovalError(img, err))
 			continue
 		}
 		if err := releasePresentVMImageExport(ctx, img.ID); err != nil {
-			results = append(
-				results,
-				errs.OperationResult{
-					Status:    "error",
-					Code:      string(errs.CodeImageImportFailed),
-					Item:      img,
-					Message:   err.Error(),
-					Exception: err,
-				},
-			)
+			results = append(results, imageRemovalError(img, err))
 			continue
 		}
 		if err := op.Services.Image.RemoveImage(ctx, img, force); err != nil {
-			results = append(results, errs.OperationResult{
-				Status:    "error",
-				Code:      string(errs.CodeImageNotFound),
-				Message:   fmt.Sprintf("Failed to remove image: %v", err),
-				Exception: err,
-			})
+			results = append(results, imageRemovalError(img, err))
 			continue
 		}
 		// Audit log AFTER successful removal

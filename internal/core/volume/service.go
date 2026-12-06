@@ -67,32 +67,11 @@ func (s *Service) CreateDisk(ctx context.Context, vol *model.VolumeItem) (*model
 			errors.Join(err, cleanupErr))
 	}
 
-	if err := s.repo.Upsert(ctx, vol); err != nil {
+	if err := s.repo.Create(ctx, vol); err != nil {
 		return nil, errs.New(errs.CodeVolumeError, fmt.Sprintf("upsert volume after creation: %s", err))
 	}
 
 	return vol, nil
-}
-
-// Remove deletes authoritative storage before removing its local database projection.
-func (s *Service) Remove(ctx context.Context, volume *model.VolumeItem) error {
-	cacheRoot, err := infra.GetCacheDir()
-	if err != nil {
-		return err
-	}
-	if _, err := jailer.NewProtectedVolumeClient().Remove(ctx, jailer.ProtectedVolumeRemoveRequest{
-		CacheRoot: cacheRoot, VolumeID: volume.ID,
-	}); err != nil {
-		slog.Error("remove authoritative volume storage", "volume_id", volume.ID, "error", err)
-		return err
-	}
-	if err := s.repo.Delete(ctx, volume.ID); err != nil {
-		slog.Error("delete removed volume projection", "volume_id", volume.ID, "error", err)
-		return errs.WrapMsg(errs.CodeVolumeError,
-			"volume storage was removed; retry to remove its local database record", err)
-	}
-
-	return nil
 }
 
 // ResizeDisk resizes a disk file and updates the DB record.
@@ -108,22 +87,29 @@ func (s *Service) ResizeDisk(
 	if err != nil {
 		return nil, err
 	}
-	result, err := jailer.NewProtectedVolumeClient().Grow(ctx, jailer.ProtectedVolumeGrowRequest{
-		CacheRoot: cacheRoot, VolumeID: vol.ID, TargetBytes: uint64(newSizeBytes),
+	var size int64
+	err = s.repo.GrowConfiguredVolume(ctx, vol.ID, func(ctx context.Context) (int64, error) {
+		result, err := jailer.NewProtectedVolumeClient().Grow(ctx, jailer.ProtectedVolumeGrowRequest{
+			CacheRoot: cacheRoot, VolumeID: vol.ID, TargetBytes: uint64(newSizeBytes),
+		})
+		if err != nil {
+			slog.Error("grow authoritative volume storage", "volume_id", vol.ID, "error", err)
+			return 0, err
+		}
+		size = int64(result.LogicalBytes)
+		return size, nil
 	})
 	if err != nil {
-		slog.Error("grow authoritative volume storage", "volume_id", vol.ID, "error", err)
+		if size != 0 {
+			slog.Error("update grown volume projection", "volume_id", vol.ID, "error", err)
+			return nil, errs.WrapMsg(errs.CodeVolumeError,
+				"volume storage was grown; retry the same size to update its local database record", err)
+		}
 		return nil, err
 	}
 
-	vol.SizeBytes = int64(result.LogicalBytes)
+	vol.SizeBytes = size
 	vol.UpdatedAt = time.Now().Format(time.RFC3339)
-
-	if err := s.repo.Upsert(ctx, vol); err != nil {
-		slog.Error("update grown volume projection", "volume_id", vol.ID, "error", err)
-		return nil, errs.WrapMsg(errs.CodeVolumeError,
-			"volume storage was grown; retry the same size to update its local database record", err)
-	}
 
 	return vol, nil
 }
@@ -141,47 +127,4 @@ func (s *Service) InspectDisk(ctx context.Context, vol *model.VolumeItem) (jaile
 		slog.Error("inspect authoritative volume storage", "volume_id", vol.ID, "error", err)
 	}
 	return result, err
-}
-
-// SetVolumesState updates the state of one or more volumes.
-func (s *Service) SetVolumesState(
-	ctx context.Context,
-	volumes []*model.VolumeItem,
-	status model.VolumeStatus,
-	vmID *string,
-) error {
-	if len(volumes) == 0 {
-		return nil
-	}
-
-	switch status {
-	case model.VolumeStatusAttached:
-		if vmID == nil || *vmID == "" {
-			return errs.New(errs.CodeValidationFailed,
-				"vm_id is required when state is ATTACHED",
-			)
-		}
-		for _, vol := range volumes {
-			// Shareable read-only volumes stay available — no status tracking needed.
-			if vol.IsShareable && vol.IsReadOnly {
-				continue
-			}
-			controller := &Controller{volume: vol, repo: s.repo}
-			if err := controller.Attach(ctx, *vmID); err != nil {
-				slog.Debug("Failed to attach volume", "name", vol.Name, "error", err)
-			}
-		}
-	case model.VolumeStatusAvailable:
-		for _, vol := range volumes {
-			if vol.Status != model.VolumeStatusAttached {
-				continue
-			}
-			controller := &Controller{volume: vol, repo: s.repo}
-			if err := controller.Detach(ctx); err != nil {
-				slog.Debug("Failed to detach volume", "name", vol.Name, "error", err)
-			}
-		}
-	}
-
-	return nil
 }

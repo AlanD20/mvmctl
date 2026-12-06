@@ -27,7 +27,8 @@ func handleProtectedKernelImport(
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	result, err := jailer.NewProtectedKernelServer().Import(ctx, caller.uid, caller.gid, request.Body)
+	result, err := jailer.NewProtectedKernelServer(int(endpoint.Fd()), caller.peerPID).
+		Import(ctx, caller.uid, caller.gid, request.Body)
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
@@ -57,7 +58,8 @@ func handleProtectedKernelRemove(
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	result, err := jailer.NewProtectedKernelServer().Remove(ctx, caller.uid, caller.gid, request.Body)
+	result, err := jailer.NewProtectedKernelServer(int(endpoint.Fd()), caller.peerPID).
+		Remove(ctx, caller.uid, caller.gid, request.Body)
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}

@@ -158,7 +158,7 @@ func (inventory *hostResetNetworkInventory) readOwner(ctx context.Context, owner
 			if err := requireRetiredFloatingIPs(ctx, owner); err != nil {
 				return err
 			}
-		case "topologies", "networkless", "removed", "cancelled":
+		case "topologies", "networkless", "removed", "cancelled", managedNetworkRetirementDirectory:
 			if err := inventory.readHistory(ctx, owner, name); err != nil {
 				return err
 			}
@@ -207,6 +207,9 @@ func (inventory *hostResetNetworkInventory) readHistory(
 	names, err := owner.deps.readDirNames(ctx, fd)
 	if err != nil {
 		return networkAuthorityEffectError("enumerate host reset network history", err)
+	}
+	if name == managedNetworkRetirementDirectory && len(names) != 0 {
+		return networkAuthorityCorruptError("host reset requires all pending network removals to complete", nil)
 	}
 	store := &networkStoreUID{deps: owner.deps, policy: owner.policy, uid: owner.uid, stateFD: fd}
 	for _, leaf := range names {
