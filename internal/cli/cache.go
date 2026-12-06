@@ -2,17 +2,13 @@
 package cli
 
 import (
-	"context"
 	"fmt"
-	"os"
-	"os/exec"
 	"strings"
 
 	"mvmctl/internal/cli/common"
-	"mvmctl/internal/infra"
 	"mvmctl/internal/infra/event"
-	"mvmctl/internal/lib/system"
 	"mvmctl/pkg/api"
+	"mvmctl/pkg/errs"
 
 	"github.com/spf13/cobra"
 )
@@ -46,6 +42,7 @@ func newCacheInitCmd(cacheAPI api.CacheAPI) *cobra.Command {
 			})
 
 			prog.Stop()
+			common.RecordResult(item)
 
 			if err != nil {
 				return err
@@ -131,13 +128,21 @@ func pruneResource(
 	switch resource {
 	case "image":
 		ids, err := cacheAPI.CachePruneImages(cmd.Context(), dryRun, allResources)
+		common.RecordResult(ids)
 		if err != nil {
+			if len(ids) > 0 {
+				common.RecordPartialResult(ids)
+			}
 			return err
 		}
 		removed = ids
 	case "binary":
 		ids, err := cacheAPI.CachePruneBinaries(cmd.Context(), dryRun, allResources)
+		common.RecordResult(ids)
 		if err != nil {
+			if len(ids) > 0 {
+				common.RecordPartialResult(ids)
+			}
 			return err
 		}
 		removed = ids
@@ -148,6 +153,9 @@ func pruneResource(
 			if opResult == nil {
 				return nil
 			}
+			if common.StructuredOutput() {
+				return common.RecordBatch(&errs.BatchResult{Items: []errs.OperationResult{*opResult}})
+			}
 			if opResult.IsError() {
 				return opResult.ToError()
 			}
@@ -156,19 +164,30 @@ func pruneResource(
 			}
 		case "network":
 			ids, err := cacheAPI.CachePruneNetworks(cmd.Context(), dryRun, allResources)
+			common.RecordResult(ids)
 			if err != nil {
+				if len(ids) > 0 {
+					common.RecordPartialResult(ids)
+				}
 				return err
 			}
 			removed = ids
 		case "kernel":
 			ids, err := cacheAPI.CachePruneKernels(cmd.Context(), dryRun, allResources)
+			common.RecordResult(ids)
 			if err != nil {
+				if len(ids) > 0 {
+					common.RecordPartialResult(ids)
+				}
 				return err
 			}
 			removed = ids
 		}
 	}
 
+	if common.RecordResult(removed) {
+		return nil
+	}
 	if len(removed) > 0 {
 		if dryRun {
 			if resource == "binary" {
@@ -211,6 +230,7 @@ func pruneMisc(cacheAPI api.CacheAPI, cmd *cobra.Command, dryRun bool, force boo
 	}
 
 	miscMap, err := cacheAPI.CachePruneMisc(cmd.Context(), dryRun)
+	common.RecordResult(miscMap)
 	if err != nil {
 		return err
 	}
@@ -277,7 +297,11 @@ func pruneAll(cacheAPI api.CacheAPI, cmd *cobra.Command, dryRun bool, force bool
 	}
 
 	pruneItem, err := cacheAPI.CachePruneAll(cmd.Context(), dryRun, true)
+	common.RecordResult(pruneItem)
 	if err != nil {
+		if pruneItem != nil && len(pruneItem.PrunedIDs) > 0 {
+			common.RecordPartialResult(pruneItem)
+		}
 		return err
 	}
 	if pruneItem != nil {
@@ -325,7 +349,8 @@ Default behavior prunes all items EXCEPT:
 - Default kernel and kernels used by VMs
 - Default Firecracker binary version
 
-Use --all to remove everything including protected items.
+With a resource, --all includes protected items of that type. Omit the
+resource with --all to prune all resource types.
 
 Examples:
   mvm cache prune vm                     # Prune non-running VMs
@@ -337,11 +362,16 @@ Examples:
   mvm cache prune --all --force          # Prune all without confirmation`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var resource string
-			if len(args) > 0 {
-				resource = args[0]
+			if len(args) == 0 {
+				if allResources {
+					return pruneAll(cacheAPI, cmd, dryRun, force)
+				}
+				common.Cli.Error("No resource specified. Use --all to prune all resource types.")
+				common.Cli.Info("Valid resources: vm, network, image, kernel, binary, misc")
+				return fmt.Errorf("no resource specified")
 			}
 
+			resource := args[0]
 			switch resource {
 			case "vm":
 				return pruneResource(cacheAPI, cmd, "vm", dryRun, allResources, force)
@@ -355,55 +385,20 @@ Examples:
 				return pruneResource(cacheAPI, cmd, "binary", dryRun, allResources, force)
 			case "misc":
 				return pruneMisc(cacheAPI, cmd, dryRun, force)
-			case "":
-				if allResources {
-					return pruneAll(cacheAPI, cmd, dryRun, force)
-				}
-				common.Cli.Error("No resource specified. Use --all to prune all resource types.")
-				common.Cli.Info("Valid resources: vm, network, image, kernel, binary, misc")
-				common.Cli.Info("Or use: mvm cache prune --all  # Prune all types")
-				return fmt.Errorf("no resource specified")
 			default:
-				// Unknown resource with --all should prune all resources.
-				if allResources {
-					return pruneAll(cacheAPI, cmd, dryRun, force)
-				}
-				common.Cli.Error(fmt.Sprintf("Unknown resource: %s", resource))
+				common.Cli.Error(fmt.Sprintf("Unknown resource: %q", resource))
 				common.Cli.Info("Valid resources: vm, network, image, kernel, binary, misc")
-				common.Cli.Info("Or use: mvm cache prune --all  # Prune all types including protected")
-				return fmt.Errorf("unknown resource: %s", resource)
+				return fmt.Errorf("unknown resource: %q", resource)
 			}
 		},
 	}
 
 	cmd.Flags().BoolVarP(&allResources, "all", "a", false,
-		"Remove ALL items including running VMs, default network, protected assets.")
+		"Include protected items (all resource types if no resource is supplied)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false,
 		"Show what would be removed without actually removing")
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Skip confirmation prompts")
 	return cmd
-}
-
-// runCacheCleanWithSudo re-invokes "mvm cache clean" with sudo.
-func runCacheCleanWithSudo(ctx context.Context) error {
-	mvmBin, err := exec.LookPath(infra.CLIName)
-	if err != nil {
-		mvmBin, err = os.Executable()
-		if err != nil {
-			mvmBin = infra.CLIName
-		}
-	}
-
-	common.Cli.Info("")
-	common.Cli.Info("Running cache clean with sudo...")
-	result, err := system.DefaultRunner.Run(ctx, []string{"sudo", mvmBin, "cache", "clean"}, system.RunCmdOpts{
-		Capture: false,
-		Check:   false,
-	})
-	if err != nil || !result.Success() {
-		return fmt.Errorf("cache clean with sudo failed (exit %d)", result.ExitCode)
-	}
-	return nil
 }
 
 func newCacheCleanCmd(cacheAPI api.CacheAPI) *cobra.Command {
@@ -412,52 +407,27 @@ func newCacheCleanCmd(cacheAPI api.CacheAPI) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "clean",
-		Short: "Completely clean all cache — prune everything, host clean, remove cache dir",
-		Long: `Completely clean all cache — prune everything, host clean, remove cache dir.
-
-This is the "nuclear option" for cache cleanup. It:
-1. Prunes ALL resources (VMs, networks, images, kernels, binaries, misc)
-2. Cleans host networking (TAPs, bridges, iptables chains)
-3. Removes the entire cache directory at ~/.cache/mvmctl
+		Short: "Remove the selected cache and its managed resources",
+		Long: `Remove VMs, snapshots, data volumes, and networks in the selected cache.
+Then prune cached artifacts and remove the cache directory.
 
 Examples:
   mvm cache clean                # Clean all cache (with confirmation)
   mvm cache clean --dry-run      # Preview what would be removed
   mvm cache clean --force        # Clean without confirmation`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// Check privileges early — before the destructive confirmation.
-			if err := cacheAPI.CacheCheckPrivileges("/usr/sbin/ip", "clean cache"); err != nil {
-				if cacheAPI.CacheSessionHasGroup() {
-					// Group is active but something else is wrong (missing binary, etc.)
-					// Return the original error — let Cobra's root error handler display it.
-					return err
-				}
-				// Session doesn't have the group — offer sudo
-				sudoConfirmed, pErr := common.Cli.PromptConfirm(
-					cmd.Context(),
-					"Elevated privileges required. Run with sudo instead?",
-					true,
-				)
-				if pErr != nil {
-					return pErr
-				}
-				if !sudoConfirmed {
-					common.Cli.Info("Aborted")
-					return nil
-				}
-				return runCacheCleanWithSudo(cmd.Context())
-			}
-
 			if dryRun {
 				common.Cli.Info("[DRY RUN] The following would be removed:")
 				common.Cli.Info("  - ALL VMs (including RUNNING and STARTING)")
 				common.Cli.Info("  - ALL networks (including default)")
 				common.Cli.Info("  - ALL images (including default)")
 				common.Cli.Info("  - ALL kernels (including default)")
-				common.Cli.Info("  - ALL binaries (including default)")
+				common.Cli.Info("  - Managed snapshots and data volumes")
+				common.Cli.Info("  - Unused non-default binary releases")
 				common.Cli.Info("  - Appliance folder (libguestfs cache)")
 				common.Cli.Info("  - Warm images (tmpfs ready pool)")
-				common.Cli.Info("  - Host networking (TAPs, bridges, iptables chains)")
+				common.Cli.Info("  - Host networking (TAPs, bridges, managed nftables rules)")
 				common.Cli.Info("  - Entire cache directory (~/.cache/mvmctl)")
 			} else if !force {
 				common.Cli.Warning("This will COMPLETELY remove ALL cache data INCLUDING:")
@@ -465,10 +435,11 @@ Examples:
 				common.Cli.Info("  - ALL networks (including default)")
 				common.Cli.Info("  - ALL images (including default)")
 				common.Cli.Info("  - ALL kernels (including default)")
-				common.Cli.Info("  - ALL binaries (including default)")
+				common.Cli.Info("  - Managed snapshots and data volumes")
+				common.Cli.Info("  - Unused non-default binary releases")
 				common.Cli.Info("  - Appliance folder (libguestfs cache)")
 				common.Cli.Info("  - Warm images (tmpfs ready pool)")
-				common.Cli.Info("  - Host networking (TAPs, bridges, iptables chains)")
+				common.Cli.Info("  - Host networking (TAPs, bridges, managed nftables rules)")
 				common.Cli.Info("  - Entire cache directory (~/.cache/mvmctl)")
 				common.Cli.Info("")
 				cleanConfirmed, pErr := common.Cli.PromptConfirm(cmd.Context(), "Continue?", true)
@@ -481,7 +452,11 @@ Examples:
 			}
 
 			cleanResult, err := cacheAPI.CacheClean(cmd.Context(), dryRun)
+			common.RecordResult(cleanResult)
 			if err != nil {
+				if cleanResult != nil && len(cleanResult.PruneResult.PrunedIDs) > 0 {
+					common.RecordPartialResult(cleanResult)
+				}
 				return err
 			}
 			if cleanResult != nil {
@@ -509,12 +484,10 @@ Examples:
 					common.Cli.Info("Note: running or starting VMs were present during clean")
 				}
 
-				if cleanResult.CacheDirRemoved {
-					if dryRun {
-						common.Cli.Info(fmt.Sprintf("[DRY RUN] Would remove cache directory: %s", cleanResult.CacheDir))
-					} else {
-						common.Cli.Success(fmt.Sprintf("Removed: %s", cleanResult.CacheDir))
-					}
+				if cleanResult.CacheDirPlanned {
+					common.Cli.Info(fmt.Sprintf("[DRY RUN] Would remove cache directory: %s", cleanResult.CacheDir))
+				} else if cleanResult.CacheDirRemoved {
+					common.Cli.Success(fmt.Sprintf("Removed: %s", cleanResult.CacheDir))
 				} else {
 					common.Cli.Info("Cache directory was already empty")
 				}

@@ -65,13 +65,15 @@ func newKeyStep(t *testing.T, op *api.Operation) workflow.Step {
 
 // newKeyOp creates a minimal Operation with repos suitable for KeyRemove.
 // AuditLog is included because KeyRemove calls op.AuditLog.LogOperation.
-func newKeyOp(keyRepo key.Repository) *api.Operation {
+func newKeyOp(t *testing.T, keyRepo key.Repository) *api.Operation {
+	t.Helper()
 	return &api.Operation{
 		Repos: api.Repos{
 			Key: keyRepo,
 			VM:  testutil.NewVMRepo(),
 		},
-		AuditLog: logging.NewAuditLog(),
+		Services: api.Services{Key: key.NewService(keyRepo, t.TempDir())},
+		AuditLog: logging.NewAuditLog(t.Context()),
 	}
 }
 
@@ -134,12 +136,13 @@ func TestKeyStep_Apply(t *testing.T) {
 					Name:      "my-key",
 					IsPresent: true,
 				}))
-				return newKeyOp(repo)
+				return newKeyOp(t, repo)
 			},
 			ctx:       context.Background,
 			wantKeyID: "key-existing",
 			// WasCreated defaults to false on fresh run
 			wantWasCreated: false,
+			wantErr:        "resource already exists",
 		},
 		"key_exists_preserves_was_created_from_saved": {
 			setupOp: func(t *testing.T) *api.Operation {
@@ -149,11 +152,12 @@ func TestKeyStep_Apply(t *testing.T) {
 					Name:      "my-key",
 					IsPresent: true,
 				}))
-				return newKeyOp(repo)
+				return newKeyOp(t, repo)
 			},
 			ctx: context.Background,
 			saved: model.ResourceState{
-				Meta: model.ResourceMeta{WasCreated: true},
+				Output: model.ResourceMap{"key_id": "key-preserved"},
+				Meta:   model.ResourceMeta{WasCreated: true},
 			},
 			wantKeyID:      "key-preserved",
 			wantWasCreated: true,
@@ -168,6 +172,9 @@ func TestKeyStep_Apply(t *testing.T) {
 			state := workflow.NewSharedState()
 			writer, writes := recordingWriter()
 
+			if tc.saved.Output != nil {
+				tc.saved.Meta.SpecHash = step.SpecHash()
+			}
 			err := step.Apply(tc.ctx(), state, tc.saved, writer, noopProgress)
 
 			if tc.wantErr != "" {
@@ -220,14 +227,17 @@ func TestKeyStep_Apply_WriteFailure(t *testing.T) {
 		Name:      "my-key",
 		IsPresent: true,
 	}))
-	op := newKeyOp(repo)
+	op := newKeyOp(t, repo)
 	step := newKeyStep(t, op)
 
 	writeErr := errors.New("disk full")
 	err := step.Apply(
 		context.Background(),
 		workflow.NewSharedState(),
-		model.ResourceState{},
+		model.ResourceState{
+			Output: model.ResourceMap{"key_id": "key-1"},
+			Meta:   model.ResourceMeta{SpecHash: step.SpecHash()},
+		},
 		failingWriter(writeErr),
 		noopProgress,
 	)
@@ -266,7 +276,7 @@ func TestKeyStep_Destroy(t *testing.T) {
 						},
 						VM: testutil.NewVMRepo(),
 					},
-					AuditLog: logging.NewAuditLog(),
+					AuditLog: logging.NewAuditLog(t.Context()),
 				}
 			},
 			saved: model.ResourceState{
@@ -279,15 +289,15 @@ func TestKeyStep_Destroy(t *testing.T) {
 		// --- Happy paths AFTER ---
 
 		"saved_nil_and_spec_nil_writes_state_and_returns": {
-			setupOp: func(_ *testing.T) *api.Operation {
-				return newKeyOp(testutil.NewKeyRepo())
+			setupOp: func(t *testing.T) *api.Operation {
+				return newKeyOp(t, testutil.NewKeyRepo())
 			},
 			saved: model.ResourceState{},
 			// No removal, no error — just writes state
 		},
 		"was_created_false_skips_destroy": {
-			setupOp: func(_ *testing.T) *api.Operation {
-				return newKeyOp(testutil.NewKeyRepo())
+			setupOp: func(t *testing.T) *api.Operation {
+				return newKeyOp(t, testutil.NewKeyRepo())
 			},
 			saved: model.ResourceState{
 				Spec: model.ResourceMap{"key_id": "key-keep"},
@@ -305,7 +315,7 @@ func TestKeyStep_Destroy(t *testing.T) {
 					IsPresent:     true,
 					PublicKeyPath: "/tmp/nonexistent.pub", // file won't exist; os.Remove is a no-op
 				}))
-				return newKeyOp(repo)
+				return newKeyOp(t, repo)
 			},
 			saved: model.ResourceState{
 				Spec: model.ResourceMap{"key_id": "key-remove"},
@@ -365,7 +375,7 @@ func TestKeyStep_Destroy_ContextCancelled(t *testing.T) {
 			Key: &ctxKeyRepo{KeyRepo: testutil.NewKeyRepo()},
 			VM:  testutil.NewVMRepo(),
 		},
-		AuditLog: logging.NewAuditLog(),
+		AuditLog: logging.NewAuditLog(t.Context()),
 	}
 	step := newKeyStep(t, op)
 
@@ -387,7 +397,7 @@ func TestKeyStep_Destroy_ContextCancelled(t *testing.T) {
 // rather than silently swallowing the persistence failure.
 
 func TestKeyStep_Destroy_WriteFailure(t *testing.T) {
-	op := newKeyOp(testutil.NewKeyRepo())
+	op := newKeyOp(t, testutil.NewKeyRepo())
 	step := newKeyStep(t, op)
 
 	writeErr := errors.New("disk full")
@@ -441,7 +451,7 @@ func TestKeyStep_StateData(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			op := newKeyOp(testutil.NewKeyRepo())
+			op := newKeyOp(t, testutil.NewKeyRepo())
 
 			var step workflow.Step
 			if tc.fromState {
@@ -473,7 +483,7 @@ func TestKeyStep_StateData_AfterApply(t *testing.T) {
 		Name:      "my-key",
 		IsPresent: true,
 	}))
-	op := newKeyOp(repo)
+	op := newKeyOp(t, repo)
 	step := newKeyStep(t, op)
 
 	state := workflow.NewSharedState()
@@ -482,7 +492,10 @@ func TestKeyStep_StateData_AfterApply(t *testing.T) {
 	err := step.Apply(
 		context.Background(),
 		state,
-		model.ResourceState{Meta: model.ResourceMeta{WasCreated: false}},
+		model.ResourceState{
+			Output: model.ResourceMap{"key_id": "key-abc"},
+			Meta:   model.ResourceMeta{SpecHash: step.SpecHash()},
+		},
 		writer,
 		noopProgress,
 	)
@@ -515,7 +528,7 @@ func TestKeyStep_StateData_AfterDestroy(t *testing.T) {
 		IsPresent:     true,
 		PublicKeyPath: "/tmp/nonexistent.pub",
 	}))
-	op := newKeyOp(repo)
+	op := newKeyOp(t, repo)
 
 	saved := model.ResourceState{
 		Spec: model.ResourceMap{"key_id": "key-del"},
@@ -565,4 +578,29 @@ func TestKeyStep_FromState_CorrectType(t *testing.T) {
 	assert.Equal(t, "key:restored-key", step.Name())
 	assert.Equal(t, "key", step.Type())
 	assert.IsType(t, &envpkg.KeyStep{}, step)
+}
+
+func TestKeyStepDestroyRetainsOwnedKeyReferencedByVM(t *testing.T) {
+	ctx := t.Context()
+	keyRepo := testutil.NewKeyRepo()
+	op := newKeyOp(t, keyRepo)
+	item := &model.SSHKeyItem{ID: "SHA256:owned-key", Name: "my-key"}
+	require.NoError(t, keyRepo.Upsert(ctx, item))
+	require.NoError(t, op.Repos.VM.Upsert(ctx, &model.VMItem{
+		ID: "dependent-id", Name: "dependent-vm", SSHKeys: []string{item.Name},
+	}))
+	step := newKeyStep(t, op)
+	writer, writes := recordingWriter()
+	saved := model.ResourceState{
+		Output: model.ResourceMap{"key_id": item.ID},
+		Meta:   model.ResourceMeta{WasCreated: true},
+	}
+
+	err := step.Destroy(ctx, saved, writer, noopProgress)
+	require.ErrorContains(t, err, "dependent-vm")
+	assert.Empty(t, *writes)
+	retained, err := keyRepo.GetByName(ctx, item.Name)
+	require.NoError(t, err)
+	require.NotNil(t, retained)
+	assert.Equal(t, "SHA256:owned-key", retained.ID)
 }

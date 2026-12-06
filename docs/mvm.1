@@ -1,4 +1,4 @@
-.TH MVM 1 "June 2026" "mvm 0.1.0" "User Commands"
+.TH MVM 1 "November 2026" "mvmctl 0.3.0" "User Commands"
 .SH NAME
 mvm \- MicroVM Manager - Container speed, VM isolation
 .SH SYNOPSIS
@@ -6,7 +6,8 @@ mvm \- MicroVM Manager - Container speed, VM isolation
 [\fIOPTIONS\fR] \fICOMMAND\fR [\fIARGS\fR]...
 .SH DESCRIPTION
 .B mvm
-is a production-grade CLI for managing microVMs on Linux.
+manages Firecracker microVMs on Linux.
+The public CLI runs unprivileged; a root-owned installation performs narrowly typed privileged effects.
 It handles the full VM lifecycle: downloading kernels and images, setting up bridge networking,
 creating and destroying VMs, SSH access, log streaming, snapshots, and cleanup.
 .PP
@@ -20,12 +21,15 @@ for
 .BR vol
 for
 .BR volume ,
-.BR bin
+.BR binary
 for
-.BR binary ,
+.BR bin ,
 .BR ss
 for
 .BR snapshot ,
+.BR lbs
+for
+.BR labels ,
 .BR "env up"
 for
 .BR "env apply" ,
@@ -39,13 +43,24 @@ for
 Enable verbose output.
 .TP
 .BR \-\-debug
-Enable debug mode with detailed error messages and stack traces.
+Enable debug output.
+.TP
+.BR \-\-json
+Emit one schema-versioned response for a supported finite command.
+Read command results under \fBdata\fR. A partial batch can include successful
+items and still return a nonzero exit status.
 .TP
 .BR \-\-version
 Show the version and exit.
 .TP
 .BR \-\-help
 Show this help message and exit.
+.SH SELECTORS
+Use a resource name or a unique literal ID prefix where supported.
+VM selectors try name, IP address, MAC address, then ID prefix.
+Image, kernel, and binary commands also support typed version selectors.
+An ambiguous match returns an error. Recovery operations that require full
+IDs take only the exact IDs.
 .SH COMMANDS
 .SS VM Management
 .TP
@@ -71,15 +86,24 @@ Root disk size (e.g. 20G).
 .B \-\-network
 Network to attach to.
 .PP
-.B \-\-count
-Create multiple VMs atomically.
+.B \-\-no-network
+Create an isolated VM without a guest IP or MAC; use vsock exec rather than SSH.
 .PP
-.B \-\-allow-remote-exec
-Allow inter-VM remote execution via vsock relay (default: disabled).
+.B \-\-cloud-init-mode
+Choose off (default), inject, iso, or net.
+.PP
+.B \-\-label
+Set an initial key=value label. Repeat the flag to set multiple labels.
+.PP
+.B \-\-count
+Create multiple VMs.
+.PP
+.B \-\-atomic
+Request rollback of successfully created VMs if batch creation fails. Cleanup failures are reported and may require recovery.
 .RE
 .TP
 .BR vm\ rm
-Stop and remove VMs by short ID or name.
+Stop and remove VMs by selector.
 .TP
 .BR vm\ ls
 List running and stopped VMs.
@@ -104,10 +128,33 @@ Resume one or more paused VMs.
 .TP
 .BR vm\ reboot
 Reboot one or more VMs.
+.TP
+.BR vm\ labels\ inspect " VM"
+Show the label map and its revision. Use \fBvm lbs\fR as shorthand for \fBvm labels\fR.
+.TP
+.BR vm\ labels\ add " VM KEY=VALUE..."
+Add missing keys. Matching values are left unchanged. A different existing
+value rejects the entire edit.
+.TP
+.BR vm\ labels\ update " VM KEY=VALUE..."
+Update existing keys. A missing key rejects the entire edit.
+.TP
+.BR vm\ labels\ rm " VM KEY..."
+Remove only the named keys. Aliases are remove, delete, and del.
+.TP
+.BR vm\ labels\ set " VM \-\-revision N [KEY=VALUE...]"
+Replace the entire label map at an explicit revision. Omit the pairs to clear it.
+.PP
+Targeted label edits keep other keys intact and check the VM identity and
+revision before writing.
 .SS Host Configuration
 .TP
+.BR host\ install-system
+Administrator-only installation of the running artifact as root-owned /usr/local/bin/mvm.
+The installation invocation accepts no flags or arguments.
+.TP
 .BR host\ init
-Apply host configuration (KVM, modules, ip_forward, mvm group, sudoers).
+Administrator setup and operator enrollment (KVM, modules, forwarding, mvm group, marker-only sudoers).
 .TP
 .BR host\ status
 Show current host configuration state vs expected.
@@ -116,17 +163,24 @@ Show current host configuration state vs expected.
 Show host hardware, limits, and VM capacity projection.
 .TP
 .BR host\ clean
-Remove networking config (bridges, TAPs, firewall rules).
+Remove the caller's registered networks only after proving no VM is running; does not reset shared host settings.
 .TP
 .BR host\ reset
-Full rollback: networking + sysctl + sudoers + group removal.
+Administrator-only, quiescence-checked rollback of recorded host setup; does not force-stop VMs.
+Requires \fB\-f\fR or \fB\-\-force\fR. Direct root invocation of init or reset
+also requires \fB\-\-operator USER\fR.
+.PP
+\fBmvm help host ACTION\fR and \fBmvm host ACTION \-\-help\fR display the same
+administrator help before application initialization.
 .SS Kernel Management
 .TP
 .BR kernel\ ls
 List cached kernels.
 .TP
-.BR kernel\ pull
-Pull or build a kernel (official or Firecracker-optimized).
+.BR kernel\ pull " TYPE[:VERSION]"
+Download a Firecracker kernel or build an official Linux kernel.
+The split form \fB\-\-type TYPE [\-\-version VERSION]\fR is also supported.
+Conflicting positional and flag values are rejected.
 .TP
 .BR kernel\ import
 Register a pre-built vmlinux file as a kernel.
@@ -144,11 +198,14 @@ Remove a cached kernel.
 .BR image\ ls
 List available and cached images.
 .TP
-.BR image\ pull
-Pull an image by its ID (e.g., ubuntu:24.04, archlinux).
+.BR image\ pull " TYPE[:VERSION]"
+Download an image (for example, ubuntu:24.04). The split form
+\fB\-\-type TYPE [\-\-version VERSION]\fR is also supported.
+Conflicting positional and flag values are rejected.
 .TP
 .BR image\ import
-Import a local image file.
+Import a local image file or a VM's current root disk.
+An explicit \fB\-\-version\fR overrides a version in the supplied image name.
 .TP
 .BR image\ default
 Set the default image for VM creation.
@@ -160,27 +217,29 @@ Remove a cached image.
 Show detailed image information.
 .TP
 .BR image\ warm
-Pre-decompress image to ready pool.
+Pre-decompress a selected image. With no selector, warm all cached images.
+Use \fB\-\-all\fR without a selector to request all images explicitly.
 .SS Binary Management
 .TP
 .BR bin\ ls
 List local Firecracker versions.
 .TP
 .BR bin\ pull
-Download a Firecracker version or build from source.
+Install an exact checksum-verified Firecracker/Jailer release pair in root-controlled storage.
 .TP
 .BR bin\ default
-Set the active Firecracker version.
+Select the default installed Firecracker/Jailer pair.
 .TP
 .BR bin\ rm
-Remove a cached version.
+Retire an exact installed release for the host architecture.
+Root checks live references before retirement.
 .SS Volume Management
 .TP
 .BR volume\ create
 Create a new persistent volume.
 .TP
 .BR volume\ rm
-Remove one or more volumes.
+Remove one or more raw volumes; an attached VM must be stopped even with --force.
 .TP
 .BR volume\ ls
 List all volumes.
@@ -189,17 +248,20 @@ List all volumes.
 Show detailed information about a volume.
 .TP
 .BR volume\ resize
-Resize an existing volume.
+Grow a raw volume; an attached VM must be stopped, but need not be detached.
 .TP
 .BR volume\ attach
-Attach a volume to a running VM.
+Attach a raw volume to a VM through protected backing.
 .TP
 .BR volume\ detach
 Detach a volume from a VM.
 .SS Network Management
 .TP
 .BR network\ create
-Create a named bridge network.
+Create a named bridge network. \fB\-\-uplink auto\fR selects the eligible
+IPv4 default-route interface, \fB\-\-uplink none\fR disables NAT, and
+\fB\-\-uplink INTERFACE\fR chooses a named interface. Named uplinks accept an
+optional \fB\-\-uplink-gateway IPV4\fR next hop.
 .TP
 .BR network\ rm
 Remove a named network.
@@ -214,7 +276,63 @@ Show network details and IP leases.
 Set a network as the default for VM creation.
 .TP
 .BR network\ sync
-Sync firewall rules between database and host.
+Reconcile managed network and firewall state.
+.SS Floating IPs and Guest Control
+.TP
+.BR network\ floating-ip\ create " NAME"
+Reserve a floating IPv4 address. Use \fB\-\-ip IPV4\fR to request a specific address.
+.TP
+.BR network\ floating-ip\ ls ", " network\ floating-ip\ inspect
+List reservations or inspect an exact reservation's current ownership.
+.TP
+.BR network\ floating-ip\ associate " SELECTOR VM"
+Assign the address to a VM. Transfer changes the owner, and release clears it.
+Host assignments persist until release, transfer, or VM stop. Ownership is
+cleared on host reboot.
+.TP
+.BR network\ floating-ip\ rm " SELECTOR"
+Remove an unassociated reservation.
+.TP
+.BR network\ floating-ip\ delegation
+Grant, list, inspect, or revoke guest permissions. Use \fB\-\-network\fR to
+select the network. A grant selects a VM and one method (inspect, associate,
+renew, or release). Association and renewal use finite leases.
+.PP
+A traffic policy grants service access to the address separately from ownership.
+See the Guest Control guide for guest-root commands and generation checks.
+.SS Policy Management
+.TP
+.BR policy\ traffic\ create
+Create a TCP or UDP grant for explicit ports from \fB\-\-from-network\fR or
+\fB\-\-from-vm\fR. Choose \fB\-\-to-vm\fR, \fB\-\-to-host\fR (the source
+network's host gateway), or \fB\-\-to-floating-ip\fR.
+Same- and cross-network managed VM traffic starts denied.
+.TP
+.BR policy\ traffic\ ls
+List traffic grants. Use --json for structured output.
+.TP
+.BR policy\ traffic\ inspect " POLICY_ID"
+Show one traffic grant in its selected source family.
+.TP
+.BR policy\ traffic\ rm " POLICY_IDS..."
+Revoke traffic grants. Use -f to skip confirmation.
+.TP
+.BR policy\ traffic\ labels
+Create, list, or remove label-selected traffic grants.
+\fBpolicy traffic lbs\fR is an alias.
+.TP
+.BR policy\ exec\ create " SOURCE_VM DESTINATION_VM TARGET_USER"
+Persist one directional VM-to-VM execution grant for an exact non-root destination user.
+Named endpoints also support live label selectors.
+.TP
+.BR policy\ exec\ ls
+List directional execution policies. Use --json for structured output.
+.TP
+.BR policy\ exec\ rm " POLICY_IDS..."
+Remove directional execution policies by exact ID or unambiguous prefix. Use -f to skip confirmation.
+.PP
+An exec grant is directional and independent of the VMs' network placement. It grants no TCP/UDP access,
+reverse execution, VM-to-host execution, or root target execution.
 .SS SSH Key Management
 .TP
 .BR key\ ls
@@ -227,10 +345,12 @@ Import an existing public key.
 Generate a new SSH keypair (ed25519, rsa, or ecdsa).
 .TP
 .BR key\ rm
-Remove a key from the cache.
+Remove an unused key registration and its verified managed key files.
+Imported originals and explicitly selected output files are preserved.
+Changed files and VM references block removal even with \fB\-\-force\fR.
 .TP
 .BR key\ default
-Set one or more keys as defaults for new VMs.
+Set one or more keys as defaults. Use \fB\-\-clear\fR without selectors to clear them.
 .TP
 .BR key\ inspect
 Show detailed information about a key.
@@ -240,7 +360,9 @@ Export a key to ~/.ssh or a custom directory.
 .SS Snapshot Management
 .TP
 .BR snapshot\ create
-Snapshot a running VM.
+Capture a running VM's root disk, memory, and attached data volumes under
+exclusive write ownership. Keep the emitted request ID for interrupted capture
+recovery.
 .TP
 .BR snapshot\ ls
 List all snapshots.
@@ -252,17 +374,20 @@ Show detailed information about a snapshot.
 Restore a VM from a snapshot.
 .TP
 .BR snapshot\ rm
-Remove one or more snapshots.
+Remove one or more snapshots. Each selector identifies a single snapshot.
+An ambiguous selector rejects the batch before any removal.
 .SS Cache Management
 .TP
 .BR cache\ init
 Initialize cache directories.
 .TP
 .BR cache\ prune
-Prune stale cache entries (VMs, networks, images, kernels).
+Prune a selected cache resource type. \fB\-\-all\fR includes protected items
+for that type. Omit the resource with \fB\-\-all\fR to prune all types.
+Use \fB\-\-dry-run\fR to preview.
 .TP
 .BR cache\ clean
-Completely clean all cache — prune everything, host clean, remove cache dir.
+Completely clean all cache: prune resources, run host clean, and remove the cache directory.
 .SS Other Commands
 .TP
 .BR console
@@ -273,11 +398,12 @@ VM console access (PTY relay).
 Show console connection state and exit.
 .PP
 .B \-\-kill
-Kill any existing console connection to the VM.
+Stop the console relay while leaving the VM running.
 .RE
 .TP
 .BR config
 Configuration management (get, set, ls, reset).
+Use \fBconfig reset \-\-all\fR without a category or key for a global reset.
 .TP
 .BR env
 Environment workflow management (apply, ls, diff, destroy).
@@ -290,7 +416,7 @@ VM SSH access.
 .RS
 .PP
 .B \-\-user
-SSH remote user (default: root).
+SSH remote user. The default comes from operator configuration.
 .PP
 .B \-\-key
 Path to SSH key to use.
@@ -299,11 +425,11 @@ Path to SSH key to use.
 Run a command and exit instead of opening a session.
 .PP
 .B \-\-timeout
-Connect/probe timeout (default: 5s, max: 10s).
+SSH connection timeout in seconds.
 .RE
 .TP
 .BR exec
-Execute commands inside a VM via vsock agent (faster than SSH).
+Execute commands inside a VM via the vsock guest agent.
 .RS
 .PP
 .B \-\-port
@@ -314,6 +440,10 @@ Connect/probe timeout (default: 5s).
 .PP
 .B \-\-user
 Remote user (default: root).
+.PP
+.B \-\-allow-vm-exec
+Permit this non-interactive source command to request a policy-authorized
+VM-to-VM execution session.
 .RE
 .TP
 .BR logs
@@ -345,8 +475,9 @@ Skip cache sync before copying.
 Show the mvm version and build information.
 .TP
 .BR self-update
-Check for and apply binary updates from GitHub Releases.
-.RE
+Check for and apply binary updates from GitHub Releases to a user-owned artifact.
+Apply refuses /usr/local/bin/mvm; upgrade that system installation with administrator host install-system.
+Checks remain available from the system installation.
 .TP
 .BR completion
 Generate shell completion script (bash, zsh, or fish).
@@ -365,13 +496,10 @@ enabling interactive console access without SSH.
 .BR mvm\ run\ nocloudnet\ serve
 HTTP server for the nocloud-net cloud-init datasource.
 Serves meta-data, user-data, and network-config to VMs during
-cloud-init provisioning.
-.TP
-.BR mvm\ run\ provision
-Privileged helper for loop-mount provisioning of root filesystem
-images. Handles partition detection, mounting, file operations,
-chroot commands, and filesystem resize (ext4/btrfs grow and shrink).
-Requires passwordless sudo access.
+cloud-init provisioning on the managed gateway's fixed TCP port 8000.
+.PP
+The former public run provision and run jailer commands are removed. Their root effects use the
+authenticated, closed privileged entry point of the installed binary.
 .SH ENVIRONMENT
 .TP
 .BR MVM_CACHE_DIR
@@ -384,41 +512,48 @@ Override config directory (default: ~/.config/mvmctl).
 Set log level (DEBUG, INFO, WARNING, ERROR, default: WARNING).
 .TP
 .BR MVM_ASSET_MIRROR
-Local mirror directory for downloaded assets (default: not set).
+Local archive mirror (default: not set). A new Firecracker/Jailer install still obtains the official
+checksum sidecar for root verification.
 .TP
 .BR MVM_WARM_POOL
-Set to "disk" to use disk-based warm pool (default: tmpfs).
+Set to "disk" to use a managed-cache-backed warm pool. Otherwise the pool is
+under /tmp/mvmctl-<uid>/ready (tmpfs only when /tmp is tmpfs).
 .TP
 .BR MVM_TEMP_DIR
-Override temp directory (default: /tmp/mvmctl).
-.TP
-.BR MVM_ESCALATED
-Set by sudo wrapper to indicate privilege escalation (default: not set).
-.TP
-.BR MVM_SUDO_RESTART
-Set internally when re-running with sudo for host init (default: not set).
+Override per-operator temporary work directory, warm-pool location and
+official-kernel scratch when set. Kernel builds use <value>/kernel-build;
+unset or empty preserves the embedded spec's build_dir. Ordinary temporary
+work defaults to tmp/ beneath the managed cache, normally ~/.cache/mvmctl/tmp.
 .SH FILES
 .TP
 .I ~/.cache/mvmctl/
-Cache directory for binaries, kernels, images, volumes, VM state.
+Operator cache for configuration, SQLite projections, images, and managed data artifacts.
 .TP
 .I ~/.cache/mvmctl/mvmdb.db
-SQLite database (canonical store for images, kernels, binaries, VMs, networks, keys, settings).
+SQLite user-side projection; it is not root authority for VM, network, or binary effects.
+.TP
+.I /var/lib/mvmctl/
+Durable root-owned host, release, VM, network, and Jailer authority.
+.TP
+.I /run/mvmctl/
+Ephemeral root locks and runtime sockets; not durable state.
 .SH EXAMPLES
 .PP
-One-time host setup:
+Install and initialize:
 .RS
 .nf
-$ mvm init
-# Log out and back in, or run: newgrp mvm
+$ curl -fsSL https://mvmctl.aland20.com/install.sh | bash -s -- --version 0.3.0
+$ sudo /usr/local/bin/mvm host init
+# Log out and back in to activate mvm group membership
+$ mvm init --skip-host --non-interactive --binary-version 1.17.0
 .fi
 .RE
 .PP
 Download kernel and image:
 .RS
 .nf
-$ mvm kernel pull
-$ mvm image pull ubuntu:24.04
+$ mvm kernel pull firecracker --default
+$ mvm image pull ubuntu:24.04 --default
 .fi
 .RE
 .PP
@@ -427,7 +562,7 @@ Create and start a VM:
 .nf
 $ mvm vm create myvm --image ubuntu:24.04
 $ mvm logs myvm --follow
-$ mvm ssh myvm
+$ mvm exec myvm -- uname -a
 .fi
 .RE
 .PP
@@ -453,27 +588,35 @@ Run interactive setup wizard:
 $ mvm init
 .fi
 .RE
+.SH UNINSTALL
+.nf
+$ curl -fsSL https://mvmctl.aland20.com/uninstall.sh | bash
+.fi
+.PP
+Type \fBUNINSTALL MVMCTL\fR when prompted. The uninstaller removes every
+enrolled operator's managed VMs and data. For an optional preview, pipe
+the script to \fBbash -s -- --dry-run\fR.
 .SH PREREQUISITES
 .IP \(bu 2
-Linux (x86_64 or aarch64) - Firecracker only runs on Linux
+Linux with KVM; v0.3.0 runtime qualification is on x86_64, not aarch64.
 .IP \(bu 2
 KVM access (/dev/kvm) - add user to kvm group
 .IP \(bu 2
-System packages: iproute2, iptables/nftables, qemu-utils, e2fsprogs, util-linux, openssh-client, tar, procps, kmod, sudo, passwd, fakeroot
+Managed networking needs kernel nftables inet and bridge support; neither nft nor iptables CLI is the firewall backend.
+.IP \(bu 2
+VM launch requires the matching Firecracker/Jailer 1.17.0 pair.
+.IP \(bu 2
+System packages include iproute2, qemu-utils, e2fsprogs, util-linux, openssh-client, tar, procps, kmod, sudo, passwd, fakeroot.
 .SH NOTES
 .IP \(bu 2
-After \fBmvm init\fR, normal mvm commands require no sudo.
+After administrator installation, host init, and group-session activation, normal mvm commands require no sudo.
 .IP \(bu 2
 Cache is stored at ~/.cache/mvmctl/ by default.
-.IP \(bu 2
-All assets are keyed by SHA256 hash (64 characters).
-.IP \(bu 2
-CLI displays only first 6 characters of hashes as short IDs.
 .SH SEE ALSO
 .BR firecracker (1),
-.BR iptables (8),
-.BR nft (8),
 .BR ip (8)
+.PP
+Public documentation: https://mvmctl.aland20.com/docs/0.3/
 .SH BUGS
 Report bugs at: https://github.com/AlanD20/mvmctl/issues
 .SH AUTHOR

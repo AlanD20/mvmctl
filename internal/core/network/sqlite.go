@@ -9,6 +9,7 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 )
 
@@ -48,12 +49,12 @@ func (r *sqliteRepo) FindByPrefix(
 	prefix string,
 	includeDeleted ...bool,
 ) ([]*model.NetworkItem, error) {
-	query := `SELECT * FROM networks WHERE id LIKE ?`
+	query := `SELECT * FROM networks WHERE id LIKE ? ESCAPE '!'`
 	if len(includeDeleted) == 0 || !includeDeleted[0] {
 		query += ` AND deleted_at IS NULL`
 	}
 	var items []*model.NetworkItem
-	return items, r.db.SelectContext(ctx, &items, query, prefix+"%")
+	return items, r.db.SelectContext(ctx, &items, query, db.LikePrefix(prefix))
 }
 
 func (r *sqliteRepo) ListAll(ctx context.Context) ([]*model.NetworkItem, error) {
@@ -66,23 +67,24 @@ func (r *sqliteRepo) Upsert(ctx context.Context, n *model.NetworkItem) error {
 	_, err := r.db.ExecContext(ctx,
 		`INSERT INTO networks (
 			id, name, subnet, bridge, ipv4_gateway,
-			bridge_active, nat_gateways, nat_enabled,
+			bridge_active, nat_enabled, nat_uplink, nat_uplink_gateway,
 			is_default, is_present, created_at, updated_at, deleted_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			subnet = excluded.subnet,
 			bridge = excluded.bridge,
 			ipv4_gateway = excluded.ipv4_gateway,
 			bridge_active = excluded.bridge_active,
-			nat_gateways = excluded.nat_gateways,
 			nat_enabled = excluded.nat_enabled,
+			nat_uplink = excluded.nat_uplink,
+			nat_uplink_gateway = excluded.nat_uplink_gateway,
 			is_default = excluded.is_default,
 			is_present = excluded.is_present,
 			updated_at = CURRENT_TIMESTAMP,
 			deleted_at = excluded.deleted_at`,
 		n.ID, n.Name, n.Subnet, n.Bridge, n.IPv4Gateway,
-		infra.BoolToInt(n.BridgeActive), n.NATGateways, infra.BoolToInt(n.NATEnabled),
+		infra.BoolToInt(n.BridgeActive), infra.BoolToInt(n.NATEnabled), n.NATUplink, n.NATUplinkGateway,
 		infra.BoolToInt(n.IsDefault), infra.BoolToInt(n.IsPresent),
 		n.CreatedAt, n.UpdatedAt, n.DeletedAt,
 	)

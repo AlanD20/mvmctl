@@ -6,6 +6,7 @@ import (
 
 	"mvmctl/internal/core/vm"
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 // In-memory VM repository for testing.
@@ -118,7 +119,7 @@ func (r *VMRepo) FindByNetworkID(_ context.Context, networkID string) ([]*model.
 	defer r.mu.RUnlock()
 	var result []*model.VMItem
 	for _, v := range r.vms {
-		if v.NetworkID == networkID {
+		if string(v.NetworkID) == networkID {
 			result = append(result, v)
 		}
 	}
@@ -134,7 +135,7 @@ func (r *VMRepo) GetByNetworkIDs(_ context.Context, networkIDs []string) ([]*mod
 	}
 	var result []*model.VMItem
 	for _, v := range r.vms {
-		if set[v.NetworkID] {
+		if set[string(v.NetworkID)] {
 			result = append(result, v)
 		}
 	}
@@ -333,11 +334,80 @@ func (r *VMRepo) Upsert(_ context.Context, v *model.VMItem) error {
 	return nil
 }
 
+func (r *VMRepo) Create(ctx context.Context, v *model.VMItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, current := range r.vms {
+		if current.ID == v.ID || current.Name == v.Name {
+			return errs.AlreadyExists(errs.CodeVMAlreadyExists, v.Name)
+		}
+	}
+	r.vms[v.ID] = v
+	return nil
+}
+
+func (r *VMRepo) RecordLaunch(ctx context.Context, v *model.VMItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current := r.vms[v.ID]
+	if current == nil {
+		return errs.NotFound(errs.CodeVMNotFound, v.ID)
+	}
+	current.PID, current.ProcessStartTime, current.Status = v.PID, v.ProcessStartTime, v.Status
+	current.TapDevice, current.RelaySocketPath = v.TapDevice, v.RelaySocketPath
+	return nil
+}
+
+func (r *VMRepo) RecordSnapshotRestore(ctx context.Context, v *model.VMItem, clones []model.VolumeItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(clones) != 0 {
+		return errs.New(errs.CodeDatabaseError, "VM-only test repository cannot insert restored volume clones")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.vms[v.ID] == nil {
+		return errs.NotFound(errs.CodeVMNotFound, v.ID)
+	}
+	r.vms[v.ID] = v
+	return nil
+}
+
 func (r *VMRepo) UpdateStatus(_ context.Context, id string, status model.VMStatus) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if v, ok := r.vms[id]; ok {
 		v.Status = status
+	}
+	return nil
+}
+
+func (r *VMRepo) UpdateRuntimeStatuses(ctx context.Context, updates []model.VMRuntimeStatusUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "begin VM runtime status projection", err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, update := range updates {
+		if _, ok := r.vms[update.VMID]; !ok {
+			return errs.New(errs.CodeDatabaseError, "VM disappeared during runtime status projection")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "project VM runtime status", err)
+	}
+	for _, update := range updates {
+		r.vms[update.VMID].Status = update.Status
 	}
 	return nil
 }

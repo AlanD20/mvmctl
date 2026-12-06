@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -46,12 +45,12 @@ func NewKeyCmd(keyAPI api.KeyAPI, configAPI api.ConfigAPI) *cobra.Command {
 }
 
 func newKeyListCmd(keyAPI api.KeyAPI, configAPI api.ConfigAPI) *cobra.Command {
-	var jsonOutput bool
 	var longOutput bool
 
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
+		Args:    cobra.NoArgs,
 		Short:   "List all SSH keys.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			keys, err := keyAPI.KeyListAll(cmd.Context())
@@ -59,15 +58,7 @@ func newKeyListCmd(keyAPI api.KeyAPI, configAPI api.ConfigAPI) *cobra.Command {
 				return err
 			}
 
-			if jsonOutput {
-				if keys == nil {
-					keys = []*model.SSHKeyItem{}
-				}
-				data, err := json.MarshalIndent(keys, "", "  ")
-				if err != nil {
-					return err
-				}
-				fmt.Println(string(data))
+			if common.RecordListResult(keys) {
 				return nil
 			}
 
@@ -77,7 +68,6 @@ func newKeyListCmd(keyAPI api.KeyAPI, configAPI api.ConfigAPI) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output as JSON")
 	cmd.Flags().BoolVar(&longOutput, "long", false, "Show full listing with all columns")
 
 	return cmd
@@ -92,7 +82,7 @@ func newKeyCreateCmd(keyAPI api.KeyAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:   "create [name]",
+		Use:   "create <name>",
 		Short: "Generate a new SSH keypair",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -129,6 +119,7 @@ func newKeyCreateCmd(keyAPI api.KeyAPI) *cobra.Command {
 			}
 
 			createdKey, err := keyAPI.KeyCreate(cmd.Context(), input)
+			common.RecordResult(createdKey)
 			if err != nil {
 				return err
 			}
@@ -154,7 +145,7 @@ func newKeyImportCmd(keyAPI api.KeyAPI) *cobra.Command {
 	var setDefault bool
 
 	cmd := &cobra.Command{
-		Use:   "import [name] [path]",
+		Use:   "import <name> <path>",
 		Short: "Import an existing public key to the cache",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -164,6 +155,7 @@ func newKeyImportCmd(keyAPI api.KeyAPI) *cobra.Command {
 			keyItem, err := keyAPI.KeyImport(cmd.Context(), inputs.KeyImportInput{
 				Name: name, PubKeyPath: pubKeyPath, Overwrite: force, SetDefault: setDefault,
 			})
+			common.RecordResult(keyItem)
 			if err != nil {
 				return err
 			}
@@ -187,7 +179,7 @@ func newKeyRemoveCmd(keyAPI api.KeyAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "rm [selectors]...",
+		Use:               "rm <selector>...",
 		Aliases:           []string{"remove", "delete", "del"},
 		Short:             "Remove one or more SSH keys",
 		Args:              cobra.ArbitraryArgs,
@@ -199,6 +191,9 @@ func newKeyRemoveCmd(keyAPI api.KeyAPI) *cobra.Command {
 
 			// Use API-side resolution for batch removal
 			removeResult := keyAPI.KeyRemove(cmd.Context(), inputs.KeyInput{Identifiers: args}, force)
+			if common.StructuredOutput() {
+				return common.RecordBatch(removeResult)
+			}
 			for _, r := range removeResult.Items {
 				if r.Status == "success" {
 					if keyItem, ok := r.Item.(*model.SSHKeyItem); ok {
@@ -218,15 +213,14 @@ func newKeyRemoveCmd(keyAPI api.KeyAPI) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force removal even if key is in use")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Compatibility flag. VM dependencies still block removal.")
 	return cmd
 }
 
 func newKeyInspectCmd(keyAPI api.KeyAPI) *cobra.Command {
-	var jsonOutput bool
 
 	cmd := &cobra.Command{
-		Use:               "inspect [selector]",
+		Use:               "inspect <selector>",
 		Short:             "Inspect an SSH key",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeKeyNames,
@@ -241,9 +235,7 @@ func newKeyInspectCmd(keyAPI api.KeyAPI) *cobra.Command {
 				return err
 			}
 
-			if jsonOutput {
-				b, _ := json.MarshalIndent(info, "", "  ")
-				fmt.Println(string(b))
+			if common.RecordResult(info) {
 				return nil
 			}
 
@@ -256,8 +248,6 @@ func newKeyInspectCmd(keyAPI api.KeyAPI) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output as JSON")
-
 	return cmd
 }
 
@@ -265,7 +255,7 @@ func newKeyExportCmd(keyAPI api.KeyAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "export [selector] [path]",
+		Use:               "export <selector> <path>",
 		Short:             "Export a keypair to a directory",
 		Args:              cobra.ExactArgs(2),
 		ValidArgsFunction: completeKeyThenDir,
@@ -283,6 +273,7 @@ func newKeyExportCmd(keyAPI api.KeyAPI) *cobra.Command {
 				path,
 				force,
 			)
+			common.RecordResult(paths)
 			if err != nil {
 				return err
 			}
@@ -304,9 +295,17 @@ func newKeyDefaultCmd(keyAPI api.KeyAPI) *cobra.Command {
 	var clear bool
 
 	cmd := &cobra.Command{
-		Use:               "default [selectors]...",
-		Short:             "Set default SSH keys, or clear with --clear",
-		Args:              cobra.ArbitraryArgs,
+		Use:   "default <selector>... | --clear",
+		Short: "Set default SSH keys, or clear with --clear",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if clear {
+				if len(args) > 0 {
+					return fmt.Errorf("--clear cannot be used with key selectors")
+				}
+				return nil
+			}
+			return cobra.MinimumNArgs(1)(cmd, args)
+		},
 		ValidArgsFunction: completeKeyNames,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if clear {
@@ -315,10 +314,6 @@ func newKeyDefaultCmd(keyAPI api.KeyAPI) *cobra.Command {
 				}
 				common.Cli.Success("Cleared: all default keys")
 				return nil
-			}
-
-			if len(args) == 0 {
-				return fmt.Errorf("usage error")
 			}
 
 			// Single API call with ALL names.

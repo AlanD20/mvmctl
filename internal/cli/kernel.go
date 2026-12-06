@@ -2,7 +2,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -55,7 +54,6 @@ func NewKernelCmd(kernelAPI api.KernelAPI, configAPI api.ConfigAPI) *cobra.Comma
 }
 
 func newKernelListCmd(kernelAPI api.KernelAPI, configAPI api.ConfigAPI) *cobra.Command {
-	var jsonOutput bool
 	var longOutput bool
 	var remote bool
 	var noCache bool
@@ -63,6 +61,7 @@ func newKernelListCmd(kernelAPI api.KernelAPI, configAPI api.ConfigAPI) *cobra.C
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
+		Args:    cobra.NoArgs,
 		Short:   "List cached kernels (or available remote kernels with --remote)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if remote {
@@ -72,12 +71,7 @@ func newKernelListCmd(kernelAPI api.KernelAPI, configAPI api.ConfigAPI) *cobra.C
 					return err
 				}
 
-				if jsonOutput {
-					if remoteVersions == nil {
-						remoteVersions = []model.VersionInfo{}
-					}
-					b, _ := json.MarshalIndent(remoteVersions, "", "  ")
-					fmt.Println(string(b))
+				if common.RecordListResult(remoteVersions) {
 					return nil
 				}
 
@@ -96,12 +90,7 @@ func newKernelListCmd(kernelAPI api.KernelAPI, configAPI api.ConfigAPI) *cobra.C
 				return err
 			}
 
-			if jsonOutput {
-				if kernels == nil {
-					kernels = []*model.KernelItem{}
-				}
-				b, _ := json.MarshalIndent(kernels, "", "  ")
-				fmt.Println(string(b))
+			if common.RecordListResult(kernels) {
 				return nil
 			}
 
@@ -112,7 +101,6 @@ func newKernelListCmd(kernelAPI api.KernelAPI, configAPI api.ConfigAPI) *cobra.C
 		},
 	}
 
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output as JSON")
 	cmd.Flags().BoolVar(&longOutput, "long", false, "Show full listing with all columns")
 	cmd.Flags().BoolVarP(&remote, "remote", "r", false, "Show available remote kernel versions")
 	cmd.Flags().BoolVar(&noCache, "no-cache", false, "Skip cached version listing and fetch live from upstream")
@@ -132,10 +120,10 @@ func newKernelPullCmd(kernelAPI api.KernelAPI) *cobra.Command {
 	var skipChecksum bool
 
 	cmd := &cobra.Command{
-		Use:               "pull [type:version]",
+		Use:               "pull [TYPE[:VERSION]]",
 		Short:             "Pull or build a kernel",
 		ValidArgsFunction: completeKernelIDs,
-		Long: `Pull or build a kernel.
+		Long: `Pull or build a kernel with TYPE[:VERSION] or --type TYPE [--version VERSION].
 
 Examples:
   mvm kernel pull official:6.19.9
@@ -143,24 +131,9 @@ Examples:
   mvm kernel pull --type official --version 6.19.9`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			effectiveType := kernelType
-			effectiveVersion := version
-
-			if len(args) > 0 {
-				selector := args[0]
-				if strings.Contains(selector, ":") {
-					// Split from the right (last colon) so "a:b:c" → type="a:b", version="c"
-					// so "a:b:c" → type="a:b", version="c"
-					idx := strings.LastIndex(selector, ":")
-					effectiveType = selector[:idx]
-					effectiveVersion = selector[idx+1:]
-				} else {
-					effectiveType = selector
-				}
-			}
-
-			if effectiveType == "" {
-				return fmt.Errorf("kernel type is required")
+			effectiveType, effectiveVersion, err := parsePullSelector(cmd, args, kernelType, version)
+			if err != nil {
+				return err
 			}
 
 			// Parse features string into a slice
@@ -202,6 +175,7 @@ Examples:
 					prog.UpdateText(e.Message)
 				}
 			})
+			common.RecordResult(kernelItem)
 			prog.Stop()
 			if err != nil {
 				return err
@@ -234,7 +208,7 @@ func newKernelRemoveCmd(kernelAPI api.KernelAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "rm [selectors...]",
+		Use:               "rm <selector>...",
 		Aliases:           []string{"remove", "delete", "del"},
 		Short:             "Remove one or more kernels",
 		ValidArgsFunction: completeKernelIDs,
@@ -246,6 +220,9 @@ func newKernelRemoveCmd(kernelAPI api.KernelAPI) *cobra.Command {
 				cmd.Context(),
 				inputs.KernelInput{Identifiers: args, Force: force, IncludeDeleted: true},
 			)
+			if common.StructuredOutput() {
+				return common.RecordBatch(result)
+			}
 			for _, item := range result.Items {
 				if item.IsOK() {
 					msg := item.Message
@@ -274,10 +251,9 @@ func newKernelRemoveCmd(kernelAPI api.KernelAPI) *cobra.Command {
 }
 
 func newKernelInspectCmd(kernelAPI api.KernelAPI) *cobra.Command {
-	var jsonOutput bool
 
 	cmd := &cobra.Command{
-		Use:               "inspect [selector]",
+		Use:               "inspect <selector>",
 		Short:             "Show detailed information about a kernel",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeKernelIDs,
@@ -289,9 +265,7 @@ func newKernelInspectCmd(kernelAPI api.KernelAPI) *cobra.Command {
 				return err
 			}
 
-			if jsonOutput {
-				b, _ := json.MarshalIndent(info, "", "  ")
-				fmt.Println(string(b))
+			if common.RecordResult(info) {
 				return nil
 			}
 
@@ -304,14 +278,12 @@ func newKernelInspectCmd(kernelAPI api.KernelAPI) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output as JSON")
-
 	return cmd
 }
 
 func newKernelDefaultCmd(kernelAPI api.KernelAPI) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:               "default [selector]",
+		Use:               "default <selector>",
 		Short:             "Set a kernel as the default",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeKernelIDs,
@@ -336,7 +308,7 @@ func newKernelImportCmd(kernelAPI api.KernelAPI) *cobra.Command {
 	var setDefault bool
 
 	cmd := &cobra.Command{
-		Use:   "import [name] [path]",
+		Use:   "import <name> <path>",
 		Short: "Register a vmlinux file as a kernel in the database",
 		Long: `Register a vmlinux file as a kernel in the database.
 
@@ -372,6 +344,7 @@ Examples:
 				SetDefault: setDefault,
 			}
 			kernelItem, err := kernelAPI.KernelImport(cmd.Context(), importInput)
+			common.RecordResult(kernelItem)
 			if err != nil {
 				return err
 			}

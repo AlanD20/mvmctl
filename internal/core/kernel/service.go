@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 
 	"mvmctl/internal/infra"
@@ -22,9 +23,11 @@ import (
 	"mvmctl/internal/lib/archive"
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/download"
+	"mvmctl/internal/lib/kernelprojection"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/system"
 	"mvmctl/internal/lib/version"
+	"mvmctl/internal/service/jailer"
 	"mvmctl/pkg/errs"
 
 	"mvmctl/internal/assets"
@@ -88,20 +91,87 @@ func applyConfigOption(ctx context.Context, configScriptPath, kernelDir, option,
 
 // Service provides stateless kernel operations.
 type Service struct {
-	repo     Repository
-	cacheDir string
-	dl       *download.Downloader
-	resolver *download.HttpDirVersionResolver
-	specs    map[string]*model.KernelSpec
+	repo               Repository
+	kernelsDir         string
+	copyImportedKernel func(context.Context, string, string) error
+	protectedKernels   protectedKernelStorage
+	dl                 *download.Downloader
+	resolver           *download.HttpDirVersionResolver
+	specs              map[string]*model.KernelSpec
 }
 
-func NewService(repo Repository, cacheDir string) *Service {
+type protectedKernelStorage interface {
+	Import(context.Context, jailer.ProtectedKernelImportRequest) (jailer.ProtectedKernelImportResult, error)
+	Remove(context.Context, jailer.ProtectedKernelRemoveRequest) (jailer.ProtectedKernelRemoveResult, error)
+}
+
+func NewService(repo Repository, kernelsDir string) *Service {
 	return &Service{
-		repo:     repo,
-		cacheDir: cacheDir,
+		repo:             repo,
+		kernelsDir:       kernelsDir,
+		protectedKernels: jailer.NewProtectedKernelClient(),
+		copyImportedKernel: func(ctx context.Context, sourcePath, destinationPath string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return infra.CopyPreservingMetadata(sourcePath, destinationPath)
+		},
 		dl:       download.New(),
 		resolver: download.NewHttpDirVersionResolver(),
 	}
+}
+
+func (s *Service) ensureKernelsDir(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return errs.WrapMsg(errs.CodeKernelBuildFailed, "create managed kernels directory", err)
+	}
+	if err := os.MkdirAll(s.kernelsDir, infra.DirPerm); err != nil {
+		return errs.WrapMsg(errs.CodeKernelBuildFailed, "create managed kernels directory", err)
+	}
+	return nil
+}
+
+func (s *Service) createKernelStagingPath(ctx context.Context) (string, error) {
+	if err := s.ensureKernelsDir(ctx); err != nil {
+		return "", err
+	}
+	stagingFile, err := os.CreateTemp(s.kernelsDir, ".mvm-kernel-stage-*")
+	if err != nil {
+		return "", errs.WrapMsg(errs.CodeKernelBuildFailed, "create managed kernel staging file", err)
+	}
+	stagingPath := stagingFile.Name()
+	if err := stagingFile.Close(); err != nil {
+		cleanupErr := os.Remove(stagingPath)
+		return "", errs.WrapMsg(
+			errs.CodeKernelBuildFailed,
+			"close managed kernel staging file",
+			errors.Join(err, cleanupErr),
+		)
+	}
+	return stagingPath, nil
+}
+
+func appendKernelStagingCleanupError(primary error, cleanupErr error) error {
+	if cleanupErr == nil || errors.Is(cleanupErr, os.ErrNotExist) {
+		return primary
+	}
+	if primary == nil {
+		return errs.WrapMsg(
+			errs.CodeKernelBuildFailed,
+			"remove managed kernel staging file",
+			cleanupErr,
+		)
+	}
+	if domainErr := errs.AsDomainError(primary); domainErr != nil {
+		domainErr.Message += "; remove managed kernel staging file: " + cleanupErr.Error()
+		domainErr.Err = errors.Join(domainErr.Err, cleanupErr)
+		return domainErr
+	}
+	return errs.WrapMsg(
+		errs.CodeKernelBuildFailed,
+		primary.Error()+"; remove managed kernel staging file: "+cleanupErr.Error(),
+		errors.Join(primary, cleanupErr),
+	)
 }
 
 // --- Firecracker Kernel Download ---
@@ -110,9 +180,9 @@ func NewService(repo Repository, cacheDir string) *Service {
 func (s *Service) FetchFirecrackerKernel(
 	ctx context.Context,
 	spec *model.KernelSpec,
-	ciVersion, arch, outputDir string,
+	ciVersion, arch string,
 	onProgress event.OnDownloadCallback,
-) (*model.KernelPullResult, error) {
+) (_ *model.KernelPullResult, returnErr error) {
 	if spec.ListURLTemplate == nil || *spec.ListURLTemplate == "" {
 		return nil, errs.New(errs.CodeKernelBuildFailed, fmt.Sprintf(
 			"Missing 'list_url_template' in kernels.yaml for %s", spec.Name))
@@ -149,19 +219,16 @@ func (s *Service) FetchFirecrackerKernel(
 
 	kernelVersion := versions[0]
 	chosenKey := fmt.Sprintf(KernelS3KeyPattern, ciVersion, arch, kernelVersion)
-	outputPath := filepath.Join(outputDir, fmt.Sprintf(KernelOutputPattern, spec.OutputName, kernelVersion, arch))
-
-	if _, err := os.Stat(outputPath); err == nil {
-		slog.Info("Firecracker CI kernel already cached", "path", outputPath)
-		return &model.KernelPullResult{
-			Path:         outputPath,
-			Version:      kernelVersion,
-			Arch:         arch,
-			KernelType:   infra.KernelTypeFirecracker,
-			Warnings:     []string{},
-			InfoMessages: []string{fmt.Sprintf("Firecracker kernel ready: %s", outputPath)},
-		}, nil
+	outputPath, err := s.createKernelStagingPath(ctx)
+	if err != nil {
+		return nil, err
 	}
+	stagingOwned := true
+	defer func() {
+		if stagingOwned {
+			returnErr = appendKernelStagingCleanupError(returnErr, os.Remove(outputPath))
+		}
+	}()
 
 	intentionalNoChecksum := spec.SHA256 == "" && spec.SHA256URL == ""
 	templateVars["kernel_version"] = kernelVersion
@@ -203,9 +270,12 @@ func (s *Service) FetchFirecrackerKernel(
 			fmt.Sprintf("Failed to download Firecracker CI kernel: %s", err),
 		)
 	}
-	os.Chmod(outputPath, infra.ExecutablePerm)
+	if err := os.Chmod(outputPath, infra.ExecutablePerm); err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "set downloaded kernel mode", err)
+	}
 
 	slog.Info("Firecracker CI kernel saved", "path", outputPath)
+	stagingOwned = false
 	return &model.KernelPullResult{
 		Path:         outputPath,
 		Version:      kernelVersion,
@@ -222,7 +292,7 @@ func (s *Service) FetchFirecrackerKernel(
 func (s *Service) BuildOfficialKernel(
 	ctx context.Context,
 	spec *model.KernelSpec,
-	arch, outputDir string,
+	arch string,
 	jobs int,
 	keepBuildDir bool,
 	useCache bool,
@@ -231,11 +301,20 @@ func (s *Service) BuildOfficialKernel(
 	featureEnforces map[string]string,
 	onDownload event.OnDownloadCallback,
 	onProgress event.OnProgressCallback,
-) (*model.KernelPullResult, error) {
+) (_ *model.KernelPullResult, returnErr error) {
 	if err := checkBuildDependencies(ctx); err != nil {
 		return nil, err
 	}
-	outputPath := filepath.Join(outputDir, fmt.Sprintf(KernelOutputPattern, spec.OutputName, spec.Version, arch))
+	outputPath, err := s.createKernelStagingPath(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stagingOwned := true
+	defer func() {
+		if stagingOwned {
+			returnErr = appendKernelStagingCleanupError(returnErr, os.Remove(outputPath))
+		}
+	}()
 
 	buildResult, err := s.buildFromSource(ctx, BuildConfig{
 		Spec:            spec,
@@ -269,6 +348,7 @@ func (s *Service) BuildOfficialKernel(
 	}
 	infoMessages = append(infoMessages, fmt.Sprintf("Kernel built: %s", outputPath))
 
+	stagingOwned = false
 	return &model.KernelPullResult{
 		Path:         outputPath,
 		Version:      spec.Version,
@@ -282,6 +362,9 @@ func (s *Service) BuildOfficialKernel(
 // buildFromSource orchestrates download → extract → configure → build.
 func (s *Service) buildFromSource(ctx context.Context, cfg BuildConfig) (*KernelPipelineResult, error) {
 	buildDir := cfg.Spec.BuildDir
+	if override, _ := infra.EnvGet("TEMP_DIR"); override != "" {
+		buildDir = filepath.Join(infra.GetTempDir(), "kernel-build")
+	}
 	if buildDir == "" {
 		buildDir = "."
 	}
@@ -540,16 +623,66 @@ func (s *Service) Remove(ctx context.Context, kernel *model.KernelItem, force bo
 		)
 	}
 
-	if _, statErr := os.Stat(kernel.Path); statErr == nil {
-		if err := os.Remove(kernel.Path); err != nil {
-			slog.Warn("Failed to remove kernel file", "error", err)
-		}
+	lock, err := kernelprojection.Lock(ctx, filepath.Dir(s.kernelsDir), kernel.ID)
+	if err != nil {
+		return nil, errs.WrapMsg("kernel.remove_failed", "lock kernel projection", err)
 	}
-
+	defer lock.Close()
 	if hasVMs || hasSnapshots {
 		return kernel, s.repo.SoftDelete(ctx, kernel.ID)
 	}
+	if _, err := s.protectedKernels.Remove(ctx, jailer.ProtectedKernelRemoveRequest{
+		CacheRoot: filepath.Dir(s.kernelsDir), KernelID: kernel.ID,
+	}); err != nil {
+		slog.Error("failed to retire protected kernel", "kernel_id", kernel.ID, "error", err)
+		return nil, err
+	}
+	if err := s.removeManagedKernelFile(ctx, kernel); err != nil {
+		return nil, errs.WrapMsg(
+			"kernel.remove_failed",
+			fmt.Sprintf("retired protected kernel but could not clean up caller file: %v", err),
+			err,
+		)
+	}
 	return kernel, s.repo.Delete(ctx, kernel.ID)
+}
+
+func (s *Service) removeManagedKernelFile(ctx context.Context, item *model.KernelItem) error {
+	// Pull and import publish only this ID-addressed leaf. A path from a row
+	// is never a deletion target in its own right.
+	if item.Path != filepath.Join(s.kernelsDir, item.ID) {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, err := unix.Openat2(unix.AT_FDCWD, s.kernelsDir, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open managed kernels directory: %w", err)
+	}
+	defer unix.Close(dir)
+
+	var info unix.Stat_t
+	err = unix.Fstatat(dir, item.ID, &info, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect managed kernel file: %w", err)
+	}
+	if info.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("managed kernel file %q is not a regular file", item.Path)
+	}
+	if err := unix.Unlinkat(dir, item.ID, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("unlink managed kernel file: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) RemoveMany(
@@ -1052,7 +1185,16 @@ func (s *Service) downloadFCConfig(
 	if err != nil {
 		return errs.New(errs.CodeKernelBuildFailed, fmt.Sprintf("Failed to download config: %s", err))
 	}
-	return os.WriteFile(filepath.Join(kernelDir, ".config"), data, 0644)
+	if err := os.WriteFile(filepath.Join(kernelDir, ".config"), data, 0644); err != nil {
+		return err
+	}
+	slog.Debug("Kernel base config written",
+		"url", url,
+		"sha256", crypto.SHA256(data),
+		"size_bytes", len(data),
+		"kernel_dir", kernelDir,
+	)
+	return nil
 }
 
 func (s *Service) applyConfigFragments(
@@ -1211,7 +1353,7 @@ func (s *Service) ImportKernel(
 	version string,
 	arch string,
 	setDefault bool,
-) (*model.KernelItem, error) {
+) (_ *model.KernelItem, returnErr error) {
 	resolvedPath, err := system.ExpandAndResolve(sourcePath)
 	if err != nil {
 		return nil, errs.New(
@@ -1220,62 +1362,107 @@ func (s *Service) ImportKernel(
 		)
 	}
 
-	kernelsDir := filepath.Join(s.cacheDir, "kernels")
-	if err := os.MkdirAll(kernelsDir, infra.DirPerm); err != nil {
+	stagingPath, err := s.createKernelStagingPath(ctx)
+	if err != nil {
 		return nil, err
 	}
+	stagingOwned := true
+	defer func() {
+		if stagingOwned {
+			returnErr = appendKernelStagingCleanupError(returnErr, os.Remove(stagingPath))
+		}
+	}()
 
-	destFilename := fmt.Sprintf(KernelOutputPattern, name, version, arch)
-	destPath := filepath.Join(kernelsDir, destFilename)
-
-	if err := infra.CopyPreservingMetadata(resolvedPath, destPath); err != nil {
-		return nil, errs.New(
-			errs.CodeKernelBuildFailed,
-			fmt.Sprintf("Failed to copy kernel file to %s: %s", destPath, err),
-		)
+	if err := s.copyImportedKernel(ctx, resolvedPath, stagingPath); err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "copy imported kernel", err)
 	}
-	os.Chmod(destPath, 0755)
-
-	// Compute deterministic ID from the copied file (no timestamp)
-	kernelID, err := crypto.KernelID(destPath, version, arch)
-	if err != nil {
-		return nil, fmt.Errorf("compute kernel ID: %w", err)
+	if err := os.Chmod(stagingPath, infra.ExecutablePerm); err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "set imported kernel mode", err)
 	}
-
-	// Rename file to content-addressed kernel ID
-	kernelPath := filepath.Join(kernelsDir, kernelID)
-	if err := os.Rename(destPath, kernelPath); err != nil {
-		return nil, fmt.Errorf("rename kernel file: %w", err)
+	if err := ctx.Err(); err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "hash imported kernel", err)
 	}
 
 	now := time.Now().Format(time.RFC3339)
-
 	kernelItem := &model.KernelItem{
-		ID:        kernelID,
 		Name:      fmt.Sprintf("%s %s", name, version),
 		BaseName:  name,
 		Version:   version,
 		Arch:      arch,
 		Type:      "custom",
-		Path:      kernelPath,
 		IsDefault: setDefault,
 		IsPresent: true,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+	stagingOwned = false
+	if _, err := s.publishKernel(ctx, stagingPath, kernelItem, setDefault, false); err != nil {
+		return nil, err
+	}
+	shortID, _ := crypto.ShortenID(kernelItem.ID)
+	slog.Info("Imported kernel", "name", kernelItem.Name, "version", version, "arch", arch, "id", shortID)
+	return kernelItem, nil
+}
 
-	if err := s.repo.Upsert(ctx, kernelItem); err != nil {
+// PublishPulledKernel consumes the completed pull's staging file and publishes its projection.
+func (s *Service) PublishPulledKernel(
+	ctx context.Context, stagingPath string, item *model.KernelItem, setDefault bool,
+) (*model.KernelItem, error) {
+	return s.publishKernel(ctx, stagingPath, item, setDefault, setDefault)
+}
+
+func (s *Service) publishKernel(
+	ctx context.Context, stagingPath string, item *model.KernelItem, setDefault, reloadDefault bool,
+) (_ *model.KernelItem, returnErr error) {
+	stagingOwned := true
+	defer func() {
+		if stagingOwned {
+			returnErr = appendKernelStagingCleanupError(returnErr, os.Remove(stagingPath))
+		}
+	}()
+
+	// Hash the completed private staging file before it enters the managed namespace.
+	id, err := crypto.KernelID(stagingPath, item.Version, item.Arch)
+	if err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "compute kernel ID", err)
+	}
+	cacheRoot := filepath.Dir(s.kernelsDir)
+	lock, err := kernelprojection.Lock(ctx, cacheRoot, id)
+	if err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "lock kernel projection", err)
+	}
+	defer lock.Close()
+	item.ID = id
+	item.Path = filepath.Join(s.kernelsDir, id)
+	if err := os.Rename(stagingPath, item.Path); err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "install managed kernel", err)
+	}
+	stagingOwned = false
+	if _, err := s.protectedKernels.Import(ctx, jailer.ProtectedKernelImportRequest{
+		CacheRoot: cacheRoot, KernelID: id,
+	}); err != nil {
+		slog.Error("failed to import protected kernel", "kernel_id", id, "error", err)
+		return nil, err
+	}
+	if err := s.repo.Upsert(ctx, item); err != nil {
 		return nil, err
 	}
 	if setDefault {
-		if err := s.repo.SetDefault(ctx, kernelItem.ID); err != nil {
+		if err := s.repo.SetDefault(ctx, id); err != nil {
 			return nil, err
 		}
 	}
-
-	shortID, _ := crypto.ShortenID(kernelID)
-	slog.Info("Imported kernel", "name", kernelItem.Name, "version", version, "arch", arch, "id", shortID)
-	return kernelItem, nil
+	if !reloadDefault {
+		return item, nil
+	}
+	published, err := s.repo.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if published == nil {
+		return nil, errs.New(errs.CodeKernelPullFailed, "pulled kernel is missing after setting default")
+	}
+	return published, nil
 }
 
 // --- Version Resolution ---

@@ -15,9 +15,6 @@ import (
 	"mvmctl/pkg/errs"
 )
 
-// publicKeyPerm is the file permission for public key files (0666).
-const publicKeyPerm os.FileMode = 0666
-
 // Service provides stateless SSH key operations.
 type Service struct {
 	repo    Repository
@@ -45,18 +42,21 @@ func (s *Service) CreateKeypair(ctx context.Context, params *CreateParams) (*mod
 	privateKeyPath := filepath.Join(params.OutputDir, params.Name)
 	pubKeyPath := filepath.Join(params.OutputDir, params.Name+".pub")
 
-	// Check for existing key
-	existing, _ := s.repo.GetByName(ctx, params.Name)
-	if existing != nil {
-		if params.Overwrite {
-			if err := s.repo.Delete(ctx, existing.ID); err != nil {
-				return nil, err
-			}
-		} else {
-			return nil, errs.New(errs.CodeKeyError,
-				fmt.Sprintf("Key '%s' already exists in cache. Remove it first.", params.Name),
-			)
-		}
+	dir, err := lockKeysDirectory(ctx, s.keysDir)
+	if err != nil {
+		return nil, fmt.Errorf("lock managed key directory: %w", err)
+	}
+	if dir != nil {
+		defer dir.Close()
+	}
+	existing, err := s.repo.GetByName(ctx, params.Name)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil && !params.Overwrite {
+		return nil, errs.New(errs.CodeKeyError,
+			fmt.Sprintf("Key '%s' already exists in cache. Remove it first.", params.Name),
+		)
 	}
 
 	comment := params.Comment
@@ -68,20 +68,23 @@ func (s *Service) CreateKeypair(ctx context.Context, params *CreateParams) (*mod
 		comment = fmt.Sprintf("%s@%s", params.Name, hostname)
 	}
 
-	// Remove existing files if overwriting
-	if params.Overwrite {
-		os.Remove(privateKeyPath)
-		os.Remove(pubKeyPath)
+	var pubContent string
+	managedIdentity := externalKeyIdentity
+	if params.Managed {
+		if dir == nil || filepath.Clean(params.OutputDir) != filepath.Clean(s.keysDir) {
+			return nil, errs.New(errs.CodeKeyError, "managed key output directory is unavailable")
+		}
+		pubContent, managedIdentity, err = s.generateManagedKeypair(ctx, dir, params, existing, comment)
+	} else {
+		if params.Overwrite {
+			os.Remove(privateKeyPath)
+			os.Remove(pubKeyPath)
+		}
+		pubContent, err = generateKeypair(ctx, privateKeyPath, pubKeyPath, comment, params.Algorithm, params.Bits)
 	}
-
-	// Generate keypair via ssh-keygen subprocess
-	pubContent, err := generateKeypair(ctx, privateKeyPath, pubKeyPath, comment, params.Algorithm, params.Bits)
 	if err != nil {
 		return nil, err
 	}
-
-	// persist public key (redundant write)
-	os.WriteFile(pubKeyPath, []byte(pubContent+"\n"), publicKeyPerm)
 
 	fingerprint, err := computeFingerprint(pubContent)
 	if err != nil {
@@ -95,19 +98,25 @@ func (s *Service) CreateKeypair(ctx context.Context, params *CreateParams) (*mod
 
 	now := time.Now().Format(time.RFC3339)
 	sshKey := &model.SSHKeyItem{
-		ID:             fingerprint,
-		Name:           params.Name,
-		Fingerprint:    fingerprint,
-		Algorithm:      alg,
-		Comment:        ParseComment(pubContent),
-		PrivateKeyPath: &privateKeyPath,
-		PublicKeyPath:  pubKeyPath,
-		IsDefault:      params.SetDefault,
-		IsPresent:      true,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ManagedKeyIdentity: managedIdentity,
+		ID:                 fingerprint,
+		Name:               params.Name,
+		Fingerprint:        fingerprint,
+		Algorithm:          alg,
+		Comment:            ParseComment(pubContent),
+		PrivateKeyPath:     &privateKeyPath,
+		PublicKeyPath:      pubKeyPath,
+		IsDefault:          params.SetDefault,
+		IsPresent:          true,
+		CreatedAt:          now,
+		UpdatedAt:          now,
 	}
 
+	if existing != nil && existing.ID != sshKey.ID {
+		if err := s.repo.Delete(ctx, existing.ID); err != nil {
+			return nil, fmt.Errorf("replace existing key record: %w", err)
+		}
+	}
 	if err := s.repo.Upsert(ctx, sshKey); err != nil {
 		return nil, fmt.Errorf("upsert key: %w", err)
 	}
@@ -121,30 +130,27 @@ func (s *Service) Import(
 	name, pubKeyPath, pubKeyContent string,
 	overwrite, setDefault bool,
 ) (*model.SSHKeyItem, error) {
-	// Check for existing key by name
-	existing, _ := s.repo.GetByName(ctx, name)
-	if existing != nil {
-		if overwrite {
-			oldPub := filepath.Join(s.keysDir, name+".pub")
-			if _, err := os.Stat(oldPub); err == nil {
-				os.Remove(oldPub)
-			}
-			if err := s.repo.Delete(ctx, existing.ID); err != nil {
-				return nil, err
-			}
-		} else {
-			return nil, errs.New(errs.CodeKeyError,
-				fmt.Sprintf("Key '%s' already exists. Remove it first to replace.", name),
-			)
-		}
+	dir, err := lockKeysDirectory(ctx, s.keysDir)
+	if err != nil {
+		return nil, fmt.Errorf("lock managed key directory: %w", err)
 	}
-
-	// Persist public key to keys dir
+	if dir == nil {
+		return nil, errs.New(errs.CodeKeyError, "managed key directory is unavailable")
+	}
+	defer dir.Close()
+	if filepath.Base(name+".pub") != name+".pub" {
+		return nil, errs.New(errs.CodeKeyError, "invalid key name")
+	}
+	existing, err := s.repo.GetByName(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil && !overwrite {
+		return nil, errs.New(errs.CodeKeyError,
+			fmt.Sprintf("Key '%s' already exists. Remove it first to replace.", name),
+		)
+	}
 	pubPath := filepath.Join(s.keysDir, name+".pub")
-	if err := os.WriteFile(pubPath, []byte(pubKeyContent+"\n"), publicKeyPerm); err != nil {
-		return nil, errs.New(errs.CodeKeyError, fmt.Sprintf("Failed to write public key file: %v", err))
-	}
-	persistedPubPath := pubPath
 
 	// Discover private key: same stem without .pub suffix
 	privateKeyPath := strings.TrimSuffix(pubKeyPath, ".pub")
@@ -173,7 +179,7 @@ func (s *Service) Import(
 		Fingerprint:   fingerprint,
 		Algorithm:     alg,
 		Comment:       ParseComment(pubKeyContent),
-		PublicKeyPath: persistedPubPath,
+		PublicKeyPath: pubPath,
 		IsDefault:     setDefault,
 		IsPresent:     true,
 		CreatedAt:     now,
@@ -183,6 +189,32 @@ func (s *Service) Import(
 		sshKey.PrivateKeyPath = &privateKeyPath
 	}
 
+	var previousIdentity string
+	if existing != nil && existing.PublicKeyPath == pubPath {
+		length := len(existing.ManagedKeyIdentity)
+		if length == keyDigestLength || length == 2*keyDigestLength {
+			previousIdentity = existing.ManagedKeyIdentity[length-keyDigestLength:]
+		}
+	}
+	// An import already at its cache path is a caller-owned source file.
+	if sameKeyFile(pubKeyPath, filepath.Join(keyDirectoryHandlePath(dir), name+".pub")) {
+		if previousIdentity != "" {
+			if _, err := verifyKeyEntry(ctx, dir, name+".pub", previousIdentity); err != nil {
+				return nil, errs.WrapMsg(errs.CodeKeyError, fmt.Sprintf("verify imported public key: %v", err), err)
+			}
+		}
+		sshKey.ManagedKeyIdentity = externalKeyIdentity
+	} else {
+		sshKey.ManagedKeyIdentity, err = writeImportedKey(ctx, dir, name+".pub", pubKeyContent, previousIdentity)
+		if err != nil {
+			return nil, errs.WrapMsg(errs.CodeKeyError, fmt.Sprintf("write imported public key: %v", err), err)
+		}
+	}
+	if existing != nil && existing.ID != sshKey.ID {
+		if err := s.repo.Delete(ctx, existing.ID); err != nil {
+			return nil, fmt.Errorf("replace existing key record: %w", err)
+		}
+	}
 	if err := s.repo.Upsert(ctx, sshKey); err != nil {
 		return nil, fmt.Errorf("upsert key: %w", err)
 	}

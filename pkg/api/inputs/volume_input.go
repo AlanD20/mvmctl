@@ -22,6 +22,11 @@ func (i *VolumeInput) Validate() error {
 	if len(i.Identifiers) == 0 {
 		return fmt.Errorf("at least one volume identifier is required")
 	}
+	for _, identifier := range i.Identifiers {
+		if strings.TrimSpace(identifier) == "" {
+			return errs.New(errs.CodeValidationFailed, "volume identifier must not be blank")
+		}
+	}
 	return nil
 }
 
@@ -41,6 +46,27 @@ func (i *VolumeInput) Resolve(ctx context.Context, repo volume.Repository) ([]*m
 		return result.Volumes, fmt.Errorf("partial resolve failures: %s", strings.Join(result.Errors, "; "))
 	}
 	return result.Volumes, nil
+}
+
+// ResolveRaw resolves the complete input and rejects unsupported data-volume formats.
+// Partial resolution must not allow a VM to launch with missing drives.
+func (i *VolumeInput) ResolveRaw(ctx context.Context, repo volume.Repository) ([]*model.VolumeItem, error) {
+	volumes, err := i.Resolve(ctx, repo)
+	if err != nil {
+		if domainErr := errs.AsDomainError(err); domainErr != nil && domainErr.Code == errs.CodeValidationFailed {
+			return nil, err
+		}
+		return nil, errs.WrapMsg(errs.CodeVolumeNotFound, "failed to resolve data volumes", err)
+	}
+	for _, vol := range volumes {
+		if vol.Format != model.VolumeFormatRaw {
+			return nil, errs.New(errs.CodeValidationFailed,
+				fmt.Sprintf("volume '%s' has unsupported data-volume format %q; only raw is supported",
+					vol.Name, vol.Format),
+				errs.WithClass(errs.ClassValidation))
+		}
+	}
+	return volumes, nil
 }
 
 // ResolveVM resolves the VMIdentifier to a single VMItem.

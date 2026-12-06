@@ -7,6 +7,7 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 )
 
@@ -54,9 +55,9 @@ func (r *sqliteRepo) Upsert(ctx context.Context, k *model.SSHKeyItem) error {
 	_, err := r.db.ExecContext(ctx,
 		`INSERT INTO ssh_keys (
 			id, name, fingerprint, algorithm, comment,
-			private_key_path, public_key_path,
+			private_key_path, public_key_path, managed_key_identity,
 			is_default, is_present, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			fingerprint = excluded.fingerprint,
@@ -64,11 +65,12 @@ func (r *sqliteRepo) Upsert(ctx context.Context, k *model.SSHKeyItem) error {
 			comment = excluded.comment,
 			private_key_path = excluded.private_key_path,
 			public_key_path = excluded.public_key_path,
+			managed_key_identity = excluded.managed_key_identity,
 			is_default = excluded.is_default,
 			is_present = excluded.is_present,
 			updated_at = CURRENT_TIMESTAMP`,
 		k.ID, k.Name, k.Fingerprint, k.Algorithm, k.Comment,
-		k.PrivateKeyPath, k.PublicKeyPath,
+		k.PrivateKeyPath, k.PublicKeyPath, k.ManagedKeyIdentity,
 		infra.BoolToInt(k.IsDefault), infra.BoolToInt(k.IsPresent),
 		k.CreatedAt, k.UpdatedAt,
 	)
@@ -97,7 +99,7 @@ func (r *sqliteRepo) List(ctx context.Context) ([]*model.SSHKeyItem, error) {
 func (r *sqliteRepo) FindByPrefix(ctx context.Context, prefix string) ([]*model.SSHKeyItem, error) {
 	var items []*model.SSHKeyItem
 	return items, r.db.SelectContext(ctx, &items,
-		`SELECT * FROM ssh_keys WHERE id LIKE ?`, prefix+"%")
+		`SELECT * FROM ssh_keys WHERE id LIKE ? ESCAPE '!'`, db.LikePrefix(prefix))
 }
 
 func (r *sqliteRepo) GetDefaults(ctx context.Context) ([]*model.SSHKeyItem, error) {

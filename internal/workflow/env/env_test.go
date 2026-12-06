@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,40 +21,6 @@ import (
 	envpkg "mvmctl/internal/workflow/env"
 	"mvmctl/pkg/api"
 )
-
-// --- Registry ---
-
-// Rationale: The Registry must contain all required step types so that
-// ResolveSpec can construct the correct steps from a YAML spec.
-
-func TestRegistry_ContainsAllExpectedTypes(t *testing.T) {
-	expectedTypes := map[string]struct{}{
-		"network":      {},
-		"key":          {},
-		"image":        {},
-		"image_import": {},
-		"kernel":       {},
-		"binary":       {},
-		"vm":           {},
-		"ssh":          {},
-		"exec":         {},
-		"copy":         {},
-	}
-
-	for typ := range expectedTypes {
-		t.Run(typ, func(t *testing.T) {
-			factory, ok := envpkg.Registry[typ]
-			require.True(t, ok, "Registry missing expected step type %q", typ)
-			require.NotNil(t, factory.FromSpec, "Registry[%q].FromSpec is nil", typ)
-			require.NotNil(t, factory.FromState, "Registry[%q].FromState is nil", typ)
-			require.NotEmpty(t, factory.StepType, "Registry[%q].StepType is empty", typ)
-		})
-	}
-
-	t.Run("no_unexpected_types", func(t *testing.T) {
-		assert.Len(t, envpkg.Registry, len(expectedTypes), "Registry has unexpected entries")
-	})
-}
 
 // --- FromSpec factory ---
 
@@ -285,7 +250,7 @@ network:
   my-net:
     subnet: 10.0.0.0/24
 key:
-  my-key:
+  my-key: {}
 image:
   alpine:
     type: alpine
@@ -341,7 +306,7 @@ network:
   my-net:
     subnet: 10.0.0.0/24
 key:
-  my-key:
+  my-key: {}
 image:
   alpine:
     type: alpine
@@ -397,7 +362,7 @@ func TestResolveSpec_EmptySpecFile(t *testing.T) {
 func TestResolveSpec_MissingVersion(t *testing.T) {
 	specContent := `
 network:
-  test:
+  fixture-net:
     subnet: 10.0.0.0/24
 `
 	specPath := writeSpec(t, specContent)
@@ -432,7 +397,7 @@ func TestResolveSpec_InvalidYAML(t *testing.T) {
 func TestResolveSpec_ContextCancellation(t *testing.T) {
 	specContent := `version: "1"
 network:
-  test:
+  fixture-net:
     subnet: 10.0.0.0/24
 `
 	specPath := writeSpec(t, specContent)
@@ -447,8 +412,7 @@ network:
 
 // NOTE: This test mutates the package-level Registry. Do NOT add t.Parallel().
 
-// Rationale: ResolveSpec must silently skip step types not in the Registry.
-// The Registry is the source of truth — unknown types in YAML are ignored.
+// Rationale: Unknown sections must fail admission before any resource is created.
 func TestResolveSpec_UnknownStepType(t *testing.T) {
 	origFactory := envpkg.Registry["network"]
 	t.Cleanup(func() { envpkg.Registry["network"] = origFactory })
@@ -456,14 +420,14 @@ func TestResolveSpec_UnknownStepType(t *testing.T) {
 
 	specContent := `version: "1"
 network:
-  test:
+  fixture-net:
     subnet: 10.0.0.0/24
 `
 	specPath := writeSpec(t, specContent)
 
 	_, steps, err := envpkg.ResolveSpec(context.Background(), specPath, nil)
-	require.NoError(t, err)
-	assert.Len(t, steps, 0, "no steps should be created when the type is not in Registry")
+	require.Error(t, err)
+	assert.Empty(t, steps)
 }
 
 // NOTE: This test mutates the package-level Registry. Do NOT add t.Parallel().
@@ -486,7 +450,7 @@ func TestResolveSpec_FactoryFromSpecError(t *testing.T) {
 
 	specContent := `version: "1"
 network:
-  test:
+  fixture-net:
     subnet: 10.0.0.0/24
 `
 	specPath := writeSpec(t, specContent)
@@ -625,37 +589,35 @@ func TestBareStepName_NoPrefix(t *testing.T) {
 
 // Rationale: ResolveWorkflowID must hash file paths containing "/" into a 16-hex-char ID.
 func TestResolveWorkflowID_HashesFilePath(t *testing.T) {
-	id := envpkg.ResolveWorkflowID("/tmp/my-spec.yaml")
+	id, err := envpkg.ResolveWorkflowID("/tmp/my-spec.yaml")
+	require.NoError(t, err)
 	assert.Len(t, id, 16, "expected 16-char hex ID from file path")
 }
 
 // Rationale: ResolveWorkflowID must return a raw ID unchanged when no matching
 // directory exists (no prefix match possible).
 func TestResolveWorkflowID_ReturnsUnknownIDAsIs(t *testing.T) {
-	id := envpkg.ResolveWorkflowID("nonexistent")
+	id, err := envpkg.ResolveWorkflowID("nonexistent")
+	require.NoError(t, err)
 	assert.Equal(t, "nonexistent", id)
 }
 
-// Rationale: ResolveWorkflowID must find a workflow directory by prefix when
-// a matching state directory exists.
 func TestResolveWorkflowID_PrefixMatch(t *testing.T) {
-	// Create a workflow state directory with a full 16-char ID
-	fullID := "ec7299aabbccddee"
+	const fullID = "ec7299aabbccddee"
 	stateDir := infra.GetWorkflowsStateDirByID(fullID)
-	// Clean up any pre-existing workflow state dirs that prefix match
-	statesDir := infra.GetWorkflowsStateDir()
-	if entries, err := os.ReadDir(statesDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() && strings.HasPrefix(e.Name(), "ec72") {
-				os.RemoveAll(filepath.Join(statesDir, e.Name()))
-			}
-		}
-	}
-	require.NoError(t, os.MkdirAll(stateDir, 0755))
-	t.Cleanup(func() { os.RemoveAll(stateDir) })
+	require.NoError(t, os.Mkdir(stateDir, 0755))
+	t.Cleanup(func() { _ = os.Remove(stateDir) })
 
-	// Prefix "ec72" should resolve to the full ID
-	id := envpkg.ResolveWorkflowID("ec72")
+	id, err := envpkg.ResolveWorkflowID("ec72")
+	require.NoError(t, err)
+	assert.Equal(t, fullID, id)
+
+	longerStateDir := infra.GetWorkflowsStateDirByID(fullID + "8")
+	require.NoError(t, os.Mkdir(longerStateDir, 0755))
+	t.Cleanup(func() { _ = os.Remove(longerStateDir) })
+
+	id, err = envpkg.ResolveWorkflowID(fullID)
+	require.NoError(t, err)
 	assert.Equal(t, fullID, id)
 }
 
@@ -701,7 +663,7 @@ network:
   my-net:
     subnet: 10.0.0.0/24
 key:
-  my-key:
+  my-key: {}
 vm:
   my-vm:
     network: my-net
@@ -715,10 +677,8 @@ ssh:
       - vm:my-vm
 copy:
   copy-binary:
-    target: my-vm
-    user: root
     src: ./mvm
-    dst: /root/
+    dest: my-vm:/root/
     depends_on:
       - vm:my-vm
 `

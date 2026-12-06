@@ -2,12 +2,14 @@ package inputs
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
 	"mvmctl/internal/core/network"
 	"mvmctl/internal/core/snapshot"
 	"mvmctl/internal/core/vm"
+	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/model"
 )
 
@@ -78,7 +80,7 @@ func (i *SnapshotRestoreInput) ResolveNetwork(
 	if i.Network == nil || *i.Network == "" {
 		return nil, nil
 	}
-	resolver := network.NewResolver(repo, nil)
+	resolver := network.NewResolver(repo)
 	return resolver.Resolve(ctx, *i.Network)
 }
 
@@ -112,4 +114,66 @@ func (i *SnapshotInput) Resolve(ctx context.Context, repo snapshot.Repository) (
 		return result.Snapshots, fmt.Errorf("partial resolve failures: %s", strings.Join(result.Errors, "; "))
 	}
 	return result.Snapshots, nil
+}
+
+// ResolveForRemove validates the entire removal scope before returning any targets.
+func (i *SnapshotInput) ResolveForRemove(ctx context.Context, repo snapshot.Repository) ([]*model.SnapshotItem, error) {
+	if err := i.Validate(); err != nil {
+		return nil, err
+	}
+	var snapshots []*model.SnapshotItem
+	seen := make(map[string]bool, len(i.Identifiers))
+	for _, identifier := range infra.Dedup(i.Identifiers) {
+		target, err := resolveSnapshotRemovalTarget(ctx, repo, identifier)
+		if err != nil {
+			return nil, fmt.Errorf("resolve snapshot %q for removal: %w", identifier, err)
+		}
+		if err := ValidateManagedSnapshotID(target.ID); err != nil {
+			return nil, fmt.Errorf("resolve snapshot %q for removal: %w", identifier, err)
+		}
+		if !seen[target.ID] {
+			seen[target.ID] = true
+			snapshots = append(snapshots, target)
+		}
+	}
+	return snapshots, nil
+}
+
+func resolveSnapshotRemovalTarget(
+	ctx context.Context, repo snapshot.Repository, identifier string,
+) (*model.SnapshotItem, error) {
+	if identifier == "" {
+		return nil, fmt.Errorf("snapshot identifier is required")
+	}
+	target, err := repo.GetByName(ctx, identifier)
+	if err != nil || target != nil {
+		return target, err
+	}
+	matches, err := repo.FindByPrefix(ctx, identifier)
+	if err != nil {
+		return nil, err
+	}
+	switch len(matches) {
+	case 0:
+		if err := ValidateManagedSnapshotID(identifier); err != nil {
+			return nil, fmt.Errorf("snapshot not found")
+		}
+		// Root storage can outlive failed local bookkeeping. Request only the exact identity.
+		return &model.SnapshotItem{ID: identifier, Name: identifier}, nil
+	case 1:
+		return matches[0], nil
+	default:
+		return nil, fmt.Errorf("ID prefix matches multiple snapshots")
+	}
+}
+
+// ValidateManagedSnapshotID admits an exact identity for typed root snapshot operations.
+func ValidateManagedSnapshotID(snapshotID string) error {
+	if len(snapshotID) != 64 || snapshotID != strings.ToLower(snapshotID) {
+		return fmt.Errorf("invalid snapshot identity")
+	}
+	if _, err := hex.DecodeString(snapshotID); err != nil {
+		return fmt.Errorf("invalid snapshot identity: %w", err)
+	}
+	return nil
 }

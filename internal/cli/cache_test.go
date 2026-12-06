@@ -115,6 +115,35 @@ func TestNewCacheInitCmd(t *testing.T) {
 // can leave orphaned resources consuming disk space, or fail to free space.
 
 func TestNewCachePruneCmd(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"unknown_resource_with_all", []string{"prune", "invalid", "--all", "--force"}, "unknown resource"},
+		{"empty_resource_with_all", []string{"prune", "", "--all", "--force"}, "unknown resource"},
+		{"extra_resource", []string{"prune", "image", "kernel", "--force"}, "at most 1 arg"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pruneCalled := false
+			mock := &testutil.MockCacheAPI{
+				CachePruneAllFunc: func(context.Context, bool, bool) (*model.PruneAllResult, error) {
+					pruneCalled = true
+					return nil, nil
+				},
+				CachePruneImagesFunc: func(context.Context, bool, bool) ([]string, error) {
+					pruneCalled = true
+					return nil, nil
+				},
+			}
+			cmd := cli.NewCacheCmd(mock)
+			cmd.SetArgs(tt.args)
+			assert.ErrorContains(t, cmd.Execute(), tt.wantErr)
+			assert.False(t, pruneCalled)
+		})
+	}
+
 	t.Run("no_resource_specified_returns_error", func(t *testing.T) {
 		mock := &testutil.MockCacheAPI{}
 		cmd := cli.NewCacheCmd(mock)
@@ -336,4 +365,17 @@ func TestResourceDisplayNamePlural(t *testing.T) {
 			assert.Equal(t, tt.expected, cli.ResourceDisplayNamePlural(tt.resource))
 		})
 	}
+}
+
+func TestCacheCleanRejectsStrayOperand(t *testing.T) {
+	mock := &testutil.MockCacheAPI{
+		CacheCleanFunc: func(context.Context, bool) (*model.CleanResult, error) {
+			t.Error("cache clean ran with a stray operand")
+			return nil, nil
+		},
+	}
+	cmd := cli.NewCacheCmd(mock)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"clean", "one-resource", "--force"})
+	assert.ErrorContains(t, cmd.Execute(), `unknown command "one-resource"`)
 }

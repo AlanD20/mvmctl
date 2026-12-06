@@ -4,35 +4,79 @@ import (
 	"context"
 	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
 
 	"mvmctl/internal/app"
-	"mvmctl/internal/cli"
-	"mvmctl/internal/cli/common"
+	"mvmctl/internal/service/jailer"
+	"mvmctl/internal/service/privileged"
 )
 
+type entrypoints struct {
+	guestControlWorker func(context.Context, []string) error
+	launchConsole      func(context.Context, []string) error
+	launchChild        func(context.Context, []string) error
+	privileged         func(context.Context, []string) error
+	systemInstall      func(context.Context, []string) error
+	hostAdministrator  func(context.Context, string, string, bool) (*app.HostAdministratorResult, error)
+	normal             func() int
+}
+
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	os.Exit(run(context.Background(), os.Args[1:], entrypoints{
+		guestControlWorker: privileged.RunGuestControlWorker,
+		launchConsole:      jailer.RunLaunchConsole,
+		launchChild:        jailer.RunLaunchChild,
+		privileged:         privileged.Run,
+		systemInstall:      app.RunHostInstallSystemBinary,
+		hostAdministrator:  app.RunHostAdministrator,
+		normal:             runCLI,
+	}))
+}
 
-	op, cleanup, err := app.Initialize(ctx)
-	if err != nil {
-		slog.Error("initialization failed", "error", err)
-		os.Exit(1)
-	}
-	if cleanup != nil {
-		defer cleanup()
-	}
-
-	// Execute CLI
-	rootCmd := cli.NewRootCmd(op)
-	if err := rootCmd.ExecuteContext(ctx); err != nil {
-		// Delegate ALL error handling to the single shared handler in helpers.go.
-		// HandleErrors returns nil for non-fatal errors (BrokenPipe), non-nil for
-		// everything else. Exit with code 1 so Go respects the error exit convention.
-		if common.HandleErrors(func() error { return err })() != nil {
-			os.Exit(1)
+func run(ctx context.Context, args []string, entries entrypoints) int {
+	if jailer.IsGuestControlWorkerInvocation(args) {
+		if err := entries.guestControlWorker(ctx, args); err != nil {
+			slog.Error("Guest Control worker failed", "error", err)
+			return 1
 		}
+		return 0
 	}
+	if jailer.IsLaunchConsoleInvocation(args) {
+		// The console relay must never enter ordinary CLI initialization, even
+		// when its inherited setup channel rejects an unauthenticated invocation.
+		if err := entries.launchConsole(ctx, args); err != nil {
+			slog.Error("launch console failed", "error", err)
+			return 1
+		}
+		return 0
+	}
+	if jailer.IsLaunchChildInvocation(args) {
+		// The child owns a locked namespace thread. Every result returns directly
+		// to main's os.Exit; it must never enter ordinary application initialization.
+		if err := entries.launchChild(ctx, args); err != nil {
+			slog.Error("launch child failed", "error", err)
+			return 1
+		}
+		return 0
+	}
+	if privileged.IsInvocation(args) {
+		if err := entries.privileged(ctx, args); err != nil {
+			slog.Error("privileged request failed", "error", err)
+			return 1
+		}
+		return 0
+	}
+	if hostAdministratorHelp(args) {
+		return runHostAdministrator(ctx, args, entries.hostAdministrator, os.Stdout)
+	}
+	if app.IsHostInstallSystemBinaryInvocation(args) {
+		if err := entries.systemInstall(ctx, args); err != nil {
+			slog.Error("system binary installation failed", "error", err)
+			return 1
+		}
+		return 0
+	}
+	if app.IsHostAdministratorInvocation(args) {
+		return runHostAdministrator(ctx, args, entries.hostAdministrator, os.Stdout)
+	}
+	return entries.normal()
 }

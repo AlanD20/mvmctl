@@ -3,12 +3,15 @@ package vm
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/jmoiron/sqlx"
 
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 type sqliteRepo struct {
@@ -79,7 +82,13 @@ func (r *sqliteRepo) NamesExist(ctx context.Context, names []string) ([]string, 
 
 func (r *sqliteRepo) FindByPrefix(ctx context.Context, prefix string) ([]*model.VMItem, error) {
 	var rows []*model.VMItem
-	if err := sqlx.SelectContext(ctx, r.db, &rows, vmBaseQuery+" WHERE id LIKE ?", prefix+"%"); err != nil {
+	if err := sqlx.SelectContext(
+		ctx,
+		r.db,
+		&rows,
+		vmBaseQuery+" WHERE id LIKE ? ESCAPE '!'",
+		db.LikePrefix(prefix),
+	); err != nil {
 		return nil, fmt.Errorf("find vm by prefix: %w", err)
 	}
 	return rows, nil
@@ -161,7 +170,14 @@ func (r *sqliteRepo) GetByKernelIDs(ctx context.Context, kernelIDs []string) ([]
 
 func (r *sqliteRepo) FindByBinaryID(ctx context.Context, binaryID string) ([]*model.VMItem, error) {
 	var rows []*model.VMItem
-	if err := sqlx.SelectContext(ctx, r.db, &rows, vmBaseQuery+" WHERE binary_id = ?", binaryID); err != nil {
+	if err := sqlx.SelectContext(
+		ctx,
+		r.db,
+		&rows,
+		vmBaseQuery+" WHERE binary_id = ? OR jailer_binary_id = ?",
+		binaryID,
+		binaryID,
+	); err != nil {
 		return nil, fmt.Errorf("find vms by binary id: %w", err)
 	}
 	return rows, nil
@@ -171,7 +187,11 @@ func (r *sqliteRepo) GetByBinaryIDs(ctx context.Context, binaryIDs []string) ([]
 	if len(binaryIDs) == 0 {
 		return nil, nil
 	}
-	query, args, err := sqlx.In(vmBaseQuery+" WHERE binary_id IN (?)", binaryIDs)
+	query, args, err := sqlx.In(
+		vmBaseQuery+" WHERE binary_id IN (?) OR jailer_binary_id IN (?)",
+		binaryIDs,
+		binaryIDs,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("get vms by binary ids: %w", err)
 	}
@@ -201,8 +221,10 @@ func (r *sqliteRepo) GetByImageIDs(ctx context.Context, imageIDs []string) ([]*m
 
 func (r *sqliteRepo) FindByVolumeID(ctx context.Context, volumeID string) ([]*model.VMItem, error) {
 	var rows []*model.VMItem
-	like := `%"` + volumeID + `"%`
-	if err := sqlx.SelectContext(ctx, r.db, &rows, vmBaseQuery+" WHERE volume_ids LIKE ?", like); err != nil {
+	query := vmBaseQuery + ` WHERE EXISTS (
+		SELECT 1 FROM json_each(NULLIF(vm_instances.volume_ids, '')) WHERE type = 'text' AND value = ?
+	)`
+	if err := sqlx.SelectContext(ctx, r.db, &rows, query, volumeID); err != nil {
 		return nil, fmt.Errorf("find vms by volume id: %w", err)
 	}
 	return rows, nil
@@ -228,8 +250,10 @@ func (r *sqliteRepo) FindByVolumeIDsBatch(ctx context.Context, volumeIDs []strin
 
 func (r *sqliteRepo) FindBySSHKeyID(ctx context.Context, keyID string) ([]*model.VMItem, error) {
 	var rows []*model.VMItem
-	like := `%"` + keyID + `"%`
-	if err := sqlx.SelectContext(ctx, r.db, &rows, vmBaseQuery+" WHERE ssh_keys LIKE ?", like); err != nil {
+	query := vmBaseQuery + ` WHERE EXISTS (
+		SELECT 1 FROM json_each(vm_instances.ssh_keys) WHERE type = 'text' AND value = ?
+	)`
+	if err := sqlx.SelectContext(ctx, r.db, &rows, query, keyID); err != nil {
 		return nil, fmt.Errorf("find vms by ssh key id: %w", err)
 	}
 	return rows, nil
@@ -277,28 +301,32 @@ func (r *sqliteRepo) ListExcludingStatuses(ctx context.Context, excluded ...stri
 
 // --- Mutations ---
 
-func (r *sqliteRepo) Upsert(ctx context.Context, vm *model.VMItem) error {
-
-	var err error
-	_, err = r.db.ExecContext(ctx, `
+const insertVM = `
 		INSERT INTO vm_instances (
-			id, name, status, pid, process_start_time, ipv4, mac, network_id, tap_device,
-			image_id, kernel_id, binary_id, api_socket_path,
+			id, name, status, pid, process_start_time, network_placement, ipv4, mac, network_id, tap_device,
+			image_id, kernel_id, binary_id, jailer_binary_id,
 			relay_socket_path, config_path, cloud_init_mode,
 			nocloud_net_port, nocloud_net_pid, relay_pid,
-			exit_code, vcpu_count, mem_size_mib, disk_size_mib,
+			exit_code, vcpu_count, mem_size_mib, cgroup_limits, disk_size_mib,
 			rootfs_path, rootfs_suffix, pci_enabled, nested_virt,
-			remote_exec,
 			enable_logging, enable_metrics, enable_console,
 			ssh_keys, ssh_user,
 			created_at, updated_at,
 			log_path, serial_output_path, lsm_flags, boot_args, volume_ids, cpu_config
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+func (r *sqliteRepo) Create(ctx context.Context, vm *model.VMItem) error {
+	return r.writeVM(ctx, insertVM, vm)
+}
+
+func (r *sqliteRepo) Upsert(ctx context.Context, vm *model.VMItem) error {
+	return r.writeVM(ctx, insertVM+`
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			status = excluded.status,
 			pid = excluded.pid,
 			process_start_time = excluded.process_start_time,
+			network_placement = excluded.network_placement,
 			ipv4 = excluded.ipv4,
 			mac = excluded.mac,
 			network_id = excluded.network_id,
@@ -306,7 +334,7 @@ func (r *sqliteRepo) Upsert(ctx context.Context, vm *model.VMItem) error {
 			image_id = excluded.image_id,
 			kernel_id = excluded.kernel_id,
 			binary_id = excluded.binary_id,
-			api_socket_path = excluded.api_socket_path,
+			jailer_binary_id = excluded.jailer_binary_id,
 			relay_socket_path = excluded.relay_socket_path,
 			config_path = excluded.config_path,
 			cloud_init_mode = excluded.cloud_init_mode,
@@ -316,12 +344,12 @@ func (r *sqliteRepo) Upsert(ctx context.Context, vm *model.VMItem) error {
 			exit_code = excluded.exit_code,
 			vcpu_count = excluded.vcpu_count,
 			mem_size_mib = excluded.mem_size_mib,
+			cgroup_limits = excluded.cgroup_limits,
 			disk_size_mib = excluded.disk_size_mib,
 			rootfs_path = excluded.rootfs_path,
 			rootfs_suffix = excluded.rootfs_suffix,
 			pci_enabled = excluded.pci_enabled,
 			nested_virt = excluded.nested_virt,
-			remote_exec = excluded.remote_exec,
 			enable_logging = excluded.enable_logging,
 			enable_metrics = excluded.enable_metrics,
 			enable_console = excluded.enable_console,
@@ -334,12 +362,17 @@ func (r *sqliteRepo) Upsert(ctx context.Context, vm *model.VMItem) error {
 			volume_ids = excluded.volume_ids,
 			cpu_config = excluded.cpu_config,
 			updated_at = CURRENT_TIMESTAMP
-	`,
+	`, vm)
+}
+
+func (r *sqliteRepo) writeVM(ctx context.Context, query string, vm *model.VMItem) error {
+	_, err := r.db.ExecContext(ctx, query,
 		vm.ID,
 		vm.Name,
 		vm.Status,
 		vm.PID,
 		vm.ProcessStartTime,
+		vm.NetworkPlacement,
 		vm.IPv4,
 		vm.MAC,
 		vm.NetworkID,
@@ -347,7 +380,7 @@ func (r *sqliteRepo) Upsert(ctx context.Context, vm *model.VMItem) error {
 		vm.ImageID,
 		vm.KernelID,
 		vm.BinaryID,
-		vm.APISocketPath,
+		vm.JailerBinaryID,
 		vm.RelaySocketPath,
 		vm.ConfigPath,
 		vm.CloudInitMode,
@@ -357,12 +390,12 @@ func (r *sqliteRepo) Upsert(ctx context.Context, vm *model.VMItem) error {
 		vm.ExitCode,
 		vm.VCPUCount,
 		vm.MemSizeMiB,
+		vm.CgroupLimits,
 		vm.DiskSizeMiB,
 		vm.RootfsPath,
 		vm.RootfsSuffix,
 		vm.PCIEnabled,
 		vm.NestedVirt,
-		vm.RemoteExec,
 		vm.EnableLogging,
 		vm.EnableMetrics,
 		vm.EnableConsole,
@@ -380,6 +413,93 @@ func (r *sqliteRepo) Upsert(ctx context.Context, vm *model.VMItem) error {
 	return err
 }
 
+func (r *sqliteRepo) RecordLaunch(ctx context.Context, vm *model.VMItem) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE vm_instances SET pid = ?, process_start_time = ?, status = ?,
+		tap_device = ?, relay_socket_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		vm.PID, vm.ProcessStartTime, vm.Status, vm.TapDevice, vm.RelaySocketPath, vm.ID)
+	return requireExistingVMUpdate(result, err, vm.ID)
+}
+
+func (r *sqliteRepo) RecordSnapshotRestore(
+	ctx context.Context, vm *model.VMItem, clones []model.VolumeItem,
+) (returnErr error) {
+	if len(vm.VolumeIDs) != len(clones) {
+		return errs.New(errs.CodeDatabaseError, "restored VM volume list differs from the clone rows")
+	}
+	for index, clone := range clones {
+		if clone.ID != vm.VolumeIDs[index] || clone.VMID == nil || *clone.VMID != vm.ID ||
+			clone.Status != model.VolumeStatusAttached {
+			return errs.New(
+				errs.CodeDatabaseError,
+				"restored volume clone identity or owner differs from the staged VM",
+			)
+		}
+	}
+
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "begin snapshot restore projection", err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			returnErr = errs.WrapMsg(errs.CodeDatabaseError, "roll back snapshot restore projection",
+				errors.Join(returnErr, err))
+		}
+	}()
+
+	// Runtime observation may mark the staged VM running before this acknowledgment is projected.
+	// A PID, configured volume list, or terminal status means the staged row has already changed.
+	result, err := tx.ExecContext(ctx, `UPDATE vm_instances SET pid = ?, process_start_time = ?, status = ?,
+		ipv4 = ?, mac = ?, network_id = ?, network_placement = ?, vcpu_count = ?, mem_size_mib = ?,
+		cgroup_limits = ?, kernel_id = ?, pci_enabled = ?, nested_virt = ?, cpu_config = ?, volume_ids = ?,
+		updated_at = CURRENT_TIMESTAMP WHERE id = ? AND name = ? AND created_at = ?
+		AND pid = 0 AND process_start_time IS NULL AND volume_ids IS NULL AND status IN (?, ?)
+		AND NOT EXISTS (SELECT 1 FROM volume_removals WHERE volume_id IN (SELECT value FROM json_each(?)))`,
+		vm.PID, vm.ProcessStartTime, vm.Status, vm.IPv4, vm.MAC, vm.NetworkID, vm.NetworkPlacement,
+		vm.VCPUCount, vm.MemSizeMiB, vm.CgroupLimits, vm.KernelID, vm.PCIEnabled, vm.NestedVirt,
+		vm.CPUConfig, vm.VolumeIDs, vm.ID, vm.Name, vm.CreatedAt,
+		model.VMStatusStarting, model.VMStatusRunning, vm.VolumeIDs)
+	if err := requireExistingVMUpdate(result, err, vm.ID); err != nil {
+		return err
+	}
+	for _, clone := range clones {
+		// An existing ID or name belongs to an earlier projection and cannot be adopted.
+		inserted, err := tx.ExecContext(ctx, `INSERT INTO volumes (
+			id, name, size_bytes, format, is_read_only, cache_type, path, status, vm_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			clone.ID, clone.Name, clone.SizeBytes, clone.Format, clone.IsReadOnly,
+			clone.CacheType, clone.Path, clone.Status, vm.ID, clone.CreatedAt, clone.UpdatedAt)
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "insert restored volume clone", err, errs.WithEntity(clone.ID))
+		}
+		count, err := inserted.RowsAffected()
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "read restored volume clone insert count", err)
+		}
+		if count != 1 {
+			return errs.New(errs.CodeDatabaseError, "restored volume clone was not inserted", errs.WithEntity(clone.ID))
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "commit snapshot restore projection", err)
+	}
+	return nil
+}
+
+func requireExistingVMUpdate(result sql.Result, err error, id string) error {
+	if err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "update exact VM", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "read VM update count", err)
+	}
+	if count != 1 {
+		return errs.New(errs.CodeDatabaseError, "VM was removed or its current state changed", errs.WithEntity(id))
+	}
+	return nil
+}
+
 func (r *sqliteRepo) UpdateStatus(ctx context.Context, id string, status model.VMStatus) error {
 	_, err := r.db.ExecContext(
 		ctx,
@@ -388,6 +508,45 @@ func (r *sqliteRepo) UpdateStatus(ctx context.Context, id string, status model.V
 		id,
 	)
 	return err
+}
+
+// UpdateRuntimeStatuses commits every changed observation together or leaves the projection untouched.
+func (r *sqliteRepo) UpdateRuntimeStatuses(
+	ctx context.Context,
+	updates []model.VMRuntimeStatusUpdate,
+) (returnErr error) {
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "begin VM runtime status projection", err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			returnErr = errs.WrapMsg(errs.CodeDatabaseError, "roll back VM runtime status projection",
+				errors.Join(returnErr, err))
+		}
+	}()
+	for _, update := range updates {
+		result, err := tx.ExecContext(ctx,
+			"UPDATE vm_instances SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+			update.Status, update.VMID)
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "project VM runtime status", err)
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, "read VM runtime status projection count", err)
+		}
+		if count != 1 {
+			return errs.New(errs.CodeDatabaseError, "VM disappeared during runtime status projection")
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "commit VM runtime status projection", err)
+	}
+	return nil
 }
 
 func (r *sqliteRepo) UpdatePID(ctx context.Context, id string, pid *int) error {

@@ -4,13 +4,15 @@ package api
 import (
 	"context"
 	"fmt"
+	"os"
+	"slices"
+	"strings"
+
 	"mvmctl/internal/core/key"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
-	"os"
-	"strings"
 )
 
 // KeyAPI defines the public interface for SSH key operations.
@@ -63,6 +65,7 @@ func (op *Operation) KeyCreate(ctx context.Context, input inputs.KeyCreateInput)
 		bits = *resolved.Bits
 	}
 	params := &key.CreateParams{
+		Managed:    resolved.Managed,
 		Name:       resolved.Name,
 		Algorithm:  resolved.Algorithm,
 		Bits:       bits,
@@ -134,48 +137,26 @@ func (op *Operation) KeyImport(ctx context.Context, input inputs.KeyImportInput)
 	return keyItem, nil
 }
 
-// KeyRemove removes keys by name or ID.
-// uses KeyInput.Resolve pipeline.
-func (op *Operation) KeyRemove(ctx context.Context, input inputs.KeyInput, force bool) *errs.BatchResult {
+// KeyRemove removes keys by name or ID when no VMs reference them.
+// Force is accepted for CLI and API compatibility.
+func (op *Operation) KeyRemove(ctx context.Context, input inputs.KeyInput, _ bool) *errs.BatchResult {
 	keys, err := input.Resolve(ctx, op.Repos.Key)
 	if err != nil {
 		return &errs.BatchResult{Items: []errs.OperationResult{{
 			Status: "error", Code: "key.remove_failed", Message: err.Error(), Exception: err,
 		}}}
 	}
-	results := make([]errs.OperationResult, 0)
+	results := make([]errs.OperationResult, 0, len(keys))
 	for _, key := range keys {
-		// Check if any VMs reference this key
-		vms, _ := op.Repos.VM.FindBySSHKeyID(ctx, key.ID)
-		if len(vms) > 0 && !force {
-			vmNames := make([]string, len(vms))
-			for i, vm := range vms {
-				vmNames[i] = vm.Name
-			}
-			results = append(results, errs.OperationResult{
-				Status: "error",
-				Code:   "key.remove_failed",
-				Message: fmt.Sprintf(
-					"Key '%s' is used by VM(s): %s. Use --force to remove anyway.",
-					key.Name,
-					strings.Join(vmNames, ", "),
-				),
-			})
-			continue
+		err := op.checkKeyVMReferences(ctx, key)
+		if err == nil {
+			err = op.Services.Key.Remove(ctx, key)
 		}
-		// File cleanup is done at the API layer before DB deletion.
-		// Use the actual paths from the DB, not reconstructed ones.
-		if key.PublicKeyPath != "" {
-			os.Remove(key.PublicKeyPath)
-		}
-		if key.PrivateKeyPath != nil && *key.PrivateKeyPath != "" {
-			os.Remove(*key.PrivateKeyPath)
-		}
-		if err := op.Repos.Key.Delete(ctx, key.ID); err != nil {
+		if err != nil {
 			results = append(results, errs.OperationResult{
 				Status:    "error",
 				Code:      "key.remove_failed",
-				Message:   fmt.Sprintf("Failed to remove key '%s': %v", key.Name, err),
+				Message:   fmt.Sprintf("failed to remove key %q: %v", key.Name, err),
 				Exception: err,
 			})
 			continue
@@ -188,6 +169,26 @@ func (op *Operation) KeyRemove(ctx context.Context, input inputs.KeyInput, force
 		})
 	}
 	return &errs.BatchResult{Items: results}
+}
+
+func (op *Operation) checkKeyVMReferences(ctx context.Context, key *model.SSHKeyItem) error {
+	// VM records can contain key names or fingerprints.
+	var vmNames []string
+	for _, selector := range []string{key.Name, key.ID} {
+		vms, err := op.Repos.VM.FindBySSHKeyID(ctx, selector)
+		if err != nil {
+			return errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("check VM references: %v", err), err)
+		}
+		for _, vm := range vms {
+			vmNames = append(vmNames, vm.Name)
+		}
+	}
+	if len(vmNames) > 0 {
+		slices.Sort(vmNames)
+		return errs.New(errs.CodeKeyError, "key is used by VM(s): "+strings.Join(slices.Compact(vmNames), ", "),
+			errs.WithClass(errs.ClassConflict))
+	}
+	return nil
 }
 
 // KeyInspect returns detailed key info.

@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"mvmctl/internal/infra"
-	loopmountsvc "mvmctl/internal/service/loopmount"
+	"mvmctl/pkg/errs"
 )
 
 // Service provides stateless cache cleanup operations.
@@ -83,88 +83,38 @@ func (s *Service) ScanOrphanProcesses(ctx context.Context) []map[string]any {
 	return orphans
 }
 
-// PruneWarmImages removes warm images from the tmpfs ready pool.
-func (s *Service) PruneWarmImages(ctx context.Context, dryRun bool) bool {
-	warmDir := infra.GetWarmImagesDir()
-	if _, err := os.Stat(warmDir); os.IsNotExist(err) {
-		return false
+// CleanStaleProvisionMounts refuses legacy mount state without attempting adoption or path-based unmount.
+// Typed LoopMount operations retain private mount namespaces and do not create these legacy directories.
+func (s *Service) CleanStaleProvisionMounts(ctx context.Context, dryRun bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, errs.WrapMsg(errs.CodeCacheCleanFailed, "inspect legacy provision state", err)
 	}
-
-	entries, err := os.ReadDir(warmDir)
-	if err != nil {
-		return false
-	}
-
-	if len(entries) == 0 {
-		return false
-	}
-
-	if dryRun {
-		return true
-	}
-
-	removed := 0
-	for _, entry := range entries {
-		fullPath := filepath.Join(warmDir, entry.Name())
-		var rmErr error
-		if entry.IsDir() {
-			rmErr = os.RemoveAll(fullPath)
-		} else {
-			rmErr = os.Remove(fullPath)
-		}
-		if rmErr != nil {
-			slog.Warn("Failed to remove from warm cache", "entry", entry.Name(), "error", rmErr)
-		} else {
-			removed++
-			slog.Debug("Removed from warm cache", "entry", entry.Name())
-		}
-	}
-
-	slog.Info("Pruned warm cache", "removed", removed, "total", len(entries))
-	return true
-}
-
-// CleanStaleProvisionMounts cleans stale provision mount directories in tempDir.
-func (s *Service) CleanStaleProvisionMounts(ctx context.Context, dryRun bool) bool {
-	cleaned := false
-
 	entries, err := os.ReadDir(s.tempDir)
-	if err != nil {
-		return false
+	if os.IsNotExist(err) {
+		return false, nil
 	}
-
+	if err != nil {
+		return false, errs.WrapMsg(errs.CodeCacheCleanFailed, "inspect legacy provision state", err)
+	}
 	for _, entry := range entries {
 		if !strings.HasPrefix(entry.Name(), infra.MVMProvisionPrefix) {
 			continue
 		}
-		if !entry.IsDir() {
-			continue
-		}
-
-		fullPath := filepath.Join(s.tempDir, entry.Name())
-
-		if !dryRun {
-			// Both are attempted; if either fails, a single warning is logged.
-			var hadError bool
-			if isMountPoint(fullPath) {
-				slog.Info("Unmounting stale provision mount", "path", fullPath)
-				if !loopmountsvc.CleanupMount(fullPath) {
-					hadError = true
-				}
-			}
-
-			slog.Info("Removing stale provision mount point", "path", fullPath)
-			if err := os.Remove(fullPath); err != nil {
-				hadError = true
-			}
-
-			if hadError {
-				slog.Warn("Failed to clean stale provision mount", "path", fullPath)
-			}
-		}
-
-		cleaned = true
+		// CRITICAL: A name, mountpoint observation, or process path is not root-owned authority.
+		// Even dry-run refuses this state instead of reporting it as safely reclaimable.
+		legacyPath := filepath.Join(s.tempDir, entry.Name())
+		return false, errs.New(
+			errs.CodeCacheCleanFailed,
+			"found a temp entry matching the legacy LoopMount prefix at "+strconv.Quote(legacyPath)+
+				". Verify ownership and check for associated mounts or processes before removing it.",
+			errs.WithClass(errs.ClassConflict),
+			errs.WithDetails(
+				map[string]any{
+					"legacy_provision_state": legacyPath,
+					"clean_install_required": true,
+				},
+			),
+		)
 	}
-
-	return cleaned
+	return false, nil
 }

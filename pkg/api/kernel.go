@@ -8,7 +8,6 @@ import (
 	"maps"
 	"mvmctl/internal/core/kernel"
 	"mvmctl/internal/infra/event"
-	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/system"
@@ -16,8 +15,7 @@ import (
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
-	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -43,46 +41,52 @@ type KernelAPI interface {
 	KernelSetDefault(ctx context.Context, identifier string) error
 }
 
-// KernelPrune prunes unused kernels.
-// KernelPrune uses the full KernelRemove pipeline
-// (resolution, enrichment, VM reference checks) instead of calling the service directly.
+// KernelPrune prunes unused kernels. With includeAll, referenced kernels are
+// soft-deleted and keep their backing.
 func (op *Operation) KernelPrune(ctx context.Context, dryRun bool, includeAll bool) ([]string, error) {
+	return op.kernelPrune(ctx, dryRun, includeAll, nil)
+}
+
+func (op *Operation) kernelPrune(
+	ctx context.Context, dryRun, includeAll bool, plannedSnapshots cacheSnapshotRetirements,
+) ([]string, error) {
 	allKernels, err := op.Repos.Kernel.ListAll(ctx)
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("Failed to list kernels: %v", err), err)
 	}
-	defaultItem, _ := op.Repos.Kernel.GetDefault(ctx)
 	var defaultID string
-	if defaultItem != nil {
-		defaultID = defaultItem.ID
-	}
-	// Get kernel IDs referenced by VMs.
-	vms, _ := op.Repos.VM.ListAll(ctx)
-	referencedKernelIDs := make(map[string]bool)
-	for _, vm := range vms {
-		if vm.KernelID != "" {
-			referencedKernelIDs[vm.KernelID] = true
+	if !includeAll {
+		defaultItem, err := op.Repos.Kernel.GetDefault(ctx)
+		if err != nil {
+			return nil, errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("Failed to read default kernel: %v", err), err)
+		}
+		if defaultItem != nil {
+			defaultID = defaultItem.ID
 		}
 	}
 	var removed []string
-	for _, kernel := range allKernels {
-		if !includeAll {
-			if kernel.ID == defaultID {
-				continue
-			}
-			if referencedKernelIDs[kernel.ID] {
-				continue
-			}
+	for _, item := range allKernels {
+		if item.ID == defaultID {
+			continue
+		}
+		if err := op.loadKernelRemovalReferences(ctx, item); err != nil {
+			return removed, err
+		}
+		retainedSnapshot := slices.ContainsFunc(item.Snapshots, func(snapshot *model.SnapshotItem) bool {
+			return !plannedSnapshots.includes(snapshot)
+		})
+		if (len(item.VMs) > 0 || retainedSnapshot) && (!includeAll || item.DeletedAt != nil) {
+			continue
 		}
 		if !dryRun {
-			// Call KernelRemove through the full pipeline.
-			result := op.KernelRemove(ctx, inputs.KernelInput{Identifiers: []string{kernel.ID}, Force: includeAll})
-			if result.HasErrors() {
-				slog.Warn("Failed to remove kernel", "id", kernel.ID, "error", result.Errors()[0].Message)
-				continue
+			result := op.removeKernel(ctx, item, includeAll)
+			if result.IsError() {
+				failure := result.ToError()
+				failure.Entity = item.ID
+				return removed, failure
 			}
 		}
-		removed = append(removed, kernel.ID)
+		removed = append(removed, item.ID)
 	}
 	return removed, nil
 }
@@ -147,13 +151,6 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 			err,
 		)
 	}
-	// Look up existing kernel for cleanup later (if rebuild produces different path).
-	// For firecracker kernels, the version isn't known until after fetch, so lookup
-	// is deferred to after the switch block where version is available.
-	var existing *model.KernelItem
-	if resolved.KernelType == "official" && resolved.Version != "" {
-		existing, _ = op.Repos.Kernel.GetByVersionAndType(ctx, resolved.Version, resolved.KernelType)
-	}
 	// Resolve spec via KernelService
 	specs, err := op.Services.Kernel.GetSpecsFor(nil, resolved.KernelType, resolved.Version)
 	if err != nil {
@@ -194,7 +191,6 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 			spec,
 			resolvedCIVersion,
 			resolved.Arch,
-			resolved.OutputDir,
 			event.FormatProgress(onProgress),
 		)
 		if err != nil {
@@ -205,10 +201,6 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 			)
 		}
 		emitProgress(onProgress, "download", "complete", "Firecracker kernel download complete.")
-		// Now the version is known — lookup by version+type for correct cleanup.
-		if fetchResult.Version != "" {
-			existing, _ = op.Repos.Kernel.GetByVersionAndType(ctx, fetchResult.Version, resolved.KernelType)
-		}
 	case "official":
 		emitProgress(onProgress, "build", "running", "Building kernel (this may take a while)...")
 		var configPath *string
@@ -222,7 +214,7 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 				maps.Copy(featureEnforces, f.Enforce)
 			}
 		}
-		fetchResult, err = op.Services.Kernel.BuildOfficialKernel(ctx, spec, resolved.Arch, resolved.OutputDir,
+		fetchResult, err = op.Services.Kernel.BuildOfficialKernel(ctx, spec, resolved.Arch,
 			resolved.Jobs, resolved.KeepBuildDir, !resolved.CleanBuild, resolved.SkipChecksum,
 			configPath, featureEnforces,
 			event.FormatProgress(onProgress), onProgress)
@@ -237,29 +229,18 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 			fmt.Errorf("unsupported kernel type: %s", resolved.KernelType),
 		)
 	}
-	// Generate kernel ID in the API layer
 	timestamp := time.Now().Format(time.RFC3339)
-	kernelID, err := crypto.KernelID(fetchResult.Path, fetchResult.Version, resolved.Arch)
-	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, fmt.Sprintf("Failed to compute kernel ID: %v", err), err)
-	}
-	// Rename file to content-addressed kernel ID
-	kernelDir := filepath.Dir(fetchResult.Path)
-	kernelPath := filepath.Join(kernelDir, kernelID)
-	if err := os.Rename(fetchResult.Path, kernelPath); err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, fmt.Sprintf("Failed to rename kernel file: %v", err), err)
-	}
-	// Parse filename for base_name (use original filename before rename)
-	parsed := kernel.ParseFilename(filepath.Base(fetchResult.Path))
+	// Preserve the established display metadata without allowing it to select a
+	// managed filename. The on-disk basename is always the content-derived ID.
+	displayName := fmt.Sprintf(kernel.KernelOutputPattern, spec.OutputName, fetchResult.Version, resolved.Arch)
+	parsed := kernel.ParseFilename(displayName)
 	// Create KernelItem
 	kernelItem := &model.KernelItem{
-		ID:        kernelID,
-		Name:      filepath.Base(fetchResult.Path),
+		Name:      displayName,
 		BaseName:  parsed.BaseName,
 		Version:   fetchResult.Version,
 		Arch:      resolved.Arch,
 		Type:      resolved.KernelType,
-		Path:      kernelPath,
 		IsDefault: false,
 		IsPresent: true,
 		CreatedAt: timestamp,
@@ -270,32 +251,9 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 	if resolved.KernelType == "official" && len(resolved.Features) > 0 {
 		kernelItem.Features = db.StringSlice(resolved.Features)
 	}
-	if err := op.Repos.Kernel.Upsert(ctx, kernelItem); err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, fmt.Sprintf("Failed to persist kernel: %v", err), err)
-	}
-	if resolved.SetDefault {
-		_ = op.Repos.Kernel.SetDefault(ctx, kernelItem.ID)
-	}
-	// Clean up old kernel file if ID changed and path is different
-	// Compare resolved paths before deleting old.
-	if existing != nil && existing.ID != kernelItem.ID {
-		oldPath := existing.Path
-		newPath := kernelItem.Path
-		// Resolve both paths to compare actual filesystem locations.
-		oldPathResolved, _ := filepath.EvalSymlinks(oldPath)
-		newPathResolved, _ := filepath.EvalSymlinks(newPath)
-		if oldPathResolved != newPathResolved && oldPathResolved != "" {
-			if _, err := os.Stat(oldPathResolved); err == nil {
-				os.Remove(oldPathResolved)
-				slog.Info(
-					"Cleaned up old kernel file",
-					"type",
-					resolved.KernelType,
-					"version",
-					resolved.Version,
-				)
-			}
-		}
+	kernelItem, err = op.Services.Kernel.PublishPulledKernel(ctx, fetchResult.Path, kernelItem, resolved.SetDefault)
+	if err != nil {
+		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, "publish pulled kernel", err)
 	}
 	op.AuditLog.LogOperation("kernel.pull", map[string]any{
 		"id": kernelItem.ID, "type": kernelItem.Type,
@@ -323,6 +281,9 @@ func (op *Operation) KernelImport(ctx context.Context, input inputs.KernelImport
 		resolved.SetDefault,
 	)
 	if err != nil {
+		if domainErr := errs.AsDomainError(err); domainErr != nil && domainErr.Code == errs.CodeKernelImportFailed {
+			return nil, err
+		}
 		return nil, errs.WrapMsg(errs.CodeKernelImportFailed, fmt.Sprintf("Kernel import failed: %v", err), err)
 	}
 	op.AuditLog.LogOperation("kernel.import", map[string]any{
@@ -346,47 +307,76 @@ func (op *Operation) KernelRemove(ctx context.Context, input inputs.KernelInput)
 			},
 		}
 	}
-	items := make([]errs.OperationResult, 0)
-	// Enrich kernels with VM and snapshot references.
-	op.Enr.EnrichKernel(ctx, kernels, "vm", "snapshots")
-	for _, kernel := range kernels {
-		if !input.Force && (len(kernel.VMs) > 0 || len(kernel.Snapshots) > 0) {
-			var refs []string
-			if len(kernel.VMs) > 0 {
-				refs = append(refs, fmt.Sprintf("%d VM(s)", len(kernel.VMs)))
-			}
-			if len(kernel.Snapshots) > 0 {
-				refs = append(refs, fmt.Sprintf("%d snapshot(s)", len(kernel.Snapshots)))
-			}
+	items := make([]errs.OperationResult, 0, len(kernels))
+	for _, item := range kernels {
+		if err := op.loadKernelRemovalReferences(ctx, item); err != nil {
 			items = append(items, errs.OperationResult{
-				Status:    "error",
-				Code:      "kernel.in_use",
-				Message:   fmt.Sprintf("Kernel '%s' is in use by %s", kernel.Name, strings.Join(refs, ", ")),
-				Exception: fmt.Errorf("kernel in use by %s", strings.Join(refs, ", ")),
+				Status: "error", Code: string(errs.CodeDatabaseError), Message: err.Error(), Exception: err, Item: item,
 			})
 			continue
 		}
-		if _, err := op.Services.Kernel.Remove(ctx, kernel, input.Force); err != nil {
-			items = append(items, errs.OperationResult{
-				Status:    "error",
-				Code:      "kernel.remove_failed",
-				Message:   fmt.Sprintf("Failed to remove kernel %s: %v", kernel.Name, err),
-				Exception: err,
-				Item:      kernel,
-			})
-			continue
-		}
-		op.AuditLog.LogOperation("kernel.remove", map[string]any{
-			"id": kernel.ID, "name": kernel.Name, "type": kernel.Type,
-		}, "")
-		items = append(items, errs.OperationResult{
-			Status:  "success",
-			Code:    "kernel.removed",
-			Message: fmt.Sprintf("Removed kernel %s", kernel.Name),
-			Item:    kernel,
-		})
+		items = append(items, op.removeKernel(ctx, item, input.Force))
 	}
 	return &errs.BatchResult{Items: items}
+}
+
+func (op *Operation) loadKernelRemovalReferences(ctx context.Context, item *model.KernelItem) error {
+	vms, err := op.Repos.VM.FindByKernelID(ctx, item.ID)
+	if err != nil {
+		return errs.WrapMsg(
+			errs.CodeDatabaseError,
+			fmt.Sprintf("Failed to read VM references for kernel %s: %v", item.Name, err),
+			err,
+			errs.WithEntity(item.ID),
+		)
+	}
+	snapshots, err := op.Repos.Snapshot.FindByKernelID(ctx, item.ID)
+	if err != nil {
+		return errs.WrapMsg(
+			errs.CodeDatabaseError,
+			fmt.Sprintf("Failed to read snapshot references for kernel %s: %v", item.Name, err),
+			err,
+			errs.WithEntity(item.ID),
+		)
+	}
+	item.VMs, item.Snapshots = vms, snapshots
+	return nil
+}
+
+func (op *Operation) removeKernel(ctx context.Context, item *model.KernelItem, force bool) errs.OperationResult {
+	if !force && (len(item.VMs) > 0 || len(item.Snapshots) > 0) {
+		var refs []string
+		if len(item.VMs) > 0 {
+			refs = append(refs, fmt.Sprintf("%d VM(s)", len(item.VMs)))
+		}
+		if len(item.Snapshots) > 0 {
+			refs = append(refs, fmt.Sprintf("%d snapshot(s)", len(item.Snapshots)))
+		}
+		return errs.OperationResult{
+			Status:    "error",
+			Code:      "kernel.in_use",
+			Message:   fmt.Sprintf("Kernel '%s' is in use by %s", item.Name, strings.Join(refs, ", ")),
+			Exception: fmt.Errorf("kernel in use by %s", strings.Join(refs, ", ")),
+		}
+	}
+	if _, err := op.Services.Kernel.Remove(ctx, item, force); err != nil {
+		return errs.OperationResult{
+			Status:    "error",
+			Code:      "kernel.remove_failed",
+			Message:   fmt.Sprintf("Failed to remove kernel %s: %v", item.Name, err),
+			Exception: err,
+			Item:      item,
+		}
+	}
+	op.AuditLog.LogOperation("kernel.remove", map[string]any{
+		"id": item.ID, "name": item.Name, "type": item.Type,
+	}, "")
+	return errs.OperationResult{
+		Status:  "success",
+		Code:    "kernel.removed",
+		Message: fmt.Sprintf("Removed kernel %s", item.Name),
+		Item:    item,
+	}
 }
 
 // KernelList returns locally cached or remote kernel listing.

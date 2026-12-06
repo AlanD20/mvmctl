@@ -3,10 +3,11 @@ package inputs
 import (
 	"context"
 	"fmt"
+	"strings"
+
 	"mvmctl/internal/core/kernel"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
-	"strings"
 )
 
 // KernelInput is the raw input for identifying existing kernels.
@@ -22,6 +23,9 @@ func (i *KernelInput) Validate() error {
 		return fmt.Errorf("at least one kernel identifier is required")
 	}
 	for _, ident := range i.Identifiers {
+		if strings.TrimSpace(ident) == "" {
+			return errs.New(errs.CodeValidationFailed, "kernel identifier must not be blank")
+		}
 		if len(ident) > 64 {
 			return fmt.Errorf("kernel identifier too long: %q exceeds maximum length of 64 characters", ident)
 		}
@@ -36,7 +40,7 @@ func (i *KernelInput) Resolve(ctx context.Context, repo kernel.Repository) ([]*m
 	if err := i.Validate(); err != nil {
 		return nil, err
 	}
-	resolver := kernel.NewResolver(repo, nil)
+	resolver := kernel.NewResolver(repo)
 	result := resolver.ResolveMany(ctx, i.Identifiers, i.IncludeDeleted)
 	if len(result.Items) == 0 {
 		return nil, errs.NotFound(errs.CodeKernelNotFound, "No kernels found matching identifiers")

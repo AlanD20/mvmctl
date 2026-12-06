@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -71,7 +70,6 @@ func NewImageCmd(imageAPI api.ImageAPI, configAPI api.ConfigAPI) *cobra.Command 
 
 func newImageListCmd(imageAPI api.ImageAPI, configAPI api.ConfigAPI) *cobra.Command {
 	var (
-		jsonOutput bool
 		remote     bool
 		noCache    bool
 		typeFilter string
@@ -81,6 +79,7 @@ func newImageListCmd(imageAPI api.ImageAPI, configAPI api.ConfigAPI) *cobra.Comm
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
+		Args:    cobra.NoArgs,
 		Short:   "List cached images (or available remote images with --remote).",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if remote {
@@ -89,19 +88,18 @@ func newImageListCmd(imageAPI api.ImageAPI, configAPI api.ConfigAPI) *cobra.Comm
 				if err != nil {
 					return err
 				}
-				printRemoteImages(versions, jsonOutput)
+				printRemoteImages(versions, common.StructuredOutput())
 			} else {
 				images, _, err := imageAPI.ImageListAll(cmd.Context(), false, "", false, nil)
 				if err != nil {
 					return err
 				}
-				printLocalImages(images, jsonOutput, longOutput, cmd.Context(), configAPI)
+				printLocalImages(images, common.StructuredOutput(), longOutput, cmd.Context(), configAPI)
 			}
 			return nil
 		},
 	}
 
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output as JSON")
 	cmd.Flags().BoolVarP(&remote, "remote", "r", false, "Show available remote images")
 	cmd.Flags().BoolVar(&noCache, "no-cache", false, "Skip cached version listing and fetch live from upstream")
 	cmd.Flags().StringVar(&typeFilter, "type", "", "Filter by image type (e.g. ubuntu, alpine)")
@@ -111,12 +109,7 @@ func newImageListCmd(imageAPI api.ImageAPI, configAPI api.ConfigAPI) *cobra.Comm
 }
 
 func printRemoteImages(versions []model.VersionInfo, jsonOutput bool) {
-	if jsonOutput {
-		if versions == nil {
-			versions = []model.VersionInfo{}
-		}
-		b, _ := json.MarshalIndent(versions, "", "  ")
-		fmt.Println(string(b))
+	if common.RecordListResult(versions) {
 		return
 	}
 
@@ -136,12 +129,7 @@ func printLocalImages(
 	ctx context.Context,
 	configAPI api.ConfigAPI,
 ) {
-	if jsonOutput {
-		if images == nil {
-			images = []*model.ImageItem{}
-		}
-		b, _ := json.MarshalIndent(images, "", "  ")
-		fmt.Println(string(b))
+	if common.RecordListResult(images) {
 		return
 	}
 
@@ -163,15 +151,21 @@ func newImagePullCmd(imageAPI api.ImageAPI) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "pull [selector]",
-		Short: "Download an image by its ID. Run 'mvm image ls -r' to list available image IDs.",
-		Long: `Download an image by its ID. Run 'mvm image ls -r' to list available image IDs.
+		Use:   "pull [TYPE[:VERSION]]",
+		Short: "Download an image by type and optional version.",
+		Long: `Download an image with TYPE[:VERSION] or --type TYPE [--version VERSION].
+Use 'mvm image ls -r' to list available images.
 
-The selector can be a type (e.g. "ubuntu") or type:version (e.g. "ubuntu:24.04").`,
-		Args:              cobra.ExactArgs(1),
+Examples:
+  mvm image pull ubuntu:24.04
+  mvm image pull ubuntu --version 24.04`,
+		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: completeRemoteImageIDs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			selector := args[0]
+			effectiveType, effectiveVersion, err := parsePullSelector(cmd, args, imageType, version)
+			if err != nil {
+				return err
+			}
 
 			var disabledDetectors []string
 			if disableDetector != "" {
@@ -181,23 +175,6 @@ The selector can be a type (e.g. "ubuntu") or type:version (e.g. "ubuntu:24.04")
 						disabledDetectors = append(disabledDetectors, s)
 					}
 				}
-			}
-
-			// If --type is not explicitly set, parse selector for type:version
-			typeFlag := cmd.Flags().Lookup("type")
-			typeExplicitlySet := typeFlag != nil && typeFlag.Changed
-
-			effectiveType := imageType
-			effectiveVersion := version
-
-			if !typeExplicitlySet && strings.Contains(selector, ":") {
-				parts := strings.SplitN(selector, ":", 2)
-				effectiveType = parts[0]
-				if len(parts) > 1 {
-					effectiveVersion = parts[1]
-				}
-			} else if !typeExplicitlySet {
-				effectiveType = selector
 			}
 
 			input := inputs.ImagePullInput{
@@ -217,6 +194,7 @@ The selector can be a type (e.g. "ubuntu") or type:version (e.g. "ubuntu:24.04")
 					prog.UpdateText(e.Message)
 				}
 			})
+			common.RecordResult(img)
 			prog.Stop()
 			if err != nil {
 				var ni *errs.NeedsInteraction
@@ -229,7 +207,7 @@ The selector can be a type (e.g. "ubuntu") or type:version (e.g. "ubuntu:24.04")
 
 			common.Cli.Success(fmt.Sprintf("Pulled: %s (ID: %s)", img.Name, common.Cli.FormatID(img.ID)))
 			if setDefault {
-				common.Cli.Success(fmt.Sprintf("Default image set to: %s", selector))
+				common.Cli.Success(fmt.Sprintf("Default image set to: %s", img.Name))
 			}
 
 			return nil
@@ -255,7 +233,7 @@ func newImageRemoveCmd(imageAPI api.ImageAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:     "rm [selectors...]",
+		Use:     "rm <selector>...",
 		Aliases: []string{"remove", "delete", "del"},
 		Short:   "Remove cached images by selector.",
 		Long: `Remove cached images by selector.
@@ -271,6 +249,9 @@ Examples:
 				inputs.ImageInput{Identifiers: args, IncludeDeleted: true},
 				force,
 			)
+			if common.StructuredOutput() {
+				return common.RecordBatch(result)
+			}
 			for _, r := range result.Items {
 				itemID := "unknown"
 				if r.Item != nil {
@@ -279,7 +260,14 @@ Examples:
 					}
 				}
 				if r.IsOK() {
-					common.Cli.Success(fmt.Sprintf("Removed: %s", itemID))
+					if r.Code == "image.export_removed" {
+						common.Cli.Success(r.Message)
+					} else {
+						common.Cli.Success(fmt.Sprintf("Removed: %s", itemID))
+					}
+					for _, warning := range r.Warnings {
+						common.Cli.Warning(warning)
+					}
 				} else if r.Message != "" {
 					common.Cli.Error(r.Message)
 				} else {
@@ -290,7 +278,8 @@ Examples:
 		},
 	}
 
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Remove even if referenced by VMs")
+	cmd.Flags().
+		BoolVarP(&force, "force", "f", false, "Remove even if referenced by VMs; exact full ID also cancels an unrecorded image export")
 
 	return cmd
 }
@@ -298,10 +287,9 @@ Examples:
 // --- inspect ---
 
 func newImageInspectCmd(imageAPI api.ImageAPI) *cobra.Command {
-	var jsonOutput bool
 
 	cmd := &cobra.Command{
-		Use:   "inspect [selector]",
+		Use:   "inspect <selector>",
 		Short: "Show detailed information about an image.",
 		Long: `Show detailed information about an image.
 
@@ -322,9 +310,7 @@ Examples:
 				return fmt.Errorf("image not found: %s", prefix)
 			}
 
-			if jsonOutput {
-				b, _ := json.MarshalIndent(info, "", "  ")
-				fmt.Println(string(b))
+			if common.RecordResult(info) {
 				return nil
 			}
 
@@ -337,8 +323,6 @@ Examples:
 		},
 	}
 
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output as JSON")
-
 	return cmd
 }
 
@@ -346,7 +330,7 @@ Examples:
 
 func newImageDefaultCmd(imageAPI api.ImageAPI) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:               "default [selector]",
+		Use:               "default <selector>",
 		Short:             "Set the default image for VM creation.",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeImageIDs,
@@ -375,12 +359,14 @@ func newImageImportCmd(imageAPI api.ImageAPI) *cobra.Command {
 		skipOptimization bool
 		disableDetector  string
 		version          string
+		resumeID         string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "import [name] [path|vm-selector]",
-		Short: "Import a local image file (qcow2, raw, tar-rootfs). The first argument is a display name.",
-		Long: `Import a local image file. The first argument is a display name, the second is the file path.
+		Use:   "import <name[:version]> <path|vm-selector>",
+		Short: "Import a local image file or a VM root filesystem.",
+		Long: `Import an image from a local file (qcow2, raw, tar-rootfs) or a VM.
+The first argument sets the display name and optionally its version.
 
 Examples:
   mvm image import my-image /path/to/image.qcow2
@@ -397,11 +383,12 @@ Examples:
 			name := args[0]
 			source := args[1]
 
-			// Support name:version selector (--version overrides)
+			// Parse name:version even when --version supplies the effective version.
 			effectiveVersion := version
-			if !cmd.Flags().Changed("version") && strings.Contains(name, ":") {
-				idx := strings.LastIndex(name, ":")
-				effectiveVersion = name[idx+1:]
+			if idx := strings.LastIndex(name, ":"); idx >= 0 {
+				if !cmd.Flags().Changed("version") {
+					effectiveVersion = name[idx+1:]
+				}
 				name = name[:idx]
 			}
 
@@ -425,6 +412,7 @@ Examples:
 				SkipOptimization:  skipOptimization,
 				SetDefault:        setDefault,
 				Force:             force,
+				ResumeID:          resumeID,
 			}
 
 			prog := common.NewProgress()
@@ -434,6 +422,7 @@ Examples:
 					prog.UpdateText(e.Message)
 				}
 			})
+			common.RecordResult(img)
 			prog.Stop()
 			if err != nil {
 				return err
@@ -461,6 +450,7 @@ Examples:
 	cmd.Flags().
 		StringVar(&disableDetector, "disable-detector", "", "Comma-separated detectors to disable: type,label,size,filesystem,all")
 	cmd.Flags().StringVar(&version, "version", "", "Set image version (overrides name:ver format)")
+	cmd.Flags().StringVar(&resumeID, "resume", "", "Resume retained local-image optimization by full image ID")
 
 	return cmd
 }
@@ -490,7 +480,12 @@ Examples:
 
   # Warm all cached images:
   mvm image warm --all`,
-		Args:              cobra.MaximumNArgs(1),
+		Args: func(cmd *cobra.Command, args []string) error {
+			if warmAll && len(args) > 0 {
+				return fmt.Errorf("--all cannot be used with an image selector")
+			}
+			return cobra.MaximumNArgs(1)(cmd, args)
+		},
 		ValidArgsFunction: completeImageIDs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			imageID := ""
@@ -521,6 +516,9 @@ Examples:
 			prog.Stop()
 			if warmErr != nil {
 				return warmErr
+			}
+			if common.RecordResult(paths) {
+				return nil
 			}
 
 			displayName := imageID

@@ -8,6 +8,7 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 )
 
@@ -33,12 +34,12 @@ func (r *sqliteRepo) FindByPrefix(
 	prefix string,
 	includeDeleted ...bool,
 ) ([]*model.ImageItem, error) {
-	query := `SELECT * FROM images WHERE id LIKE ?`
+	query := `SELECT * FROM images WHERE id LIKE ? ESCAPE '!'`
 	if len(includeDeleted) == 0 || !includeDeleted[0] {
 		query += ` AND deleted_at IS NULL`
 	}
 	var items []*model.ImageItem
-	return items, r.db.SelectContext(ctx, &items, query, prefix+"%")
+	return items, r.db.SelectContext(ctx, &items, query, db.LikePrefix(prefix))
 }
 
 func (r *sqliteRepo) GetByType(ctx context.Context, imgType string) (*model.ImageItem, error) {
@@ -95,7 +96,34 @@ func (r *sqliteRepo) ListAll(ctx context.Context) ([]*model.ImageItem, error) {
 }
 
 func (r *sqliteRepo) Upsert(ctx context.Context, img *model.ImageItem) error {
-	_, err := r.db.ExecContext(ctx,
+	return saveImage(ctx, r.db, img)
+}
+
+func (r *sqliteRepo) SaveImported(ctx context.Context, img *model.ImageItem) (bool, error) {
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback() // Commit closes the transaction; rollback protects every early return.
+	var count int
+	if err := tx.GetContext(ctx, &count, `SELECT COUNT(*) FROM images WHERE id = ?`, img.ID); err != nil {
+		return false, err
+	}
+	if err := saveImage(ctx, tx, img); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return count == 0, nil
+}
+
+func (r *sqliteRepo) SavePulled(ctx context.Context, img *model.ImageItem) (bool, error) {
+	return r.SaveImported(ctx, img)
+}
+
+func saveImage(ctx context.Context, db sqlx.ExtContext, img *model.ImageItem) error {
+	_, err := db.ExecContext(ctx,
 		`INSERT INTO images (
 			id, type, version, name, distro, arch, path, fs_type, fs_uuid,
 			compressed_size, original_size, compression_ratio,
