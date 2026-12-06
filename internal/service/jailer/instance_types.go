@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	instanceRecordSchemaVersion = uint32(6)
+	instanceRecordSchemaVersion = uint32(7)
 	maxInstanceRecordBytes      = 16 * 1024
 )
 
@@ -32,6 +32,14 @@ const (
 	instanceLifecycleActive    instanceLifecycle = "active"
 	instanceLifecycleCleaning  instanceLifecycle = "cleaning"
 	instanceLifecycleCleaned   instanceLifecycle = "cleaned"
+)
+
+type instanceRetirement string
+
+const (
+	instanceRetirementNone     instanceRetirement = "none"
+	instanceRetirementPending  instanceRetirement = "pending"
+	instanceRetirementComplete instanceRetirement = "complete"
 )
 
 type instanceRelayKind string
@@ -159,6 +167,7 @@ type instanceRecord struct {
 	vmID              string
 	networkPlacement  model.VMNetworkPlacement
 	lifecycle         instanceLifecycle
+	retirement        instanceRetirement
 	launchGeneration  uint64
 	cleanupGeneration uint64
 	launch            *instanceLaunchRecord
@@ -196,12 +205,8 @@ func registerLaunchingInstanceRecord(
 		if existing.vmID != intent.vmID {
 			return instanceRecord{}, instanceValidationError("launching VM identity does not match existing authority")
 		}
-		if existing.lifecycle != instanceLifecycleCleaned {
-			return instanceRecord{}, errs.AlreadyExists(
-				errs.CodeVMAlreadyExists,
-				"vm already has live privileged authority",
-				errs.WithEntity(intent.vmID),
-			)
+		if err := existing.requireRelaunchable(); err != nil {
+			return instanceRecord{}, err
 		}
 		if existing.networkPlacement != intent.networkPlacement {
 			return instanceRecord{}, instanceValidationError("launch network placement differs from cleaned authority")
@@ -230,6 +235,7 @@ func registerLaunchingInstanceRecord(
 		vmID:              intent.vmID,
 		networkPlacement:  intent.networkPlacement,
 		lifecycle:         instanceLifecycleLaunching,
+		retirement:        instanceRetirementNone,
 		launchGeneration:  launchGeneration,
 		cleanupGeneration: cleanupGeneration,
 		launch:            launch,
@@ -238,6 +244,27 @@ func registerLaunchingInstanceRecord(
 		return instanceRecord{}, err
 	}
 	return record, nil
+}
+
+func (record instanceRecord) requireRelaunchable() error {
+	if err := record.requireNotRetiring(); err != nil {
+		return err
+	}
+	if record.lifecycle != instanceLifecycleCleaned {
+		return errs.AlreadyExists(
+			errs.CodeVMAlreadyExists,
+			"vm already has live privileged authority",
+			errs.WithEntity(record.vmID),
+		)
+	}
+	return nil
+}
+
+func (record instanceRecord) requireNotRetiring() error {
+	if record.retirement != instanceRetirementNone {
+		return instanceStateError(record.vmID, "vm identity is pending removal or retired")
+	}
+	return nil
 }
 
 func activateInstanceRecord(
@@ -373,6 +400,19 @@ func validateInstanceRecord(record instanceRecord) error {
 	}
 	if record.launchGeneration == 0 {
 		return instanceAtomicError("instance authority launch generation is invalid", nil)
+	}
+	switch record.retirement {
+	case instanceRetirementNone:
+	case instanceRetirementPending:
+		if record.lifecycle != instanceLifecycleCleaning && record.lifecycle != instanceLifecycleCleaned {
+			return instanceAtomicError("pending instance retirement requires cleaning or cleaned authority", nil)
+		}
+	case instanceRetirementComplete:
+		if record.lifecycle != instanceLifecycleCleaned {
+			return instanceAtomicError("completed instance retirement requires cleaned authority", nil)
+		}
+	default:
+		return instanceAtomicError("instance retirement phase is invalid", nil)
 	}
 	switch record.lifecycle {
 	case instanceLifecycleLaunching:

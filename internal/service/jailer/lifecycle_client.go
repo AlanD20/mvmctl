@@ -38,10 +38,10 @@ func (client *VMLifecycleClient) Cleanup(ctx context.Context, request VMCleanupR
 }
 
 // Remove also invalidates persistent root-owned endpoint reservations and traffic grants.
-func (client *VMLifecycleClient) Remove(ctx context.Context, request VMCleanupRequest) (VMCleanupResult, error) {
+func (client *VMLifecycleClient) Remove(ctx context.Context, request VMRemoveRequest) (VMCleanupResult, error) {
 	if err := request.Validate(); err != nil {
 		return VMCleanupResult{}, err
 	}
 	return exchangeTrustedRelease(ctx, client.transport, VMRemoveAction, request, nil, 0,
-		func(result VMCleanupResult) error { return result.Validate(request) })
+		func(result VMCleanupResult) error { return result.Validate(VMCleanupRequest{VMID: request.VMID}) })
 }

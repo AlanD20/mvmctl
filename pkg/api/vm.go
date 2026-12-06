@@ -622,7 +622,7 @@ func (op *Operation) vmBuilderCleanup(ctx context.Context, builder *VMCreateBuil
 	}
 	if builder.wasCreated("launch_attempted") {
 		if _, err := jailer.NewVMLifecycleClient().
-			Remove(ctx, jailer.VMCleanupRequest{VMID: builder.vmID}); err != nil {
+			Remove(ctx, jailer.VMRemoveRequest{VMID: builder.vmID, Force: true}); err != nil {
 			return fmt.Errorf("remove partial VM authority: %w", err)
 		}
 	}
@@ -688,17 +688,10 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 	repo := op.Repos.VM
 	for _, vmLocal := range vms {
 		vmDir := infra.GetVMDirByID(vmLocal.ID)
-		if err := vm.NewController(vmLocal, repo).Stop(ctx, input.Force); err != nil {
-			results = append(results, errs.OperationResult{
-				Status: "error", Code: "vm.remove_failed",
-				Item: vmLocal, Message: fmt.Sprintf("stop before remove '%s': %v", vmLocal.Name, err), Exception: err,
-			})
-			continue
-		}
 		// Root removes the exact process set and persistent endpoint authority before
 		// any caller-owned record or artifact can disappear.
 		if _, err := jailer.NewVMLifecycleClient().Remove(
-			ctx, jailer.VMCleanupRequest{VMID: vmLocal.ID},
+			ctx, jailer.VMRemoveRequest{VMID: vmLocal.ID, Force: input.Force},
 		); err != nil {
 			results = append(results, errs.OperationResult{
 				Status: "error", Code: string(errs.CodeVMCgroupCleanupFailed),
@@ -706,6 +699,14 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 			})
 			continue
 		}
+		if err := repo.UpdateStatus(ctx, vmLocal.ID, model.VMStatusStopped); err != nil {
+			results = append(results, errs.OperationResult{
+				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
+				Message: fmt.Sprintf("record stopped state for '%s': %v", vmLocal.Name, err), Exception: err,
+			})
+			continue
+		}
+		vmLocal.Status = model.VMStatusStopped
 		if err := op.Repos.Lease.ReleaseByVM(ctx, vmLocal.ID); err != nil {
 			results = append(results, errs.OperationResult{
 				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,

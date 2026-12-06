@@ -54,7 +54,7 @@ func handleVMStop(ctx context.Context, endpoint controlEndpoint, caller callerId
 	return deliverOperationSuccess(ctx, endpoint, jailer.VMStopAction, result, deps)
 }
 
-// handleVMCleanup decodes the shared identity body for the three closed cleanup actions.
+// handleVMCleanup decodes the shared identity body for the two closed cleanup actions.
 // The action is supplied only by the authenticated receiver's fixed dispatch switch.
 func handleVMCleanup(
 	ctx context.Context,
@@ -64,7 +64,7 @@ func handleVMCleanup(
 	deps controlDeps,
 ) error {
 	switch action {
-	case jailer.VMAbortAction, jailer.VMCleanupAction, jailer.VMRemoveAction:
+	case jailer.VMAbortAction, jailer.VMCleanupAction:
 	default:
 		return deliverOperationError(ctx, endpoint, action,
 			errs.New(errs.CodeInternal, "unsupported VM cleanup action"), deps)
@@ -88,13 +88,35 @@ func handleVMCleanup(
 		result, err = server.Abort(ctx, caller.uid, caller.gid, request.Body)
 	case jailer.VMCleanupAction:
 		result, err = server.Cleanup(ctx, caller.uid, caller.gid, request.Body)
-	case jailer.VMRemoveAction:
-		result, err = server.Remove(ctx, caller.uid, caller.gid, request.Body)
 	}
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
 	if err := result.Validate(request.Body); err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	return deliverOperationSuccess(ctx, endpoint, action, result, deps)
+}
+
+func handleVMRemove(ctx context.Context, endpoint controlEndpoint, caller callerIdentity, deps controlDeps) error {
+	action := jailer.VMRemoveAction
+	deadline := boundedReadDeadline(ctx, deps.now(), requestHeaderReadTimeout)
+	reader := newRequestReader(ctx, int(endpoint.Fd()), deadline, deps)
+	request, err := privilegedwire.DecodeRequest[jailer.VMRemoveRequest](ctx, reader, action, 0)
+	if err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	if err := request.Body.Validate(); err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	if err := requireRequestEOF(ctx, reader); err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	result, err := jailer.NewVMLifecycleServer().Remove(ctx, caller.uid, caller.gid, request.Body)
+	if err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	if err := result.Validate(jailer.VMCleanupRequest{VMID: request.Body.VMID}); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
 	return deliverOperationSuccess(ctx, endpoint, action, result, deps)

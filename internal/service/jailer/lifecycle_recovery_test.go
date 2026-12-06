@@ -27,9 +27,16 @@ func TestVMRootfsExportRootCleanedLifecycleRetriesFailedRetirement(t *testing.T)
 	require.NoError(t, err)
 	progress.ParentDevice, progress.ParentInode = parent.Device, parent.Inode
 	require.NoError(t, journal.write(t.Context(), progress))
-	record := instanceRecord{schemaVersion: instanceRecordSchemaVersion, ownerUID: dirs.uid, vmID: testVMID,
-		networkPlacement: model.VMNetworkPlacementManaged, lifecycle: instanceLifecycleCleaned,
-		launchGeneration: progress.Generation, cleanupGeneration: progress.Generation}
+	record := instanceRecord{
+		schemaVersion:     instanceRecordSchemaVersion,
+		retirement:        instanceRetirementNone,
+		ownerUID:          dirs.uid,
+		vmID:              testVMID,
+		networkPlacement:  model.VMNetworkPlacementManaged,
+		lifecycle:         instanceLifecycleCleaned,
+		launchGeneration:  progress.Generation,
+		cleanupGeneration: progress.Generation,
+	}
 	authority := newInstanceAuthorityWithPolicy(dirs.deps, dirs.policy, newTestInstanceAuthorityTree())
 	roots, err := openInstanceAuthorityRoots(t.Context(), authority.deps, authority.policy, authority.authorityTree)
 	require.NoError(t, err)

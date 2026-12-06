@@ -31,7 +31,7 @@ func TestInstanceAuthorityDurableRootConstant(t *testing.T) {
 	assert.Equal(t, "/var/lib/mvmctl/instances", infra.JailerInstanceRoot)
 }
 
-func TestInstanceRecordCodecRoundTripsEverySchemaSixShape(t *testing.T) {
+func TestInstanceRecordCodecRoundTripsEverySchemaSevenShape(t *testing.T) {
 	t.Parallel()
 
 	launching := testLaunchingInstanceRecord()
@@ -109,14 +109,14 @@ func TestInstanceRecordCodecOmitsWrongLifecycleObjects(t *testing.T) {
 
 // Rationale: the durable root is attacker-controlled input after host storage tampering. Each malformed case pins one
 // strict-schema boundary and must fail closed as an internal atomic-authority error rather than being defaulted.
-func TestDecodeInstanceRecordRejectsMalformedSchemaSix(t *testing.T) {
+func TestDecodeInstanceRecordRejectsMalformedSchemaSeven(t *testing.T) {
 	t.Parallel()
 
 	valid, err := encodeInstanceRecord(testActiveInstanceRecord(true))
 	require.NoError(t, err)
 	validText := string(valid)
-	validLaunching := schemaSixCanonicalJSON()["launching"]
-	validCleaned := schemaSixCanonicalJSON()["cleaned"]
+	validLaunching := schemaSevenCanonicalJSON()["launching"]
+	validCleaned := schemaSevenCanonicalJSON()["cleaned"]
 	launchOffset := strings.LastIndex(validLaunching, `,"launch":`)
 	require.Positive(t, launchOffset)
 	activeOffset := strings.LastIndex(validText, `,"active":`)
@@ -132,7 +132,7 @@ func TestDecodeInstanceRecordRejectsMalformedSchemaSix(t *testing.T) {
 		1,
 	)
 	cleanedWithActive := validCleaned[:len(validCleaned)-1] + validText[activeOffset:]
-	oldSchemaFour := strings.Replace(validText, `"schema_version":6`, `"schema_version":4`, 1)
+	oldSchemaFour := strings.Replace(validText, `"schema_version":7`, `"schema_version":4`, 1)
 	oldSchemaFour = strings.Replace(oldSchemaFour, `"network_placement":"managed",`, "", 1)
 	activeRelayAbsentWithIdentity := strings.Replace(
 		validText,
@@ -184,13 +184,16 @@ func TestDecodeInstanceRecordRejectsMalformedSchemaSix(t *testing.T) {
 			`"relay":{"kind":"present","pid":4343}`,
 			1,
 		),
-		"old_schema_one":          strings.Replace(validText, `"schema_version":6`, `"schema_version":1`, 1),
-		"old_schema_two":          strings.Replace(validText, `"schema_version":6`, `"schema_version":2`, 1),
-		"old_schema_three":        strings.Replace(validText, `"schema_version":6`, `"schema_version":3`, 1),
+		"old_schema_one":          strings.Replace(validText, `"schema_version":7`, `"schema_version":1`, 1),
+		"old_schema_two":          strings.Replace(validText, `"schema_version":7`, `"schema_version":2`, 1),
+		"old_schema_three":        strings.Replace(validText, `"schema_version":7`, `"schema_version":3`, 1),
 		"old_schema_four":         oldSchemaFour,
-		"old_cleaned_schema_four": strings.Replace(validCleaned, `"schema_version":6`, `"schema_version":4`, 1),
-		"old_schema_five":         strings.Replace(validText, `"schema_version":6`, `"schema_version":5`, 1),
-		"unknown_schema":          strings.Replace(validText, `"schema_version":6`, `"schema_version":7`, 1),
+		"old_cleaned_schema_four": strings.Replace(validCleaned, `"schema_version":7`, `"schema_version":4`, 1),
+		"old_schema_five":         strings.Replace(validText, `"schema_version":7`, `"schema_version":5`, 1),
+		"old_schema_six":          strings.Replace(validText, `"schema_version":7`, `"schema_version":6`, 1),
+		"unknown_schema":          strings.Replace(validText, `"schema_version":7`, `"schema_version":8`, 1),
+		"missing_retirement":      strings.Replace(validText, `"retirement":"none",`, "", 1),
+		"active_pending_removal":  strings.Replace(validText, `"retirement":"none"`, `"retirement":"pending"`, 1),
 		"owner_uid_string":        strings.Replace(validText, `"owner_uid":1000`, `"owner_uid":"1000"`, 1),
 		"owner_uid_negative":      strings.Replace(validText, `"owner_uid":1000`, `"owner_uid":-1`, 1),
 		"owner_uid_fractional":    strings.Replace(validText, `"owner_uid":1000`, `"owner_uid":1000.5`, 1),
@@ -624,6 +627,7 @@ func TestInstanceRelaunchRejectsExhaustedGeneration(t *testing.T) {
 		vmID:              testVMID,
 		networkPlacement:  model.VMNetworkPlacementManaged,
 		lifecycle:         instanceLifecycleCleaned,
+		retirement:        instanceRetirementNone,
 		launchGeneration:  math.MaxUint64,
 		cleanupGeneration: math.MaxUint64,
 	}

@@ -18,6 +18,7 @@ type instanceRecordWire struct {
 	VMID              string                   `json:"vm_id"`
 	NetworkPlacement  model.VMNetworkPlacement `json:"network_placement"`
 	Lifecycle         instanceLifecycle        `json:"lifecycle"`
+	Retirement        instanceRetirement       `json:"retirement"`
 	LaunchGeneration  uint64                   `json:"launch_generation"`
 	CleanupGeneration uint64                   `json:"cleanup_generation"`
 	Launch            *instanceLaunchWire      `json:"launch,omitempty"`
@@ -338,6 +339,7 @@ func instanceRecordJSONFields(wire instanceRecordWire) map[string]instanceJSONFi
 		"vm_id",
 		"network_placement",
 		"lifecycle",
+		"retirement",
 		"launch_generation",
 		"cleanup_generation",
 	)
@@ -500,6 +502,7 @@ func instanceRecordToWire(record instanceRecord) instanceRecordWire {
 		VMID:              record.vmID,
 		NetworkPlacement:  record.networkPlacement,
 		Lifecycle:         record.lifecycle,
+		Retirement:        record.retirement,
 		LaunchGeneration:  record.launchGeneration,
 		CleanupGeneration: record.cleanupGeneration,
 	}
@@ -629,6 +632,7 @@ func instanceRecordFromWire(wire instanceRecordWire) (instanceRecord, error) {
 		vmID:              wire.VMID,
 		networkPlacement:  wire.NetworkPlacement,
 		lifecycle:         wire.Lifecycle,
+		retirement:        wire.Retirement,
 		launchGeneration:  wire.LaunchGeneration,
 		cleanupGeneration: wire.CleanupGeneration,
 	}

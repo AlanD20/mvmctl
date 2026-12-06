@@ -321,15 +321,11 @@ func (prepared *preparedRelease) registerLaunching(
 		if err := authorizeInstanceRecord(caller, *existing); err != nil {
 			return nil, err
 		}
-		if err := requireVMRootfsExportIdle(ctx, directories, *existing); err != nil {
+		if err := existing.requireRelaunchable(); err != nil {
 			return nil, err
 		}
-		if existing.lifecycle != instanceLifecycleCleaned {
-			return nil, errs.AlreadyExists(
-				errs.CodeVMAlreadyExists,
-				"vm already has live privileged authority",
-				errs.WithEntity(intent.vmID),
-			)
+		if err := requireVMRootfsExportIdle(ctx, directories, *existing); err != nil {
+			return nil, err
 		}
 	}
 	execution, err := vmLock.prepareExecutionIdentity(ctx, caller, intent.vmID)

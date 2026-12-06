@@ -402,8 +402,10 @@ func dispatch(
 		return dispatchHandled, handleVMAPIBroker(ctx, endpoint, caller, request.action, deps.control)
 	case jailer.HostVsockOpenAction:
 		return dispatchHandled, handleHostVsockOpen(ctx, endpoint, caller, deps.control)
-	case jailer.VMAbortAction, jailer.VMCleanupAction, jailer.VMRemoveAction:
+	case jailer.VMAbortAction, jailer.VMCleanupAction:
 		return dispatchHandled, handleVMCleanup(ctx, endpoint, caller, request.action, deps.control)
+	case jailer.VMRemoveAction:
+		return dispatchHandled, handleVMRemove(ctx, endpoint, caller, deps.control)
 	case network.NetworkTrafficPolicyApplyAction:
 		return dispatchHandled, handleApplyNetworkTrafficPolicy(ctx, endpoint, caller, deps.control)
 	case network.VMTrafficPolicyApplyAction:

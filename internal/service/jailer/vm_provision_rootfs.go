@@ -93,6 +93,9 @@ func AcquireVMProvisionRootfs(
 		if err := authorizeInstanceRecord(caller, record); err != nil {
 			return nil, err
 		}
+		if err := record.requireNotRetiring(); err != nil {
+			return nil, err
+		}
 		if record.lifecycle != instanceLifecycleCleaned {
 			return nil, instanceStateError(vmID, "provisioning requires a cleaned, inactive VM")
 		}
