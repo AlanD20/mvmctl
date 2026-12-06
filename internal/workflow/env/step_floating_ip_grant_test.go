@@ -69,7 +69,9 @@ floating_ip_grant:
 	}
 	require.ErrorIs(t, Apply(ctx, op, path, nil, nil), lost)
 	require.Len(t, grants, 2)
-	stateDir := infra.GetWorkflowsStateDirByID(ResolveWorkflowID(path))
+	wfID, err := ResolveWorkflowID(path)
+	require.NoError(t, err)
+	stateDir := infra.GetWorkflowsStateDirByID(wfID)
 	before, err := workflow.ReadWorkflowState(stateDir)
 	require.NoError(t, err)
 	require.Len(t, before.Resources, 1)

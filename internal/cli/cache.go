@@ -419,6 +419,7 @@ Examples:
   mvm cache clean                # Clean all cache (with confirmation)
   mvm cache clean --dry-run      # Preview what would be removed
   mvm cache clean --force        # Clean without confirmation`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if dryRun {
 				common.Cli.Info("[DRY RUN] The following would be removed:")

@@ -228,3 +228,20 @@ func TestNewHostCleanCmd(t *testing.T) {
 		assert.False(t, cleaned, "clean must not run when VM state is unknown")
 	})
 }
+
+func TestHostCleanRejectsStrayOperand(t *testing.T) {
+	mock := &testutil.MockHostAPI{
+		HostGetRunningVMsFunc: func(context.Context) ([]*model.VMItem, error) {
+			t.Error("host clean preflight ran with a stray operand")
+			return nil, nil
+		},
+		HostCleanFunc: func(context.Context) ([]string, error) {
+			t.Error("host clean ran with a stray operand")
+			return nil, nil
+		},
+	}
+	cmd := cli.NewHostCmd(mock)
+	cmd.SilenceErrors, cmd.SilenceUsage = true, true
+	cmd.SetArgs([]string{"clean", "one-resource", "--force"})
+	assert.ErrorContains(t, cmd.Execute(), `unknown command "one-resource"`)
+}

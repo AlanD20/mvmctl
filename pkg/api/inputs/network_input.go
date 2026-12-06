@@ -3,10 +3,11 @@ package inputs
 import (
 	"context"
 	"fmt"
+	"strings"
+
 	"mvmctl/internal/core/network"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
-	"strings"
 )
 
 // NetworkInput is the raw input for identifying existing networks.
@@ -20,6 +21,11 @@ type NetworkInput struct {
 func (i *NetworkInput) Validate() error {
 	if len(i.Identifiers) == 0 {
 		return fmt.Errorf("at least one network identifier is required")
+	}
+	for _, identifier := range i.Identifiers {
+		if strings.TrimSpace(identifier) == "" {
+			return errs.New(errs.CodeValidationFailed, "network identifier must not be blank")
+		}
 	}
 	return nil
 }
@@ -37,7 +43,8 @@ func (i *NetworkInput) Resolve(ctx context.Context, repo network.Repository) ([]
 		return nil, errs.New(errs.CodeNetworkNotFound, err.Error())
 	}
 	if len(result.Items) == 0 {
-		return nil, errs.NotFound(errs.CodeNetworkNotFound, "No networks found matching identifiers")
+		return nil, errs.NotFound(errs.CodeNetworkNotFound,
+			fmt.Sprintf("no networks found matching identifiers: %s", strings.Join(result.Errors, "; ")))
 	}
 	if len(result.Errors) > 0 {
 		return result.Items, fmt.Errorf("partial resolve failures: %s", strings.Join(result.Errors, "; "))

@@ -174,16 +174,12 @@ func newNetworkRemoveCmd(networkAPI api.NetworkAPI) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "rm [selectors...]",
+		Use:               "rm <selector> [selectors...]",
 		Aliases:           []string{"remove", "delete", "del"},
-		Short:             "Remove one or more networks by name.",
-		Args:              cobra.ArbitraryArgs,
+		Short:             "Remove one or more networks by name or ID.",
+		Args:              cobra.MinimumNArgs(1),
 		ValidArgsFunction: completeNetworkNames,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 {
-				return fmt.Errorf("usage error")
-			}
-
 			err := networkAPI.NetworkRemove(
 				cmd.Context(),
 				inputs.NetworkInput{Identifiers: args, IncludeDeleted: true},
