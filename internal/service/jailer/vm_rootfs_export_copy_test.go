@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,6 +68,12 @@ func TestVMRootfsExportCopyPreservesSparseBytesExtentAndDescriptorOffsets(t *tes
 	require.NoError(t, err, "fixture filesystem must support the sparse-copy contract")
 	_, err = source.Seek(37, io.SeekStart)
 	require.NoError(t, err)
+	// Both separated data extents fall within the first destination accounting block.
+	fs := unix.Statfs_t{Frsize: 16 << 20, Bavail: 1}
+	assert.NoError(t, requireVMRootfsExportBlocks(t.Context(), int(source.Fd()), length, false, fs))
+	assert.ErrorIs(t, requireVMRootfsExportBlocks(t.Context(), int(source.Fd()), length, true, fs), unix.ENOSPC)
+	fs.Bavail = 0
+	assert.ErrorIs(t, requireVMRootfsExportBlocks(t.Context(), int(source.Fd()), length, false, fs), unix.ENOSPC)
 	target, err := os.Create(filepath.Join(directory, "target"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, target.Close()) })
@@ -142,6 +149,39 @@ func TestVMRootfsExportCopyRefusesWrongExtentAndCancellationBeforeMutation(t *te
 	}
 }
 
+func TestVMRootfsExportCapacityRoundsUpWithoutMultiplyingAvailableBlocks(t *testing.T) {
+	tests := map[string]struct {
+		length uint64
+		fs     unix.Statfs_t
+		err    error
+	}{
+		"one_byte_over": {
+			length: 4097,
+			fs:     unix.Statfs_t{Bsize: 65536, Frsize: 4096, Bavail: 1, Bfree: 16},
+			err:    unix.ENOSPC,
+		},
+		"exact_blocks": {
+			length: 4096,
+			fs:     unix.Statfs_t{Bsize: 4096, Bavail: 1},
+		},
+		"large_statfs_capacity": {
+			length: math.MaxInt64,
+			fs:     unix.Statfs_t{Frsize: 4096, Bavail: 1 << 52},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := requireVMRootfsExportBlocks(t.Context(), -1, test.length, true, test.fs)
+			if test.err != nil {
+				assert.ErrorIs(t, err, test.err)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+	assert.ErrorIs(t, admitVMRootfsExportSpace(t.Context(), -1, -1, 4096, true), unix.EBADF)
+}
+
 // The real root namespace is confined by the existing instance-authority policy.
 func newVMRootfsExportOutputFixture(t *testing.T) (*instanceUIDDirectories, *vmRootfsExportOutput, string) {
 	t.Helper()
@@ -160,6 +200,21 @@ func newVMRootfsExportOutputFixture(t *testing.T) (*instanceUIDDirectories, *vmR
 
 func exportFixtureServer(dirs *instanceUIDDirectories) *VMRootfsExportServer {
 	return &VMRootfsExportServer{instances: newInstanceAuthorityWithPolicy(dirs.deps, dirs.policy, nil)}
+}
+
+func TestVMRootfsExportRootConcurrentAllocationIsBusyUntilCandidateRetirement(t *testing.T) {
+	dirs, output, _ := newVMRootfsExportOutputFixture(t)
+	other := rootfsExportTestProgress("Stopped", "prepared")
+	other.ImageID = strings.Repeat("d", 64)
+	_, err := prepareVMRootfsExportOutput(t.Context(), dirs, other)
+	require.ErrorIs(t, err, unix.EWOULDBLOCK)
+
+	require.NoError(t, output.discard(t.Context()))
+	require.NoError(t, output.close(t.Context()))
+	retry, err := prepareVMRootfsExportOutput(t.Context(), dirs, other)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, retry.close(t.Context())) }()
+	assert.NoError(t, retry.discard(t.Context()))
 }
 
 func TestVMRootfsExportRootSentinelPrecedesNamedBytesAndSurvivesReceiverDeath(t *testing.T) {

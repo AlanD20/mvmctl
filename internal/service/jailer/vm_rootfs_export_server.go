@@ -132,6 +132,14 @@ func (server *VMRootfsExportServer) Export(
 		return VMRootfsExportResult{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, output.close(context.WithoutCancel(ctx))) }()
+	// An admission failure owns only the prepared copy. No new source progress
+	// or control mutation has been sent, and prior recovery has already run.
+	err = admitVMRootfsExportSpace(ctx, backing.fd, output.fd, source.Rootfs.bytes, originalState == "Running")
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmRootfsExportRecoveryTimeout)
+		defer cancel()
+		return VMRootfsExportResult{}, errors.Join(err, output.discard(cleanup))
+	}
 	var parent unix.Stat_t
 	if err := unix.Fstat(output.entry.directory, &parent); err != nil {
 		return VMRootfsExportResult{}, err
