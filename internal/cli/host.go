@@ -169,6 +169,7 @@ func newHostCleanCmd(hostAPI api.HostAPI) *cobra.Command {
 Sysctl settings, sudoers, and the '%s' group will NOT be affected.`,
 			infra.MVMUnixGroup,
 		),
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := abortIfVMsRunning(cmd.Context(), hostAPI); err != nil {
 				return err

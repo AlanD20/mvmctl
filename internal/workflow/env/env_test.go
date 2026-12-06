@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -590,37 +589,35 @@ func TestBareStepName_NoPrefix(t *testing.T) {
 
 // Rationale: ResolveWorkflowID must hash file paths containing "/" into a 16-hex-char ID.
 func TestResolveWorkflowID_HashesFilePath(t *testing.T) {
-	id := envpkg.ResolveWorkflowID("/tmp/my-spec.yaml")
+	id, err := envpkg.ResolveWorkflowID("/tmp/my-spec.yaml")
+	require.NoError(t, err)
 	assert.Len(t, id, 16, "expected 16-char hex ID from file path")
 }
 
 // Rationale: ResolveWorkflowID must return a raw ID unchanged when no matching
 // directory exists (no prefix match possible).
 func TestResolveWorkflowID_ReturnsUnknownIDAsIs(t *testing.T) {
-	id := envpkg.ResolveWorkflowID("nonexistent")
+	id, err := envpkg.ResolveWorkflowID("nonexistent")
+	require.NoError(t, err)
 	assert.Equal(t, "nonexistent", id)
 }
 
-// Rationale: ResolveWorkflowID must find a workflow directory by prefix when
-// a matching state directory exists.
 func TestResolveWorkflowID_PrefixMatch(t *testing.T) {
-	// Create a workflow state directory with a full 16-char ID
-	fullID := "ec7299aabbccddee"
+	const fullID = "ec7299aabbccddee"
 	stateDir := infra.GetWorkflowsStateDirByID(fullID)
-	// Clean up any pre-existing workflow state dirs that prefix match
-	statesDir := infra.GetWorkflowsStateDir()
-	if entries, err := os.ReadDir(statesDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() && strings.HasPrefix(e.Name(), "ec72") {
-				os.RemoveAll(filepath.Join(statesDir, e.Name()))
-			}
-		}
-	}
-	require.NoError(t, os.MkdirAll(stateDir, 0755))
-	t.Cleanup(func() { os.RemoveAll(stateDir) })
+	require.NoError(t, os.Mkdir(stateDir, 0755))
+	t.Cleanup(func() { _ = os.Remove(stateDir) })
 
-	// Prefix "ec72" should resolve to the full ID
-	id := envpkg.ResolveWorkflowID("ec72")
+	id, err := envpkg.ResolveWorkflowID("ec72")
+	require.NoError(t, err)
+	assert.Equal(t, fullID, id)
+
+	longerStateDir := infra.GetWorkflowsStateDirByID(fullID + "8")
+	require.NoError(t, os.Mkdir(longerStateDir, 0755))
+	t.Cleanup(func() { _ = os.Remove(longerStateDir) })
+
+	id, err = envpkg.ResolveWorkflowID(fullID)
+	require.NoError(t, err)
 	assert.Equal(t, fullID, id)
 }
 

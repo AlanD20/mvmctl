@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -133,6 +134,35 @@ func TestDestroy_Success(t *testing.T) {
 
 	_, statErr := os.Stat(stateDir)
 	assert.True(t, os.IsNotExist(statErr), "state dir should be removed after destroy")
+}
+
+func TestDestroyRejectsBlankAndAmbiguousSelectors(t *testing.T) {
+	replaceAndRestoreEntry(t, "test", noopDestroyFactory("test"))
+
+	resources := []model.AppliedResource{{Name: "test:my-resource", Type: "test"}}
+	first := writeDestroyState(t, "destroy-selector-a", resources)
+	second := writeDestroyState(t, "destroy-selector-b", resources)
+	link := filepath.Join(filepath.Dir(first), "destroy-linked")
+	require.NoError(t, os.Symlink(first, link))
+	t.Cleanup(func() { _ = os.Remove(link) })
+
+	cases := map[string]struct {
+		selector string
+		wantErr  string
+	}{
+		"empty":      {selector: "", wantErr: "workflow identifier or spec path is required"},
+		"whitespace": {selector: " \t", wantErr: "workflow identifier or spec path is required"},
+		"ambiguous":  {selector: "destroy-selector-", wantErr: `workflow ID "destroy-selector-" is ambiguous`},
+		"symlink":    {selector: "destroy-linked", wantErr: `workflow state "destroy-linked" is not a directory`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := Destroy(context.Background(), nil, tc.selector, nil)
+			assert.DirExists(t, first)
+			assert.DirExists(t, second)
+			assert.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }
 
 // Rationale: A saved state with multiple independent resources must destroy all
