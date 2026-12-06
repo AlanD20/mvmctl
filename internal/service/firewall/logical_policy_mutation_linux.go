@@ -139,6 +139,12 @@ func loadLogicalPolicyMutation(
 		}
 	case generationRecordCommitted:
 		if record.committed == generationRecordIdentityFromCompiled(target) {
+			// With the same projection on both sides, the journal is the commit boundary for logical intent.
+			if record.committed == generationRecordIdentityFromCompiled(before) {
+				if err := store.sealIntent(ctx, raw, evidence); err != nil {
+					return nil, err
+				}
+			}
 			break
 		}
 		if record.committed != generationRecordIdentityFromCompiled(before) {
