@@ -148,11 +148,11 @@ func (op *Operation) CachePruneMisc(ctx context.Context, dryRun bool) (map[strin
 	if cache != nil {
 		defer cache.Close()
 	}
-	return op.cachePruneMisc(ctx, dryRun, cache)
+	return op.cachePruneMisc(ctx, dryRun, cache, true)
 }
 
 func (op *Operation) cachePruneMisc(
-	ctx context.Context, dryRun bool, cache *authorityfs.CacheCleanup,
+	ctx context.Context, dryRun bool, cache *authorityfs.CacheCleanup, pruneWarmPool bool,
 ) (map[string]any, error) {
 	staleProvisionCleaned, err := op.Services.Cache.CleanStaleProvisionMounts(ctx, dryRun)
 	if err != nil {
@@ -161,18 +161,22 @@ func (op *Operation) cachePruneMisc(
 	var serviceBinariesCleaned, appliancePruned bool
 	if cache != nil {
 		serviceBinariesCleaned, appliancePruned, err = cache.PruneArtifacts(ctx, dryRun)
-		if err != nil {
-			return nil, errs.Wrap(errs.CodeCacheCleanFailed, err)
-		}
 	}
-	warmPruned := op.Services.Cache.PruneWarmImages(ctx, dryRun)
-	return map[string]any{
+	var warmPruned bool
+	if err == nil && pruneWarmPool {
+		warmPruned, err = op.Services.Cache.PruneWarmImages(ctx, dryRun)
+	}
+	result := map[string]any{
 		"service_binaries":       serviceBinariesCleaned,
 		"appliance":              appliancePruned,
 		"warm_images":            warmPruned,
 		"guestfs_state":          false,
 		"stale_provision_mounts": staleProvisionCleaned,
-	}, nil
+	}
+	if err != nil {
+		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
+	}
+	return result, nil
 }
 
 // CachePruneAll performs complete cache prune across all resource types.
@@ -266,10 +270,11 @@ func (op *Operation) cachePruneAll(
 	if cache == nil {
 		miscMap, miscErr = op.CachePruneMisc(ctx, dryRun)
 	} else {
-		miscMap, miscErr = op.cachePruneMisc(ctx, dryRun, cache)
+		// Exact image retirement already cleaned the selected cache's warm files.
+		miscMap, miscErr = op.cachePruneMisc(ctx, dryRun, cache, persistent == nil)
 	}
 	collect("misc", nil, miscErr)
-	if miscErr == nil {
+	if miscMap != nil {
 		if infra.IsTrue(miscMap["appliance"]) {
 			prunedIDs = append(prunedIDs, "appliance")
 		}

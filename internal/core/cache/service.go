@@ -83,51 +83,6 @@ func (s *Service) ScanOrphanProcesses(ctx context.Context) []map[string]any {
 	return orphans
 }
 
-// PruneWarmImages removes warm images from the tmpfs ready pool.
-func (s *Service) PruneWarmImages(ctx context.Context, dryRun bool) bool {
-	warmDir, err := infra.GetWarmImagesDir(ctx)
-	if err != nil {
-		slog.Warn("cannot inspect warm-image pool", "error", err)
-		return false
-	}
-	if _, err := os.Stat(warmDir); os.IsNotExist(err) {
-		return false
-	}
-
-	entries, err := os.ReadDir(warmDir)
-	if err != nil {
-		return false
-	}
-
-	if len(entries) == 0 {
-		return false
-	}
-
-	if dryRun {
-		return true
-	}
-
-	removed := 0
-	for _, entry := range entries {
-		fullPath := filepath.Join(warmDir, entry.Name())
-		var rmErr error
-		if entry.IsDir() {
-			rmErr = os.RemoveAll(fullPath)
-		} else {
-			rmErr = os.Remove(fullPath)
-		}
-		if rmErr != nil {
-			slog.Warn("Failed to remove from warm cache", "entry", entry.Name(), "error", rmErr)
-		} else {
-			removed++
-			slog.Debug("Removed from warm cache", "entry", entry.Name())
-		}
-	}
-
-	slog.Info("Pruned warm cache", "removed", removed, "total", len(entries))
-	return true
-}
-
 // CleanStaleProvisionMounts refuses legacy mount state without attempting adoption or path-based unmount.
 // Typed LoopMount operations retain private mount namespaces and do not create these legacy directories.
 func (s *Service) CleanStaleProvisionMounts(ctx context.Context, dryRun bool) (bool, error) {
