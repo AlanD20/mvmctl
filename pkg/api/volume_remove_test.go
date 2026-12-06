@@ -166,7 +166,8 @@ func TestVolumeRemoveFencesAttachmentBeforeUncertainReceiverStarts(t *testing.T)
 	completed.PID, completed.Status, completed.VolumeIDs = 1234, model.VMStatusPaused, db.StringSlice{vol.ID}
 	clone := *vol
 	clone.VMID, clone.Status = &completed.ID, model.VolumeStatusAttached
-	require.Error(t, peer.Repos.VM.RecordSnapshotRestore(ctx, &completed, []model.VolumeItem{clone}))
+	require.Error(t, peer.Repos.VM.RecordSnapshotRestore(ctx, &completed, []model.VolumeItem{clone},
+		func(context.Context) error { return nil }))
 	current, err := peer.Repos.VM.Get(ctx, stagedRestore.ID)
 	require.NoError(t, err)
 	require.NotNil(t, current)

@@ -8,7 +8,7 @@ import (
 	"mvmctl/pkg/errs"
 )
 
-// The fixed dispatch switch supplies the action; the request contains only a canonical VM ID.
+// The fixed dispatch switch selects readiness for a receipt or a named owner control.
 func handleVMAPIBroker(
 	ctx context.Context,
 	endpoint controlEndpoint,
@@ -24,6 +24,24 @@ func handleVMAPIBroker(
 	}
 	deadline := boundedReadDeadline(ctx, deps.now(), requestHeaderReadTimeout)
 	reader := newRequestReader(ctx, int(endpoint.Fd()), deadline, deps)
+	server := jailer.NewVMAPIBrokerServer()
+	if action == jailer.VMAPIReadyAction {
+		request, err := privilegedwire.DecodeRequest[jailer.VMLaunchResult](ctx, reader, action, 0)
+		if err != nil {
+			return deliverOperationError(ctx, endpoint, action, err, deps)
+		}
+		if err := requireRequestEOF(ctx, reader); err != nil {
+			return deliverOperationError(ctx, endpoint, action, err, deps)
+		}
+		result, err := server.WaitReady(ctx, caller.uid, caller.gid, request.Body)
+		if err != nil {
+			return deliverOperationError(ctx, endpoint, action, err, deps)
+		}
+		if err := result.Validate(request.Body); err != nil {
+			return deliverOperationError(ctx, endpoint, action, err, deps)
+		}
+		return deliverOperationSuccess(ctx, endpoint, action, result, deps)
+	}
 	request, err := privilegedwire.DecodeRequest[jailer.VMAPIRequest](ctx, reader, action, 0)
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
@@ -33,17 +51,6 @@ func handleVMAPIBroker(
 	}
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
-	}
-	server := jailer.NewVMAPIBrokerServer()
-	if action == jailer.VMAPIReadyAction {
-		result, err := server.WaitReady(ctx, caller.uid, caller.gid, request.Body)
-		if err != nil {
-			return deliverOperationError(ctx, endpoint, action, err, deps)
-		}
-		if err := result.Validate(request.Body); err != nil {
-			return deliverOperationError(ctx, endpoint, action, err, deps)
-		}
-		return deliverOperationSuccess(ctx, endpoint, action, result, deps)
 	}
 	var result jailer.VMAPIResult
 	switch action {

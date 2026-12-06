@@ -38,7 +38,7 @@ func (server *VMLifecycleServer) launch(
 	caller instanceCaller,
 	request VMLaunchRequest,
 	restore *preparedSnapshotRestore,
-) (_ VMLaunchResult, returnErr error) {
+) (result VMLaunchResult, returnErr error) {
 	spawnAttempted := false
 	defer func() {
 		if restore != nil && returnErr != nil && !spawnAttempted {
@@ -133,6 +133,12 @@ func (server *VMLifecycleServer) launch(
 		}
 		unregisteredReaped := false
 		if !committed {
+			// Capture the failed generation before its lease is consumed by cleanup.
+			if active != nil {
+				result = launchReceipt(active.state.record)
+			} else if launching != nil {
+				result = launchReceipt(launching.state.record)
+			}
 			var cleanup *cleanupLease
 			var cleanupErr error
 			if active != nil {
@@ -330,13 +336,7 @@ func (server *VMLifecycleServer) launch(
 			return VMLaunchResult{}, err
 		}
 	}
-	record := active.state.record
-	result := VMLaunchResult{
-		VMID:             record.vmID,
-		LaunchGeneration: record.launchGeneration,
-		PID:              record.launch.process.pid,
-		StartTimeTicks:   record.launch.process.startTimeTicks,
-	}
+	result = launchReceipt(active.state.record)
 	// A detach attempt never falls back to destructive rollback: close-only partial
 	// completion is recovered from the durable active identity on the next operation.
 	committed = true
@@ -346,13 +346,16 @@ func (server *VMLifecycleServer) launch(
 	return result, nil
 }
 
-// Abort uses the same owner-bound recovered cleanup transaction as Stop.
+// Abort cleans only the admitted generation, even if another launch has since become current.
 func (server *VMLifecycleServer) Abort(
 	ctx context.Context,
 	ownerUID, ownerGID uint32,
-	request VMCleanupRequest,
+	request VMLaunchResult,
 ) (VMCleanupResult, error) {
-	return server.Cleanup(ctx, ownerUID, ownerGID, request)
+	if err := request.validateVM(request.VMID); err != nil {
+		return VMCleanupResult{}, err
+	}
+	return server.cleanup(ctx, instanceCaller{uid: ownerUID, gid: ownerGID}, request.VMID, &request)
 }
 
 // Cleanup is idempotent for an existing cleaned authority record and never signals a numeric PID.
@@ -364,11 +367,13 @@ func (server *VMLifecycleServer) Cleanup(
 	if err := request.Validate(); err != nil {
 		return VMCleanupResult{}, err
 	}
-	cleanup, err := server.instances.beginLifecycleCleanup(
-		ctx,
-		instanceCaller{uid: ownerUID, gid: ownerGID},
-		request.VMID,
-	)
+	return server.cleanup(ctx, instanceCaller{uid: ownerUID, gid: ownerGID}, request.VMID, nil)
+}
+
+func (server *VMLifecycleServer) cleanup(
+	ctx context.Context, caller instanceCaller, vmID string, launch *VMLaunchResult,
+) (VMCleanupResult, error) {
+	cleanup, err := server.instances.beginLifecycleCleanup(ctx, caller, vmID, launch)
 	if err != nil {
 		return VMCleanupResult{}, err
 	}
@@ -377,7 +382,7 @@ func (server *VMLifecycleServer) Cleanup(
 			return VMCleanupResult{}, err
 		}
 	}
-	return VMCleanupResult{VMID: request.VMID, Cleaned: true}, nil
+	return VMCleanupResult{VMID: vmID, Cleaned: true}, nil
 }
 
 func finishLifecycleCleanup(ctx context.Context, cleanup *cleanupLease, recoverTopology bool) error {
@@ -422,6 +427,11 @@ func (server *VMLifecycleServer) Remove(
 			locked.Release(context.WithoutCancel(ctx)),
 		)
 	}()
+	if request.Launch != nil {
+		if err := requireLaunchReceipt(locked.record, *request.Launch); err != nil {
+			return VMCleanupResult{}, err
+		}
+	}
 	generation := locked.record.launchGeneration
 	if err := locked.beginRetirement(ctx, caller); err != nil {
 		return VMCleanupResult{}, err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -266,7 +267,7 @@ func TestRepositoryRecordLaunchPreservesCurrentVolumesAndCannotRecreateVM(t *tes
 	staleLaunch := *item
 	staleLaunch.VolumeIDs = []string{"removed"}
 	staleLaunch.Status, staleLaunch.PID = model.VMStatusRunning, 1234
-	require.NoError(t, repo.RecordLaunch(ctx, &staleLaunch))
+	require.NoError(t, repo.RecordLaunch(ctx, &staleLaunch, acceptLaunchProjection))
 	current, err := repo.Get(ctx, item.ID)
 	require.NoError(t, err)
 	require.NotNil(t, current)
@@ -275,8 +276,40 @@ func TestRepositoryRecordLaunchPreservesCurrentVolumesAndCannotRecreateVM(t *tes
 	assert.Equal(t, 1234, current.PID)
 
 	require.NoError(t, repo.Delete(ctx, item.ID))
-	require.Error(t, repo.RecordLaunch(ctx, &staleLaunch))
+	require.Error(t, repo.RecordLaunch(ctx, &staleLaunch, acceptLaunchProjection))
 	current, err = repo.Get(ctx, item.ID)
 	require.NoError(t, err)
 	assert.Nil(t, current)
+}
+
+func acceptLaunchProjection(context.Context) error { return nil }
+
+func TestDelayedLaunchProjectionPreservesReplacement(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	repo := vm.NewRepository(database)
+	firstStart := int64(11)
+	first := &model.VMItem{ID: "vm", Name: "vm", NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID: "image", KernelID: "kernel", BinaryID: "binary", PID: 1234,
+		ProcessStartTime: &firstStart, Status: model.VMStatusRunning}
+	require.NoError(t, repo.CreateLaunched(ctx, first, acceptLaunchProjection))
+	require.NoError(t, repo.UpdateStatus(ctx, first.ID, model.VMStatusStopped))
+
+	replacementStart := int64(22)
+	replacement := *first
+	replacement.PID, replacement.ProcessStartTime = 2345, &replacementStart
+	require.NoError(t, repo.RecordLaunch(ctx, &replacement, acceptLaunchProjection))
+	staleReceipt := errors.New("the launch receipt has been replaced at root")
+	require.ErrorIs(t, repo.RecordLaunch(ctx, first, func(ctx context.Context) error {
+		return staleReceipt
+	}), staleReceipt)
+
+	current, err := repo.Get(ctx, replacement.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, replacement.Status, current.Status)
+	assert.Equal(t, replacement.PID, current.PID)
+	assert.Equal(t, replacement.ProcessStartTime, current.ProcessStartTime)
 }

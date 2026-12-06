@@ -340,7 +340,7 @@ func (server *VMSnapshotServer) Restore(
 	ctx context.Context,
 	ownerUID, ownerGID uint32,
 	request VMSnapshotRestoreRequest,
-) (_ model.SnapshotRestoreResult, returnErr error) {
+) (result model.SnapshotRestoreResult, returnErr error) {
 	if err := request.Validate(); err != nil {
 		return model.SnapshotRestoreResult{}, err
 	}
@@ -368,9 +368,9 @@ func (server *VMSnapshotServer) Restore(
 	}()
 	launch, err := NewVMLifecycleServer().launchSnapshot(ctx, caller, prepared.launchRequest(request.CacheRoot), prepared)
 	if err != nil {
-		return model.SnapshotRestoreResult{}, err
+		return model.SnapshotRestoreResult{}, WithLaunchFailureReceipt(err, launch)
 	}
-	result := model.SnapshotRestoreResult{VMID: launch.VMID, PID: launch.PID, StartTimeTicks: launch.StartTimeTicks,
+	result = model.SnapshotRestoreResult{VMID: launch.VMID, PID: launch.PID, StartTimeTicks: launch.StartTimeTicks,
 		LaunchGeneration: launch.LaunchGeneration, Configuration: prepared.metadata.projection(!request.Resume),
 		Volumes: make([]model.SnapshotRestoredVolume, 0, len(prepared.volumes))}
 	for _, volume := range prepared.volumes {

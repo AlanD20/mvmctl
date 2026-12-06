@@ -335,6 +335,10 @@ func (r *VMRepo) Upsert(_ context.Context, v *model.VMItem) error {
 }
 
 func (r *VMRepo) Create(ctx context.Context, v *model.VMItem) error {
+	return r.CreateLaunched(ctx, v, func(context.Context) error { return nil })
+}
+
+func (r *VMRepo) CreateLaunched(ctx context.Context, v *model.VMItem, verify func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -345,11 +349,14 @@ func (r *VMRepo) Create(ctx context.Context, v *model.VMItem) error {
 			return errs.AlreadyExists(errs.CodeVMAlreadyExists, v.Name)
 		}
 	}
+	if err := verify(ctx); err != nil {
+		return err
+	}
 	r.vms[v.ID] = v
 	return nil
 }
 
-func (r *VMRepo) RecordLaunch(ctx context.Context, v *model.VMItem) error {
+func (r *VMRepo) RecordLaunch(ctx context.Context, v *model.VMItem, verify func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -359,12 +366,17 @@ func (r *VMRepo) RecordLaunch(ctx context.Context, v *model.VMItem) error {
 	if current == nil {
 		return errs.NotFound(errs.CodeVMNotFound, v.ID)
 	}
+	if err := verify(ctx); err != nil {
+		return err
+	}
 	current.PID, current.ProcessStartTime, current.Status = v.PID, v.ProcessStartTime, v.Status
 	current.TapDevice, current.RelaySocketPath = v.TapDevice, v.RelaySocketPath
 	return nil
 }
 
-func (r *VMRepo) RecordSnapshotRestore(ctx context.Context, v *model.VMItem, clones []model.VolumeItem) error {
+func (r *VMRepo) RecordSnapshotRestore(
+	ctx context.Context, v *model.VMItem, clones []model.VolumeItem, verify func(context.Context) error,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -375,6 +387,9 @@ func (r *VMRepo) RecordSnapshotRestore(ctx context.Context, v *model.VMItem, clo
 	defer r.mu.Unlock()
 	if r.vms[v.ID] == nil {
 		return errs.NotFound(errs.CodeVMNotFound, v.ID)
+	}
+	if err := verify(ctx); err != nil {
+		return err
 	}
 	r.vms[v.ID] = v
 	return nil

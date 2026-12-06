@@ -25,16 +25,16 @@ type VMAPIRequest struct {
 // VMAPIReadyResult confirms that the protected socket accepted a connection
 // from the admitted Firecracker process. It does not assert guest readiness.
 type VMAPIReadyResult struct {
-	VMID  string `json:"vm_id"`
-	Ready bool   `json:"ready"`
+	Launch VMLaunchResult `json:"launch"`
+	Ready  bool           `json:"ready"`
 }
 
 // Validate rejects an unconfirmed or mismatched readiness observation.
-func (result VMAPIReadyResult) Validate(request VMAPIRequest) error {
-	if err := request.Validate(); err != nil {
+func (result VMAPIReadyResult) Validate(request VMLaunchResult) error {
+	if err := request.validateVM(request.VMID); err != nil {
 		return err
 	}
-	if result.VMID != request.VMID || !result.Ready {
+	if result.Launch != request || !result.Ready {
 		return instanceValidationError("VM API readiness returned an unconfirmed result")
 	}
 	return nil

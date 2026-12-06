@@ -22,29 +22,32 @@ func RuntimePath(ownerUID int, vmID, leaf string) string {
 
 // Spawn executes only the typed root lifecycle. The normal process never inherits
 // root descriptors, installs mounts, or treats a PID projection as signaling authority.
-func (s *FirecrackerSpawner) Spawn(ctx context.Context) (returnErr error) {
+func (s *FirecrackerSpawner) Spawn(ctx context.Context) (receipt jailersvc.VMLaunchResult, returnErr error) {
 	request, err := s.lifecycleRequest()
 	if err != nil {
-		return err
+		return jailersvc.VMLaunchResult{}, err
 	}
 	client := jailersvc.NewVMLifecycleClient()
-	result, err := client.Launch(ctx, request)
+	receipt, err = client.Launch(ctx, request)
 	if err != nil {
-		return err
+		return receipt, err
 	}
-	s.PID = &result.PID
-	start := int64(result.StartTimeTicks)
+	pid := receipt.PID
+	s.PID = &pid
+	start := int64(receipt.StartTimeTicks)
 	s.ProcessStartTime = &start
 	defer func() {
 		if returnErr != nil {
-			_, abortErr := client.Abort(context.WithoutCancel(ctx), jailersvc.VMCleanupRequest{VMID: s.vmID()})
+			_, abortErr := client.Abort(context.WithoutCancel(ctx), receipt)
 			returnErr = errors.Join(returnErr, abortErr)
 		}
 	}()
-	if _, err := jailersvc.NewVMAPIBrokerClient().WaitReady(ctx, jailersvc.VMAPIRequest{VMID: s.vmID()}); err != nil {
-		return errs.WrapMsg(errs.CodeFirecrackerSpawnError, "committed Firecracker API did not become ready", err)
+	if _, err := jailersvc.NewVMAPIBrokerClient().WaitReady(ctx, receipt); err != nil {
+		return receipt, jailersvc.WithLaunchFailureReceipt(
+			errs.WrapMsg(errs.CodeFirecrackerSpawnError, "committed Firecracker API did not become ready", err), receipt,
+		)
 	}
-	return nil
+	return receipt, nil
 }
 
 func (s *FirecrackerSpawner) lifecycleRequest() (jailersvc.VMLaunchRequest, error) {

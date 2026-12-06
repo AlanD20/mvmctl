@@ -47,9 +47,13 @@ type Repository interface {
 	// Mutations
 	Upsert(ctx context.Context, vm *model.VMItem) error
 	Create(ctx context.Context, vm *model.VMItem) error
-	RecordLaunch(ctx context.Context, vm *model.VMItem) error
+	// Launch projections verify the admitted receipt while holding the SQLite writer, before commit.
+	CreateLaunched(ctx context.Context, vm *model.VMItem, verify func(context.Context) error) error
+	RecordLaunch(ctx context.Context, vm *model.VMItem, verify func(context.Context) error) error
 	// RecordSnapshotRestore atomically publishes the exact staged VM and its new clone rows.
-	RecordSnapshotRestore(ctx context.Context, vm *model.VMItem, clones []model.VolumeItem) error
+	RecordSnapshotRestore(
+		ctx context.Context, vm *model.VMItem, clones []model.VolumeItem, verify func(context.Context) error,
+	) error
 	UpdateStatus(ctx context.Context, id string, status model.VMStatus) error
 	// UpdateRuntimeStatuses atomically projects a complete authoritative batch.
 	UpdateRuntimeStatuses(ctx context.Context, updates []model.VMRuntimeStatusUpdate) error

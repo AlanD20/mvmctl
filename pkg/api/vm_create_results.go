@@ -6,14 +6,16 @@ import (
 	"fmt"
 
 	"mvmctl/internal/lib/model"
+	"mvmctl/internal/service/jailer"
 	"mvmctl/pkg/errs"
 )
 
 type vmCreateResult struct {
-	idx  int
-	vmID string
-	vm   *model.VMItem
-	err  error
+	idx     int
+	vmID    string
+	vm      *model.VMItem
+	receipt jailer.VMLaunchResult
+	err     error
 }
 
 // These selectors describe attempted effects, not authority to remove resources.
@@ -35,6 +37,7 @@ type vmCreateCause struct {
 
 type vmCreateOutcome struct {
 	createdVMs []*model.VMItem
+	receipts   map[string]jailer.VMLaunchResult
 	failures   []vmCreateFailure
 	causes     []error
 	messages   []string
@@ -51,10 +54,11 @@ func collectVMCreateResults(
 			cancel()
 		}
 	}
-	outcome := vmCreateOutcome{}
+	outcome := vmCreateOutcome{receipts: make(map[string]jailer.VMLaunchResult)}
 	for idx, result := range ordered {
 		if result.err == nil {
 			outcome.createdVMs = append(outcome.createdVMs, result.vm)
+			outcome.receipts[result.vmID] = result.receipt
 			continue
 		}
 		outcome.failures = append(outcome.failures, vmCreateFailure{

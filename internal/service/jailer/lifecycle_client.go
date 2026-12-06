@@ -10,22 +10,26 @@ func NewVMLifecycleClient() *VMLifecycleClient {
 	return &VMLifecycleClient{transport: NewTrustedReleaseClient()}
 }
 
-// Launch returns only the display projection of a committed root-owned launch.
+// Launch returns the exact receipt when root confirms admission, including on failure.
 func (client *VMLifecycleClient) Launch(ctx context.Context, request VMLaunchRequest) (VMLaunchResult, error) {
 	if err := request.Validate(); err != nil {
 		return VMLaunchResult{}, err
 	}
-	return exchangeTrustedRelease(ctx, client.transport, VMLaunchAction, request, nil, 0,
+	result, err := exchangeTrustedRelease(ctx, client.transport, VMLaunchAction, request, nil, 0,
 		func(result VMLaunchResult) error { return result.Validate(request) })
+	if err != nil {
+		result = LaunchReceiptFromError(err, request.VMID)
+	}
+	return result, err
 }
 
 // Abort terminates only processes admitted from the exact root-owned instance authority.
-func (client *VMLifecycleClient) Abort(ctx context.Context, request VMCleanupRequest) (VMCleanupResult, error) {
-	if err := request.Validate(); err != nil {
+func (client *VMLifecycleClient) Abort(ctx context.Context, request VMLaunchResult) (VMCleanupResult, error) {
+	if err := request.validateVM(request.VMID); err != nil {
 		return VMCleanupResult{}, err
 	}
 	return exchangeTrustedRelease(ctx, client.transport, VMAbortAction, request, nil, 0,
-		func(result VMCleanupResult) error { return result.Validate(request) })
+		func(result VMCleanupResult) error { return result.Validate(VMCleanupRequest{VMID: request.VMID}) })
 }
 
 // Cleanup recovers and completes the fixed cleanup transaction for one owner-bound VM.

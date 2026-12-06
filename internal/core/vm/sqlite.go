@@ -316,11 +316,11 @@ const insertVM = `
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 func (r *sqliteRepo) Create(ctx context.Context, vm *model.VMItem) error {
-	return r.writeVM(ctx, insertVM, vm)
+	return writeVM(ctx, r.db, insertVM, vm)
 }
 
 func (r *sqliteRepo) Upsert(ctx context.Context, vm *model.VMItem) error {
-	return r.writeVM(ctx, insertVM+`
+	return writeVM(ctx, r.db, insertVM+`
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			status = excluded.status,
@@ -365,8 +365,8 @@ func (r *sqliteRepo) Upsert(ctx context.Context, vm *model.VMItem) error {
 	`, vm)
 }
 
-func (r *sqliteRepo) writeVM(ctx context.Context, query string, vm *model.VMItem) error {
-	_, err := r.db.ExecContext(ctx, query,
+func writeVM(ctx context.Context, writer sqlx.ExecerContext, query string, vm *model.VMItem) error {
+	_, err := writer.ExecContext(ctx, query,
 		vm.ID,
 		vm.Name,
 		vm.Status,
@@ -413,16 +413,54 @@ func (r *sqliteRepo) writeVM(ctx context.Context, query string, vm *model.VMItem
 	return err
 }
 
-func (r *sqliteRepo) RecordLaunch(ctx context.Context, vm *model.VMItem) error {
-	result, err := r.db.ExecContext(ctx, `UPDATE vm_instances SET pid = ?, process_start_time = ?, status = ?,
-		tap_device = ?, relay_socket_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-		vm.PID, vm.ProcessStartTime, vm.Status, vm.TapDevice, vm.RelaySocketPath, vm.ID)
-	return requireExistingVMUpdate(result, err, vm.ID)
+func (r *sqliteRepo) CreateLaunched(
+	ctx context.Context, vm *model.VMItem, verify func(context.Context) error,
+) error {
+	return r.writeLaunchProjection(ctx, verify, func(tx *sqlx.Tx) error {
+		return writeVM(ctx, tx, insertVM, vm)
+	})
+}
+
+func (r *sqliteRepo) RecordLaunch(
+	ctx context.Context, vm *model.VMItem, verify func(context.Context) error,
+) error {
+	return r.writeLaunchProjection(ctx, verify, func(tx *sqlx.Tx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE vm_instances SET pid = ?, process_start_time = ?, status = ?,
+			tap_device = ?, relay_socket_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+			vm.PID, vm.ProcessStartTime, vm.Status, vm.TapDevice, vm.RelaySocketPath, vm.ID)
+		return requireExistingVMUpdate(result, err, vm.ID)
+	})
+}
+
+func (r *sqliteRepo) writeLaunchProjection(
+	ctx context.Context, verify func(context.Context) error, write func(*sqlx.Tx) error,
+) (returnErr error) {
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "begin VM launch projection", err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			returnErr = errs.WrapMsg(errs.CodeDatabaseError, "roll back VM launch projection", errors.Join(returnErr, err))
+		}
+	}()
+	// The write acquires SQLite's writer before the root check. A later generation's
+	// publication cannot pass this transaction and then be overwritten by it.
+	if err := write(tx); err != nil {
+		return err
+	}
+	if err := verify(ctx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "commit VM launch projection", err)
+	}
+	return nil
 }
 
 func (r *sqliteRepo) RecordSnapshotRestore(
-	ctx context.Context, vm *model.VMItem, clones []model.VolumeItem,
-) (returnErr error) {
+	ctx context.Context, vm *model.VMItem, clones []model.VolumeItem, verify func(context.Context) error,
+) error {
 	if len(vm.VolumeIDs) != len(clones) {
 		return errs.New(errs.CodeDatabaseError, "restored VM volume list differs from the clone rows")
 	}
@@ -436,17 +474,12 @@ func (r *sqliteRepo) RecordSnapshotRestore(
 		}
 	}
 
-	tx, err := r.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return errs.WrapMsg(errs.CodeDatabaseError, "begin snapshot restore projection", err)
-	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-			returnErr = errs.WrapMsg(errs.CodeDatabaseError, "roll back snapshot restore projection",
-				errors.Join(returnErr, err))
-		}
-	}()
+	return r.writeLaunchProjection(ctx, verify, func(tx *sqlx.Tx) error {
+		return writeSnapshotRestore(ctx, tx, vm, clones)
+	})
+}
 
+func writeSnapshotRestore(ctx context.Context, tx *sqlx.Tx, vm *model.VMItem, clones []model.VolumeItem) error {
 	// Runtime observation may mark the staged VM running before this acknowledgment is projected.
 	// A PID, configured volume list, or terminal status means the staged row has already changed.
 	result, err := tx.ExecContext(ctx, `UPDATE vm_instances SET pid = ?, process_start_time = ?, status = ?,
@@ -479,9 +512,6 @@ func (r *sqliteRepo) RecordSnapshotRestore(
 		if count != 1 {
 			return errs.New(errs.CodeDatabaseError, "restored volume clone was not inserted", errs.WithEntity(clone.ID))
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return errs.WrapMsg(errs.CodeDatabaseError, "commit snapshot restore projection", err)
 	}
 	return nil
 }

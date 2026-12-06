@@ -304,8 +304,9 @@ func (op *Operation) SnapshotRestore(
 		}
 		// Preserve both local identity and root recovery evidence. A failed transport
 		// does not authorize deleting a VM that may already have consumed memory.
-		return []*model.VMItem{item}, errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
+		failure := errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
 			"restore outcome requires inspection of VM "+vmID, err)
+		return []*model.VMItem{item}, jailersvc.WithLaunchFailureReceipt(failure, jailersvc.LaunchReceiptFromError(err, vmID))
 	}
 	clones := make([]model.VolumeItem, 0, len(restored.Volumes))
 	for _, volume := range restored.Volumes {
@@ -323,10 +324,13 @@ func (op *Operation) SnapshotRestore(
 			UpdatedAt:  created,
 		})
 	}
-	if err := op.Repos.VM.RecordSnapshotRestore(ctx, &completed, clones); err != nil {
-		return []*model.VMItem{item}, errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
+	receipt := jailersvc.VMLaunchResult{VMID: restored.VMID, LaunchGeneration: restored.LaunchGeneration,
+		PID: restored.PID, StartTimeTicks: restored.StartTimeTicks}
+	if err := op.Repos.VM.RecordSnapshotRestore(ctx, &completed, clones, verifyVMLaunchProjection(receipt)); err != nil {
+		failure := errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
 			"snapshot restored at root. Local projection failed for VM "+vmID+". Inspect the VM before recovery", err,
 			errs.WithEntity(vmID), errs.WithDetails(map[string]any{"root_restored": true, "projection_failed": true}))
+		return []*model.VMItem{item}, jailersvc.WithLaunchFailureReceipt(failure, receipt)
 	}
 	op.AuditLog.LogOperation("snapshot.restore", map[string]any{"snapshot_id": snapshot.ID, "vm_id": vmID}, "")
 	return []*model.VMItem{&completed}, nil
