@@ -213,7 +213,7 @@ func newKeyRemoveCmd(keyAPI api.KeyAPI) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force removal even if key is in use")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Compatibility flag. VM dependencies still block removal.")
 	return cmd
 }
 

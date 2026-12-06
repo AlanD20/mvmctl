@@ -72,6 +72,7 @@ func newKeyOp(t *testing.T, keyRepo key.Repository) *api.Operation {
 			Key: keyRepo,
 			VM:  testutil.NewVMRepo(),
 		},
+		Services: api.Services{Key: key.NewService(keyRepo, t.TempDir())},
 		AuditLog: logging.NewAuditLog(t.Context()),
 	}
 }
@@ -577,4 +578,29 @@ func TestKeyStep_FromState_CorrectType(t *testing.T) {
 	assert.Equal(t, "key:restored-key", step.Name())
 	assert.Equal(t, "key", step.Type())
 	assert.IsType(t, &envpkg.KeyStep{}, step)
+}
+
+func TestKeyStepDestroyRetainsOwnedKeyReferencedByVM(t *testing.T) {
+	ctx := t.Context()
+	keyRepo := testutil.NewKeyRepo()
+	op := newKeyOp(t, keyRepo)
+	item := &model.SSHKeyItem{ID: "SHA256:owned-key", Name: "my-key"}
+	require.NoError(t, keyRepo.Upsert(ctx, item))
+	require.NoError(t, op.Repos.VM.Upsert(ctx, &model.VMItem{
+		ID: "dependent-id", Name: "dependent-vm", SSHKeys: []string{item.Name},
+	}))
+	step := newKeyStep(t, op)
+	writer, writes := recordingWriter()
+	saved := model.ResourceState{
+		Output: model.ResourceMap{"key_id": item.ID},
+		Meta:   model.ResourceMeta{WasCreated: true},
+	}
+
+	err := step.Destroy(ctx, saved, writer, noopProgress)
+	require.ErrorContains(t, err, "dependent-vm")
+	assert.Empty(t, *writes)
+	retained, err := keyRepo.GetByName(ctx, item.Name)
+	require.NoError(t, err)
+	require.NotNil(t, retained)
+	assert.Equal(t, "SHA256:owned-key", retained.ID)
 }
