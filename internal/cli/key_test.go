@@ -67,6 +67,19 @@ func TestNewKeyCmd(t *testing.T) {
 	})
 }
 
+func TestKeyDefaultRejectsSelectorsWithClear(t *testing.T) {
+	mock := &testutil.MockKeyAPI{
+		KeyClearDefaultsFunc: func(_ context.Context) error {
+			t.Error("key default must reject conflicting operands before clearing defaults")
+			return nil
+		},
+	}
+	cmd := cli.NewKeyCmd(mock, nil)
+	cmd.SetArgs([]string{"default", "my-key", "--clear"})
+
+	require.ErrorContains(t, cmd.Execute(), "--clear cannot be used with key selectors")
+}
+
 // --- key ls (via key ls) ---
 // Rationale: SSH key listing is how users see their registered keys.
 // A broken list command prevents users from selecting keys for VM SSH access.
