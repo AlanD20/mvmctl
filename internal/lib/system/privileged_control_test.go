@@ -8,10 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -496,6 +496,39 @@ func TestPrivilegedControlTransportKillsSameGroupSocketHolderAfterProcessExit(t 
 	policy := productionPrivilegedControlPolicy()
 	policy.postExitDrainTimeout = 50 * time.Millisecond
 	deps := privilegedControlHelperDeps(t, "test-socket-holder")
+	holder := exec.Command("/bin/sleep", "30")
+	holderExited := make(chan struct{})
+	var holderStartErr, holderWaitErr error
+	realStart := deps.start
+	deps.start = func(ctx context.Context, command *exec.Cmd) error {
+		if err := realStart(ctx, command); err != nil {
+			return err
+		}
+		// The leader waits for the request before exiting. Join its process group
+		// and inherit its socket while retaining the holder as our own child.
+		holder.Stdin = command.Stdin
+		holder.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: command.Process.Pid}
+		holderStartErr = holder.Start()
+		if holderStartErr != nil {
+			// The transport owns its successfully started leader even if holder setup fails.
+			return nil
+		}
+		go func() {
+			holderWaitErr = holder.Wait()
+			close(holderExited)
+		}()
+		t.Cleanup(func() {
+			if err := holder.Process.Kill(); !errors.Is(err, os.ErrProcessDone) {
+				assert.NoError(t, err)
+			}
+			select {
+			case <-holderExited:
+			case <-time.After(time.Second):
+				t.Error("socket holder did not exit after cleanup")
+			}
+		})
+		return nil
+	}
 	var killCount atomic.Int32
 	realKill := deps.killGroup
 	deps.killGroup = func(ctx context.Context, pid int) error {
@@ -503,18 +536,25 @@ func TestPrivilegedControlTransportKillsSameGroupSocketHolderAfterProcessExit(t 
 		return realKill(ctx, pid)
 	}
 
-	outcome := exchangePrivilegedControl(context.Background(), request, deps, policy)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	outcome := exchangePrivilegedControl(ctx, request, deps, policy)
 	require.True(t, outcome.ProcessStarted())
-	require.False(t, outcome.ResponseEOF())
-	require.True(t, strings.HasPrefix(string(outcome.Response()), "holder-pid:"))
-	holderPID, err := strconv.Atoi(strings.TrimPrefix(string(outcome.Response()), "holder-pid:"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = unix.Kill(holderPID, unix.SIGKILL) })
+	require.NoError(t, holderStartErr)
+	assert.False(t, outcome.ResponseEOF())
+	assert.Equal(t, "response:holder", string(outcome.Response()))
+	require.NotNil(t, outcome.Diagnostic())
+	assert.ErrorContains(t, outcome.Diagnostic().Err, "privileged response did not reach EOF after process exit")
 
 	assert.Equal(t, int32(1), killCount.Load())
-	assert.Eventually(t, func() bool {
-		return errors.Is(unix.Kill(holderPID, 0), unix.ESRCH)
-	}, time.Second, 10*time.Millisecond)
+	select {
+	case <-holderExited:
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, holderWaitErr, &exitErr)
+		assert.Equal(t, unix.SIGKILL, exitErr.Sys().(syscall.WaitStatus).Signal())
+	case <-time.After(time.Second):
+		t.Fatal("transport did not kill the socket holder")
+	}
 }
 
 func TestPrivilegedControlTransportPreservesEOFWhenReapDeadlineKillsProcess(t *testing.T) {
@@ -586,20 +626,26 @@ func TestPrivilegedControlTransportReturnsWhenInterruptedProcessCannotBeReaped(t
 	go func() {
 		returned <- exchangePrivilegedControl(context.Background(), request, deps, policy)
 	}()
+	deadline := time.NewTimer(250 * time.Millisecond)
+	defer deadline.Stop()
 	select {
 	case outcome := <-returned:
 		releaseWait()
-		assert.True(t, outcome.ProcessStarted())
+		require.True(t, outcome.ProcessStarted())
 		require.NotNil(t, outcome.Diagnostic())
-		assert.ErrorIs(t, outcome.Diagnostic(), killErr)
+		require.ErrorIs(t, outcome.Diagnostic(), killErr)
 		assert.ErrorContains(t, outcome.Diagnostic().Err, "did not exit after interruption")
 		assert.Equal(t, true, outcome.Diagnostic().Details["outcome_unknown"])
 		assert.Equal(t, int32(1), killCount.Load())
-	case <-time.After(250 * time.Millisecond):
+	case <-deadline.C:
 		releaseWait()
 		t.Fatal("privileged control transport remained blocked after failed process-group kill")
 	}
-	<-waitStarted
+	select {
+	case <-waitStarted:
+	case <-deadline.C:
+		t.Fatal("transport did not start the injected wait")
+	}
 }
 
 func TestQueuedPrivilegedControlResponseWinsAtCancellationBoundary(t *testing.T) {
@@ -831,13 +877,12 @@ func TestPrivilegedControlHelper(t *testing.T) {
 	case "test-cancel":
 		_, _ = io.ReadAll(os.Stdin)
 	case "test-socket-holder":
-		_, _ = io.ReadAll(os.Stdin)
-		holder := exec.Command("/bin/sleep", "30")
-		holder.Stdin = os.Stdin
-		if err := holder.Start(); err != nil {
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 			os.Exit(97)
 		}
-		_, _ = os.Stdin.WriteString("holder-pid:" + strconv.Itoa(holder.Process.Pid))
+		if _, err := os.Stdin.WriteString("response:holder"); err != nil {
+			os.Exit(97)
+		}
 		os.Exit(0)
 	case "test-response-reap":
 		_, _ = io.ReadAll(os.Stdin)
