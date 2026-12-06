@@ -428,13 +428,15 @@ MVM_ASSET_MIRROR=~/.cache/mvm-asset-mirror \
   MVM_BINARY=/usr/local/bin/mvm MVM_CANDIDATE_BINARY=./dist/mvm \
   python3 scripts/run-system-tests.py --host-direct --all
 
-# Release qualification on a dedicated clean qualification host/outer VM
+# Release qualification on a dedicated clean qualification host or outer VM.
+# Complete the named-runner reboot journey and use its closed task directory.
 MVM_BINARY=/usr/local/bin/mvm \
   MVM_CANDIDATE_BINARY=./dist/mvm \
   MVM_ASSET_MIRROR=~/.cache/mvm-asset-mirror \
   python3 scripts/run-system-tests.py \
   --release-qualification --host-direct --rebuild \
-  --candidate-version 0.3.0-rc.1 --all
+  --candidate-version 0.3.0-rc.1 --all \
+  --host-reboot-task /absolute/path/to/closed-host-reboot-task
 
 # Run specific domains
 python3 scripts/run-system-tests.py cli network

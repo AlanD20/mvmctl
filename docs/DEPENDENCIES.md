@@ -183,7 +183,8 @@ are pinned independently of unrelated ancestor filesystems.
 
 `mvm bin pull` resolves one release and invokes the typed trusted-release authority. Root either consumes the exact
 optional mirror archive or fetches the fixed upstream release, verifies it, and atomically publishes the matching
-Firecracker/Jailer pair. Users do not invoke an installation service directly; source-built pairs are unsupported.
+Firecracker/Jailer pair. The trusted release archives accepted by v0.3.0 are x86_64. Use the exact
+[launch pair listed in the command reference](REFERENCES.md#mvm-bin) to start VMs.
 
 ---
 

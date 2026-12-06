@@ -2,8 +2,8 @@
 
 This document provides detailed reference for all `mvm` commands, configuration options, and environment variables.
 The [candidate-bound qualification checkpoint](../tests/system/COVERAGE_MATRIX.md#v030-release-security-qualification-overlay)
-records accepted runtime evidence and remaining fault-coverage limits. v0.3.0 remains unreleased; these results do
-not qualify every fault path, aarch64 runtime, remote CI or a different candidate.
+records the v0.3.0 runtime evidence for the tested candidate. Coverage is limited to the recorded x86_64
+configuration and exercised fault paths.
 
 ---
 
@@ -20,7 +20,7 @@ not qualify every fault path, aarch64 runtime, remote CI or a different candidat
 - [mvm snapshot](#mvm-snapshot-alias-ss)
 - [mvm console](#mvm-console)
 - [mvm network](#mvm-network)
-- [mvm network floating-ip](#mvm-floating-ip)
+- [mvm network floating-ip](#mvm-network-floating-ip)
 - [mvm policy](#mvm-policy)
 - [mvm key](#mvm-key)
 - [mvm config](#mvm-config)

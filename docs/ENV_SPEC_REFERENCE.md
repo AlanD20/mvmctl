@@ -598,12 +598,12 @@ Run a command inside a VM via vsock agent.
 | `target` | `string` | **Yes** | — | VM name, ID, IP, or MAC. |
 | `cmd` | `string` | **Yes** | — | Command to execute. |
 | `user` | `string` | No | Config default | User to run as. |
-| `timeout` | `int` | No | `0` (configured probe timeout) | Positive values override connection/probe timeout in seconds. Command execution has no absolute timeout; cancellation stops it. |
+| `timeout` | `int` | No | `0` (configured probe timeout) | Positive values override the connection and probe timeout in seconds. |
 | `port` | `int` | No | `0` (auto) | Vsock port override. |
 | `env` | `map[string]string` | No | `{}` | Environment variables. |
 | `ignore_errors` | `bool` | No | `false` | Continue on non-zero exit. |
 | `no_sync` | `bool` | No | `false` | Skip guest filesystem sync after the command. |
-| `allow_vm_exec` | `bool` | No | `false` | Allow this command to request VM-to-VM execution under an existing directional exec policy. |
+| `allow_vm_exec` | `bool` | No | `false` | Allow this command to request one VM-to-VM execution under an existing directional exec policy. The command and its remote request share a five-minute deadline. |
 
 `mvm env apply --env KEY=VALUE` overrides the same key in exec-step `env` maps. It does not alter SSH steps or interpolate YAML fields.
 

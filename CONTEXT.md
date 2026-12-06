@@ -29,7 +29,7 @@ MicroVM Manager -- a speed-first CLI for managing Firecracker microVMs. Provides
   - [VM-to-VM execution transition](#vm-to-vm-execution-transition)
   - [Provisioner Backend (LoopMount vs GuestFS -- mutual exclusion)](#provisioner-backend-loopmount-vs-guestfs--mutual-exclusion)
   - [Firewall backend transition](#firewall-backend-transition)
-- [Build output (REQUIRED)](#build-output-required)
+- [Build and system-install contract (REQUIRED)](#build-and-system-install-contract-required)
 - [Asset mirror environment variable (OPTIONAL)](#asset-mirror-environment-variable-optional)
 - [Relationships](#relationships)
   - [Error handling](#error-handling)

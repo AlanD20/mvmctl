@@ -29,7 +29,7 @@ Direct inbound ports are not required when the workload VM runs an outbound tunn
 |---|---|---|
 | Same-network communication | Default-deny with typed traffic grants and per-VM namespaces | Declare the exact required flows |
 | Cross-network routing | Typed traffic grants use the root-owned nftables-only authority | Declare exact source, destination, protocol, and port |
-| VM-to-host traffic | Managed-network INPUT is default-deny after established replies and NoCloud | Add a typed host-service operation only when a concrete host service must be exposed |
+| VM-to-host traffic | A typed policy can allow a VM or managed network to reach selected TCP or UDP ports on its gateway. | Other new guest-to-host connections are denied apart from the managed NoCloud service. |
 | Firecracker launch | Canonical Jailer launch, exact trusted release pairing, namespaces, and cgroup-v2 enforcement | Preserve admitted lifecycle identities |
 | Host resource enforcement | CPU/PID controls and pressure-only memory policy under ADR-0019 | Assess workload and enclosing host limits; no RAM-reservation guarantee |
 | IP identity | Explicit IP assignment and collision-safe IPAM exist | Policies bind to network/VM IDs and resolve current addressing during reconciliation |

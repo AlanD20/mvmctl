@@ -226,7 +226,7 @@ mvm env apply packaging/builder.yaml
 ls dist/packages/
 ```
 
-The [`packaging/builder.yaml`](packaging/builder.yaml) spec creates a single
+The [`packaging/builder.yaml`](../packaging/builder.yaml) spec creates a single
 Ubuntu 24.04 Firecracker VM, installs Go 1.26 + `debhelper` + `rpm` + Docker,
 copies the project source, runs `build-packages.sh --build-binaries` inside it,
 then retrieves the artifacts. The Arch `.pkg.tar.zst` is built in a Docker

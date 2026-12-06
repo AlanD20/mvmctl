@@ -2,9 +2,8 @@
 
 This document describes the v0.3.0 runtime design for operators and contributors. The
 [candidate-bound qualification checkpoint](../tests/system/COVERAGE_MATRIX.md#v030-release-security-qualification-overlay)
-records the accepted registered-node results and remaining fault-coverage limits. v0.3.0 remains unreleased;
-CI passed; aarch64 runtime qualification and final release approval remain separate. See [RC_QA.md](RC_QA.md) for release gates and
-[CONTEXT.md](../CONTEXT.md) for package and domain ownership.
+records the registered-node results and the fault paths exercised on x86_64. See
+[RC_QA.md](RC_QA.md) for release gates and [CONTEXT.md](../CONTEXT.md) for package and domain ownership.
 
 v0.3.0 requires a clean installation and fresh managed state. It does not adopt or migrate old user,
 runtime, or protected-storage layouts.
