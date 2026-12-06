@@ -76,13 +76,15 @@ func releaseOperatorFloatingIP(
 	if err != nil {
 		return result, err
 	}
-	if before.OwnerVMID != "" {
-		if baselineErr != nil {
-			return result, operatorAliasSyncError(result, baselineErr)
-		}
-		if err := waitOperatorFloatingIPAliasCleanup(ctx, uid, gid, before.OwnerVMID, baseline); err != nil {
-			return result, operatorAliasSyncError(result, err)
-		}
+	if before.OwnerVMID == "" {
+		// A pending release hides its former owner from inspection. Root confirmed fencing only.
+		return result, nil
+	}
+	if baselineErr != nil {
+		return result, operatorAliasSyncError(result, baselineErr)
+	}
+	if err := waitOperatorFloatingIPAliasCleanup(ctx, uid, gid, before.OwnerVMID, baseline); err != nil {
+		return result, operatorAliasSyncError(result, err)
 	}
 	result.AliasSynchronization = "synchronized"
 	return result, nil

@@ -118,9 +118,12 @@ func (server *FloatingIPServer) RemoveFloatingIP(
 		return FloatingIPResult{}, err
 	}
 	defer func() { returnErr = tx.release(ctx, returnErr) }()
-	if err := admitFloatingIPRetirement(ctx, tx); err != nil {
-		return FloatingIPResult{}, err
-	}
+	return retireFloatingIP(ctx, tx, request)
+}
+
+func retireFloatingIP(
+	ctx context.Context, tx *managedNetworkTransaction, request FloatingIPRemoveRequest,
+) (_ FloatingIPResult, returnErr error) {
 	store, err := openFloatingIPStore(ctx, tx.store, false)
 	if err != nil {
 		return FloatingIPResult{}, err
@@ -147,6 +150,10 @@ func (server *FloatingIPServer) RemoveFloatingIP(
 			(request.ExpectedGeneration == ^uint64(0) || request.ExpectedGeneration+1 != record.Generation) {
 			return FloatingIPResult{}, networkAuthorityValidationError("floating-IP removal generation is stale")
 		}
+		// The prior rename may be visible even when its directory sync failed.
+		if err := store.owner.deps.fsync(ctx, store.owner.stateFD); err != nil {
+			return FloatingIPResult{}, networkAuthorityEffectError("sync floating-IP retirement", err)
+		}
 		return record.result(), nil
 	}
 	if record.Generation != request.ExpectedGeneration || record.Generation == ^uint64(0) {
@@ -158,6 +165,9 @@ func (server *FloatingIPServer) RemoveFloatingIP(
 		return FloatingIPResult{}, networkAuthorityValidationError(
 			"floating-IP removal requires completed ownership fencing and an available revision",
 		)
+	}
+	if err := admitFloatingIPRetirement(ctx, tx); err != nil {
+		return FloatingIPResult{}, err
 	}
 	if err := retireFloatingIPResourceDelegations(ctx, tx, record); err != nil {
 		return FloatingIPResult{}, err

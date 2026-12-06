@@ -94,7 +94,9 @@ func NewFloatingIPCmd(floatingAPI api.FloatingIPAPI, configAPI api.ConfigAPI) *c
 		Use:     "rm SELECTOR",
 		Aliases: []string{"remove", "delete", "del"},
 		Short:   "Remove a floating IP reservation",
-		Args:    cobra.ExactArgs(1),
+		Long: "Remove a floating IP reservation. A full floating IP ID selects only that identity. " +
+			"Use the original full ID to retry a removal after an uncertain result.",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !force {
 				confirmed, err := common.Cli.PromptConfirm(cmd.Context(), "Remove floating IP "+args[0]+"?", false)
@@ -192,9 +194,11 @@ func newFloatingIPTransferCmd(floatingAPI api.FloatingIPAPI, network *string) *c
 func newFloatingIPReleaseCmd(floatingAPI api.FloatingIPAPI, network *string) *cobra.Command {
 	var generation uint64
 	cmd := &cobra.Command{
-		Use:               "release SELECTOR",
-		Aliases:           []string{"disassociate"},
-		Short:             "Fence and release the current floating-IP owner",
+		Use:     "release SELECTOR",
+		Aliases: []string{"disassociate"},
+		Short:   "Fence and release the current floating-IP owner",
+		Long: "Fence and release the current floating-IP owner. " +
+			"Retry an interrupted fence using the full floating IP ID and the original --generation.",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeFloatingIPNames,
 		RunE: func(cmd *cobra.Command, args []string) error {
