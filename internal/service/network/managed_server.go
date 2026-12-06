@@ -774,7 +774,8 @@ func (tx *managedNetworkTransaction) checkOwnerPrefixes(
 	}
 	for _, name := range names {
 		if name == "topologies" || name == "removed" || name == "cancelled" || name == "networkless" ||
-			name == floatingIPDirectory || name == floatingIPDelegationDirectory {
+			name == managedNetworkRetirementDirectory || name == floatingIPDirectory ||
+			name == floatingIPDelegationDirectory {
 			continue
 		}
 		id := strings.TrimSuffix(name, ".json")
