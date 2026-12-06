@@ -321,6 +321,56 @@ func TestOpenTrustedReleaseStoreForWriteSyncsNewChildAndParent(t *testing.T) {
 	require.NoError(t, lease.Release(t.Context()))
 }
 
+func TestOpenTrustedReleaseStoreForWriteResealsVisibleDirectories(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		parent string
+	}{
+		{name: "shared state directory", parent: "lib"},
+		{name: "private binaries directory", parent: "mvmctl"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := newTrustedReleaseStoreFixture(t)
+			child := fixture.binariesPath
+			if tc.parent == "lib" {
+				child = fixture.mvmctlPath
+			}
+			require.NoError(t, os.RemoveAll(child))
+			parentInode := fileInode(t, filepath.Dir(child))
+			realFsync := fixture.deps.fsync
+			fixture.deps.fsync = func(ctx context.Context, fd int) error {
+				var stat unix.Stat_t
+				if err := unix.Fstat(fd, &stat); err != nil {
+					return err
+				}
+				if stat.Ino == parentInode {
+					if _, err := os.Stat(child); err == nil {
+						return unix.EIO
+					}
+				}
+				return realFsync(ctx, fd)
+			}
+
+			_, err := openTrustedReleaseStoreForWrite(t.Context(), fixture.deps, fixture.policy)
+			require.ErrorIs(t, err, unix.EIO)
+			inode := fileInode(t, child)
+			_, err = openTrustedReleaseStoreForWrite(t.Context(), fixture.deps, fixture.policy)
+			require.ErrorIs(t, err, unix.EIO)
+			assert.Equal(t, errs.CodeBinaryTrustedInstallFailed, errs.AsDomainError(err).Code)
+
+			fixture.deps.fsync = realFsync
+			lease, err := openTrustedReleaseStoreForWrite(t.Context(), fixture.deps, fixture.policy)
+			require.NoError(t, err)
+			require.NoError(t, lease.Release(t.Context()))
+			assert.Equal(t, inode, fileInode(t, child))
+			assert.NoDirExists(t, fixture.architecturePath)
+		})
+	}
+}
+
 func TestOpenTrustedReleaseStoreForWriteRejectsReplacementAfterMkdir(t *testing.T) {
 	t.Parallel()
 

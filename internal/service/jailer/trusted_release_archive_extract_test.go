@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"slices"
 	"sort"
 	"testing"
@@ -330,20 +331,106 @@ func TestTrustedReleaseArchiveStageRejectsInvalidTerminationOrGzipFraming(t *tes
 	}
 }
 
-func TestTrustedReleaseArchiveStagePreservesInfrastructureFailures(t *testing.T) {
+// The baseline exposes compressed bytes one at a time through the same positioned reader and staged input.
+type unbufferedTrustedReleaseArchiveReader struct {
+	*trustedReleaseArchivePositionedReader
+}
+
+func (reader unbufferedTrustedReleaseArchiveReader) ReadByte() (byte, error) {
+	var value [1]byte
+	_, err := reader.Read(value[:])
+	return value[0], err
+}
+
+func TestTrustedReleaseArchiveStageUsesBoundedPositionedReadAhead(t *testing.T) {
 	t.Parallel()
 
 	fixture := newTrustedReleaseArchiveFixture(t)
-	stage := readyTrustedReleaseArchiveStageForTest(t, fixture.compressed(t))
-	stage.deps.pread = func(context.Context, int, []byte, int64) (int, error) {
-		return 0, unix.EIO
+	releaseBytes := make([]byte, 160*1024)
+	random := rand.NewChaCha8([32]byte{})
+	_, err := random.Read(releaseBytes)
+	require.NoError(t, err)
+	for index := range releaseBytes {
+		releaseBytes[index] &= 31 // Exercise Huffman decoding across several compressed buffers.
 	}
+	for index, member := range fixture.members {
+		if fixture.policy.members[member.name].selected == trustedReleaseArchiveFirecracker {
+			fixture.members[index].data = releaseBytes
+			fixture.firecrackerBytes = releaseBytes
+			break
+		}
+	}
+	compressed := fixture.compressed(t)
+	require.Greater(t, len(compressed), 32*1024)
+	stage := readyTrustedReleaseArchiveStageForTest(t, compressed)
+	pread := stage.deps.pread
+	reads := 0
+	maxReadSize := 0
+	var maxReadEnd int64
+	stage.deps.pread = func(ctx context.Context, fd int, value []byte, offset int64) (int, error) {
+		reads++
+		maxReadSize = max(maxReadSize, len(value))
+		maxReadEnd = max(maxReadEnd, offset+int64(len(value)))
+		return pread(ctx, fd, value, offset)
+	}
+	positioned := &trustedReleaseArchivePositionedReader{ctx: t.Context(), stage: stage}
+	baseline, err := gzip.NewReader(unbufferedTrustedReleaseArchiveReader{positioned})
+	require.NoError(t, err)
+	baseline.Multistream(false)
+	baselineOutput := &trustedReleaseArchiveCapture{}
+	require.NoError(t, consumeTrustedReleaseArchive(t.Context(), baseline, fixture.policy, baselineOutput))
+	require.NoError(t, baseline.Close())
+	require.Equal(t, uint64(len(compressed)), positioned.offset)
+	unbufferedReads := reads
 
-	err := stage.extract(t.Context(), fixture.policy, &trustedReleaseArchiveCapture{})
-	require.Error(t, err)
-	assert.Equal(t, errs.CodeBinaryTrustedInstallFailed, errs.AsDomainError(err).Code)
-	assert.ErrorIs(t, err, unix.EIO)
-	assert.Equal(t, trustedReleaseArchiveStageFailed, stage.state)
+	reads = 0
+	maxReadSize = 0
+	maxReadEnd = 0
+	selected := &trustedReleaseArchiveCapture{}
+	require.NoError(t, stage.extract(t.Context(), fixture.policy, selected))
+	assert.True(t, bytes.Equal(fixture.firecrackerBytes, selected.firecracker), "buffered Firecracker differs")
+	assert.True(t, bytes.Equal(fixture.jailerBytes, selected.jailer), "buffered Jailer differs")
+	assert.True(t, bytes.Equal(baselineOutput.firecracker, selected.firecracker), "baseline Firecracker differs")
+	assert.True(t, bytes.Equal(baselineOutput.jailer, selected.jailer), "baseline Jailer differs")
+	assert.LessOrEqual(t, maxReadSize, 32*1024)
+	assert.Equal(t, int64(len(compressed)), maxReadEnd)
+	assert.Greater(t, reads, 1)
+	assert.Less(t, reads*10, unbufferedReads)
+	t.Logf(
+		"%d compressed bytes: %d unbuffered positioned reads and %d buffered",
+		len(compressed),
+		unbufferedReads,
+		reads,
+	)
+}
+
+func TestTrustedReleaseArchiveStagePreservesInfrastructureFailures(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"no bytes returned", "all bytes and an error"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fixture := newTrustedReleaseArchiveFixture(t)
+			compressed := fixture.compressed(t)
+			stage := readyTrustedReleaseArchiveStageForTest(t, compressed)
+			pread := stage.deps.pread
+			stage.deps.pread = func(ctx context.Context, fd int, value []byte, offset int64) (int, error) {
+				if name == "no bytes returned" {
+					return 0, unix.EIO
+				}
+				count, err := pread(ctx, fd, value, offset)
+				require.NoError(t, err)
+				require.Equal(t, len(compressed), count)
+				return count, unix.EIO
+			}
+
+			err := stage.extract(t.Context(), fixture.policy, &trustedReleaseArchiveCapture{})
+			require.Error(t, err)
+			assert.Equal(t, errs.CodeBinaryTrustedInstallFailed, errs.AsDomainError(err).Code)
+			assert.ErrorIs(t, err, unix.EIO)
+			assert.Equal(t, trustedReleaseArchiveStageFailed, stage.state)
+		})
+	}
 }
 
 func TestTrustedReleaseArchiveStageHonorsCancellationAfterExtractionStarts(t *testing.T) {

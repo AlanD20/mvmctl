@@ -185,80 +185,72 @@ func openTrustedReleaseStoreComponentClass(
 		return -1, trustedReleaseStoreError("open trusted release store component "+name, err)
 	}
 	fd, err := deps.openAt(ctx, parentFD, name, trustedReleaseStoreDirectoryFlags, 0)
-	if err == nil {
-		if verifyErr := verifyTrustedReleaseStoreDirectory(
-			ctx, deps, fd, name, policy, directoryClass == trustedReleasePrivateDirectory,
-		); verifyErr != nil {
-			return -1, closeRejectedTrustedReleaseStoreDirectory(ctx, deps, fd, name, verifyErr)
+	created := false
+	if errors.Is(err, unix.ENOENT) && allowCreate {
+		mkdirErr := deps.mkdirAt(ctx, parentFD, name, trustedReleaseStoreDirectoryMode)
+		created = mkdirErr == nil
+		if mkdirErr != nil && !errors.Is(mkdirErr, unix.EEXIST) {
+			return -1, trustedReleaseStoreError("create trusted release store directory "+name, mkdirErr)
 		}
-		return fd, nil
+		if err := ctx.Err(); err != nil {
+			return -1, trustedReleaseStoreError("open created trusted release store directory "+name, err)
+		}
+		fd, err = deps.openAt(ctx, parentFD, name, trustedReleaseStoreDirectoryFlags, 0)
+		if err != nil {
+			return -1, classifyTrustedReleaseStoreOpenError("created directory "+name, err, false)
+		}
 	}
-	if !errors.Is(err, unix.ENOENT) || !allowCreate {
+	if err != nil {
 		return -1, classifyTrustedReleaseStoreOpenError(name, err, directoryClass != trustedReleaseAncestorDirectory)
 	}
-
-	mkdirErr := deps.mkdirAt(ctx, parentFD, name, trustedReleaseStoreDirectoryMode)
-	created := mkdirErr == nil
-	if mkdirErr != nil && !errors.Is(mkdirErr, unix.EEXIST) {
-		return -1, trustedReleaseStoreError("create trusted release store directory "+name, mkdirErr)
-	}
-	if err := ctx.Err(); err != nil {
-		return -1, trustedReleaseStoreError("open created trusted release store directory "+name, err)
-	}
-	openedFD, err := deps.openAt(ctx, parentFD, name, trustedReleaseStoreDirectoryFlags, 0)
-	if err != nil {
-		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-			return -1, trustedReleaseStoreUntrusted(
-				"created trusted release store directory "+name+" is unsafe",
-				err,
-			)
-		}
-		return -1, trustedReleaseStoreError("open created trusted release store directory "+name, err)
-	}
 	if created {
-		if err := deps.fchown(ctx, openedFD, int(policy.expectedUID), int(policy.expectedGID)); err != nil {
+		if err := deps.fchown(ctx, fd, int(policy.expectedUID), int(policy.expectedGID)); err != nil {
 			return -1, closeRejectedTrustedReleaseStoreDirectory(
 				ctx,
 				deps,
-				openedFD,
+				fd,
 				name,
 				trustedReleaseStoreError("set trusted release store directory owner "+name, err),
 			)
 		}
-		if err := deps.fchmod(ctx, openedFD, trustedReleaseStoreDirectoryMode); err != nil {
+		if err := deps.fchmod(ctx, fd, trustedReleaseStoreDirectoryMode); err != nil {
 			return -1, closeRejectedTrustedReleaseStoreDirectory(
 				ctx,
 				deps,
-				openedFD,
+				fd,
 				name,
 				trustedReleaseStoreError("set trusted release store directory mode "+name, err),
 			)
 		}
 	}
 	if err := verifyTrustedReleaseStoreDirectory(
-		ctx, deps, openedFD, name, policy, created || directoryClass == trustedReleasePrivateDirectory,
+		ctx, deps, fd, name, policy, created || directoryClass == trustedReleasePrivateDirectory,
 	); err != nil {
-		return -1, closeRejectedTrustedReleaseStoreDirectory(ctx, deps, openedFD, name, err)
+		return -1, closeRejectedTrustedReleaseStoreDirectory(ctx, deps, fd, name, err)
 	}
-	if err := deps.fsync(ctx, openedFD); err != nil {
+	if !allowCreate {
+		return fd, nil
+	}
+	// A prior install may have linked this directory without durably syncing its name.
+	if err := deps.fsync(ctx, fd); err != nil {
 		return -1, closeRejectedTrustedReleaseStoreDirectory(
 			ctx,
 			deps,
-			openedFD,
+			fd,
 			name,
-			trustedReleaseStoreError("sync created trusted release store directory "+name, err),
+			trustedReleaseStoreError("sync trusted release store directory "+name, err),
 		)
 	}
 	if err := deps.fsync(ctx, parentFD); err != nil {
 		return -1, closeRejectedTrustedReleaseStoreDirectory(
 			ctx,
 			deps,
-			openedFD,
+			fd,
 			name,
 			trustedReleaseStoreError("sync parent of trusted release store directory "+name, err),
 		)
 	}
-	return openedFD, nil
+	return fd, nil
 }
 
 func closeRejectedTrustedReleaseStoreDirectory(

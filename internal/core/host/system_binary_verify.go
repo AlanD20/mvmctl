@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"fmt"
 
 	"mvmctl/internal/infra"
@@ -17,6 +18,7 @@ func verifySystemBinaryForSudoers(
 	deps systemBinaryInstallDeps,
 	policy systemBinaryInstallPolicy,
 ) (returnErr error) {
+	ctx := context.Background()
 	retainedFDs := make([]int, 0, 5)
 	defer func() {
 		if closeErr := closeSystemBinaryDescriptors(deps, retainedFDs); closeErr != nil {
@@ -37,17 +39,17 @@ func verifySystemBinaryForSudoers(
 		return err
 	}
 
-	usrFD, err := openSystemBinaryInstallDirectory(deps, rootFD, "usr", false, policy)
+	usrFD, err := openSystemBinaryInstallDirectory(ctx, deps, rootFD, "usr", false, policy)
 	if err != nil {
 		return err
 	}
 	retainedFDs = append(retainedFDs, usrFD)
-	localFD, err := openSystemBinaryInstallDirectory(deps, usrFD, "local", false, policy)
+	localFD, err := openSystemBinaryInstallDirectory(ctx, deps, usrFD, "local", false, policy)
 	if err != nil {
 		return err
 	}
 	retainedFDs = append(retainedFDs, localFD)
-	binFD, err := openSystemBinaryInstallDirectory(deps, localFD, "bin", false, policy)
+	binFD, err := openSystemBinaryInstallDirectory(ctx, deps, localFD, "bin", false, policy)
 	if err != nil {
 		return err
 	}
