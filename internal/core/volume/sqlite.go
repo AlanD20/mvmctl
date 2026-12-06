@@ -7,6 +7,7 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
 )
 
@@ -30,7 +31,7 @@ func (r *sqliteRepo) Get(ctx context.Context, id string) (*model.VolumeItem, err
 func (r *sqliteRepo) FindByPrefix(ctx context.Context, prefix string) ([]*model.VolumeItem, error) {
 	var items []*model.VolumeItem
 	return items, r.db.SelectContext(ctx, &items,
-		`SELECT * FROM volumes WHERE id LIKE ?`, prefix+"%")
+		`SELECT * FROM volumes WHERE id LIKE ? ESCAPE '!'`, db.LikePrefix(prefix))
 }
 
 func (r *sqliteRepo) GetByName(ctx context.Context, name string) (*model.VolumeItem, error) {
