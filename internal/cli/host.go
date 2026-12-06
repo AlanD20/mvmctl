@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"mvmctl/internal/infra"
 	"mvmctl/pkg/api"
 
 	"mvmctl/internal/cli/common"
@@ -162,13 +161,9 @@ func newHostCleanCmd(hostAPI api.HostAPI) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "clean",
-		Short: "Remove all VM networking config (managed networks and firewall policy)",
-		Long: fmt.Sprintf(
-			`Remove all VM networking config (managed networks and firewall policy). Does not touch sysctl or group.
-
-Sysctl settings, sudoers, and the '%s' group will NOT be affected.`,
-			infra.MVMUnixGroup,
-		),
+		Short: "Remove managed networks registered in the selected cache",
+		Long: `Remove managed networks registered in the selected cache and their associated firewall rules.
+Stop running VMs first and clear any VM or snapshot references to the networks.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := abortIfVMsRunning(cmd.Context(), hostAPI); err != nil {
@@ -177,13 +172,7 @@ Sysctl settings, sudoers, and the '%s' group will NOT be affected.`,
 
 			if !force {
 				common.Cli.Warning(
-					"This will remove all VM networking: managed networks, firewall policy, and the default network configuration.",
-				)
-				common.Cli.Info(
-					fmt.Sprintf(
-						"Sysctl settings, sudoers, and the '%s' group will NOT be affected.",
-						infra.MVMUnixGroup,
-					),
+					"This will remove managed networks registered in the selected cache and their firewall rules.",
 				)
 				common.Cli.Info("")
 				proceed, pErr := common.Cli.PromptConfirm(cmd.Context(), "Proceed with host clean?", false)
@@ -200,21 +189,14 @@ Sysctl settings, sudoers, and the '%s' group will NOT be affected.`,
 			if common.RecordResult(summary) {
 				return err
 			}
+			for _, item := range summary {
+				common.Cli.Info(item)
+			}
 			if err != nil {
 				return err
 			}
 
-			// Show per-item lines
-			for _, item := range summary {
-				if strings.HasPrefix(item, "Warning:") {
-					remainder := strings.TrimSpace(item[len("Warning:"):])
-					common.Cli.Warning(fmt.Sprintf("  %s", remainder))
-				} else {
-					common.Cli.Info(fmt.Sprintf("  %s", item))
-				}
-			}
-
-			common.Cli.Success(fmt.Sprintf("Cleaned %d networking item(s)", len(summary)))
+			common.Cli.Success(fmt.Sprintf("Removed %d network(s)", len(summary)))
 			return nil
 		},
 	}
