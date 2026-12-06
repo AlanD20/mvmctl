@@ -1,9 +1,13 @@
 package nocloudnet
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -14,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"mvmctl/internal/lib/system"
 	"mvmctl/internal/service/network"
 	"mvmctl/pkg/errs"
 )
@@ -71,4 +76,70 @@ func TestStartupPipeRejectsInvalidDescriptor(t *testing.T) {
 	assert.Equal(t, errs.CodeCloudInitNetModeFailed, domainErr.Code)
 	assert.Equal(t, errs.ClassInternal, domainErr.Class)
 	assert.ErrorIs(t, err, syscall.EBADF)
+}
+
+func TestInvalidConfigPreservesLogInBothServiceModes(t *testing.T) {
+	seedDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "server.log")
+	const previousLog = "previous log contents"
+	require.NoError(t, os.WriteFile(logPath, []byte(previousLog), 0600))
+
+	tests := []struct {
+		name      string
+		singleDir string
+		batchDir  string
+	}{
+		{name: "both", singleDir: seedDir, batchDir: seedDir},
+		{name: "neither"},
+		{name: "not a directory", singleDir: logPath},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{CloudInitDir: tc.singleDir, BaseDir: tc.batchDir,
+				LogFile: logPath, NetworkID: strings.Repeat("a", 64)}
+			_, spawnErr := spawn(t.Context(), cfg, func(context.Context, system.SpawnConfig) (*exec.Cmd, error) {
+				t.Fatal("invalid configuration reached subprocess spawn")
+				return nil, nil
+			})
+			runErr := Run(t.Context(), cfg)
+			require.Error(t, runErr)
+			require.Error(t, spawnErr)
+			assert.Equal(t, errs.CodeValidationFailed, errs.AsDomainError(runErr).Code)
+			assert.Equal(t, runErr.Error(), spawnErr.Error())
+			actual, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			assert.Equal(t, previousLog, string(actual))
+		})
+	}
+}
+
+func TestSpawnSerializesSelectedMetadataMode(t *testing.T) {
+	seedDir := t.TempDir()
+	stop := errors.New("stop before launching service")
+	for _, tc := range []struct {
+		name string
+		base bool
+		flag string
+	}{
+		{name: "single", flag: "--cloud-init-dir"},
+		{name: "batch", base: true, flag: "--base-dir"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{LogFile: filepath.Join(t.TempDir(), "server.log"), NetworkID: strings.Repeat("a", 64)}
+			if tc.base {
+				cfg.BaseDir = seedDir
+			} else {
+				cfg.CloudInitDir = seedDir
+			}
+			_, err := spawn(t.Context(), cfg, func(_ context.Context, request system.SpawnConfig) (*exec.Cmd, error) {
+				assert.Equal(t, "nocloudnet", request.Name)
+				assert.Equal(t, []string{
+					"serve", tc.flag, seedDir, "--network-id", cfg.NetworkID, "--log-file", cfg.LogFile,
+					"--kill-after", "0s", "--notify-ready",
+				}, request.Args)
+				return nil, stop
+			})
+			require.ErrorIs(t, err, stop)
+		})
+	}
 }

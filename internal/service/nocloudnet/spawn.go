@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"time"
 
 	"mvmctl/internal/lib/system"
@@ -23,8 +24,17 @@ type SpawnResult struct {
 // Spawn starts one batch listener and waits for its private readiness acknowledgement.
 // An occupied gateway port is an error; existing listeners are never adopted or signalled.
 func Spawn(ctx context.Context, cfg Config) (*SpawnResult, error) {
-	if ctx == nil {
-		return nil, errs.New(errs.CodeValidationFailed, "NoCloud spawn context is required")
+	return spawn(ctx, cfg, system.SpawnService)
+}
+
+func spawn(
+	ctx context.Context,
+	cfg Config,
+	start func(context.Context, system.SpawnConfig) (*exec.Cmd, error),
+) (*SpawnResult, error) {
+	directory, err := cfg.metadataDirectory(ctx)
+	if err != nil {
+		return nil, err
 	}
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -32,11 +42,11 @@ func Spawn(ctx context.Context, cfg Config) (*SpawnResult, error) {
 	}
 	defer reader.Close()
 	defer writer.Close()
-	dirFlag, directory := "--cloud-init-dir", cfg.CloudInitDir
+	dirFlag := "--cloud-init-dir"
 	if cfg.BaseDir != "" {
-		dirFlag, directory = "--base-dir", cfg.BaseDir
+		dirFlag = "--base-dir"
 	}
-	cmd, err := system.SpawnService(nil, system.SpawnConfig{
+	cmd, err := start(nil, system.SpawnConfig{
 		Name: "nocloudnet", ExtraFiles: []*os.File{writer},
 		Args: []string{"serve", dirFlag, directory, "--network-id", cfg.NetworkID,
 			"--log-file", cfg.LogFile, "--kill-after", cfg.KillAfter.String(), "--notify-ready"},

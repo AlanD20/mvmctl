@@ -28,6 +28,34 @@ type Config struct {
 	NotifyReady bool
 }
 
+func (cfg Config) metadataDirectory(ctx context.Context) (string, error) {
+	if ctx == nil || cfg.LogFile == "" || cfg.KillAfter < 0 ||
+		(cfg.BaseDir == "") == (cfg.CloudInitDir == "") {
+		return "", errs.New(
+			errs.CodeValidationFailed,
+			"NoCloud requires one metadata directory, a log path and a nonnegative lifetime",
+		)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := (network.HostServiceRequest{NetworkID: cfg.NetworkID}).Validate(); err != nil {
+		return "", err
+	}
+	directory := cfg.CloudInitDir
+	if cfg.BaseDir != "" {
+		directory = cfg.BaseDir
+	}
+	info, err := os.Stat(directory)
+	if err != nil {
+		return "", errs.WrapMsg(errs.CodeCloudInitNetModeFailed, "NoCloud metadata directory is unavailable", err)
+	}
+	if !info.IsDir() {
+		return "", errs.New(errs.CodeValidationFailed, "NoCloud metadata source must be a directory")
+	}
+	return directory, nil
+}
+
 type startupResult struct {
 	Endpoint *network.HostServiceResult `json:"endpoint,omitempty"`
 	Error    string                     `json:"error,omitempty"`
@@ -55,19 +83,9 @@ func Run(ctx context.Context, cfg Config) (returnErr error) {
 			returnErr = errors.Join(returnErr, ready.Close())
 		}()
 	}
-	if ctx == nil || cfg.NetworkID == "" || cfg.KillAfter < 0 || (cfg.BaseDir == "") == (cfg.CloudInitDir == "") {
-		return errs.New(
-			errs.CodeValidationFailed,
-			"NoCloud requires one metadata directory, a managed network and nonnegative lifetime",
-		)
-	}
-	directory := cfg.CloudInitDir
-	if cfg.BaseDir != "" {
-		directory = cfg.BaseDir
-	}
-	info, err := os.Stat(directory)
-	if err != nil || !info.IsDir() {
-		return errs.WrapMsg(errs.CodeCloudInitNetModeFailed, "NoCloud metadata directory is unavailable", err)
+	directory, err := cfg.metadataDirectory(ctx)
+	if err != nil {
+		return err
 	}
 	logFile, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
