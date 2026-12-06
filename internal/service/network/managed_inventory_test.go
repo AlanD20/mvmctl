@@ -10,15 +10,16 @@ import (
 	"mvmctl/pkg/errs"
 )
 
-// Rationale: networkless VM journals share the owner directory with managed-network records,
-// but unknown siblings must still block root network admission.
-func TestManagedNetworkPrefixAdmissionDistinguishesNetworklessFromUnknownState(t *testing.T) {
+// Known authority directories share the record parent with active networks.
+// Unknown siblings still block admission.
+func TestManagedNetworkPrefixAdmissionDistinguishesAuthorityDirectoriesFromUnknownState(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		entry     string
 		wantError bool
 	}{
 		{name: "networkless journal directory", entry: "networkless"},
+		{name: "network retirement plans", entry: managedNetworkRetirementDirectory},
 		{name: "unknown directory", entry: "unexpected", wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
