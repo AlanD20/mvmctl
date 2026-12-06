@@ -33,6 +33,15 @@ func (request VMStopRequest) Validate() error {
 
 // UnmarshalJSON requires the force switch to be explicit.
 func (request *VMStopRequest) UnmarshalJSON(raw []byte) error {
+	vmID, force, err := decodeVMLifecycleForceRequest(raw, "VM stop")
+	if err != nil {
+		return err
+	}
+	request.VMID, request.Force = vmID, force
+	return nil
+}
+
+func decodeVMLifecycleForceRequest(raw []byte, operation string) (string, bool, error) {
 	var wire struct {
 		VMID  string `json:"vm_id"`
 		Force *bool  `json:"force"`
@@ -40,16 +49,15 @@ func (request *VMStopRequest) UnmarshalJSON(raw []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&wire); err != nil {
-		return err
+		return "", false, err
 	}
 	if wire.Force == nil {
-		return instanceValidationError("VM stop force is required")
+		return "", false, instanceValidationError(operation + " force is required")
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return instanceValidationError("VM stop request has trailing JSON")
+		return "", false, instanceValidationError(operation + " request has trailing JSON")
 	}
-	request.VMID, request.Force = wire.VMID, *wire.Force
-	return nil
+	return wire.VMID, *wire.Force, nil
 }
 
 // Stop retains the recovered instance lock while asking the admitted API peer to
@@ -70,18 +78,22 @@ func (server *VMLifecycleServer) Stop(
 	if err != nil {
 		return VMCleanupResult{}, err
 	}
-	if cleanup == nil {
-		return VMCleanupResult{VMID: request.VMID, Cleaned: true}, nil
-	}
-	if !request.Force {
-		if err := cleanup.requestGracefulStop(ctx); err != nil {
-			return VMCleanupResult{}, err
-		}
-	}
-	if err := finishLifecycleCleanup(ctx, cleanup, true); err != nil {
+	if err := finishLifecycleStop(ctx, cleanup, request.Force); err != nil {
 		return VMCleanupResult{}, err
 	}
 	return VMCleanupResult{VMID: request.VMID, Cleaned: true}, nil
+}
+
+func finishLifecycleStop(ctx context.Context, cleanup *cleanupLease, force bool) error {
+	if cleanup == nil {
+		return nil
+	}
+	if !force {
+		if err := cleanup.requestGracefulStop(ctx); err != nil {
+			return err
+		}
+	}
+	return finishLifecycleCleanup(ctx, cleanup, true)
 }
 
 // Stop preserves graceful intent without sending caller-selected paths or PID authority.

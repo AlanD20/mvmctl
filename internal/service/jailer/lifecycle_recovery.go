@@ -30,14 +30,21 @@ func (authority *instanceAuthority) beginLifecycleCleanup(
 		return nil, err
 	}
 	defer func() {
-		if locked != nil {
-			returnErr = appendInstanceOperationError(
-				returnErr,
-				"release lifecycle recovery authority",
-				locked.Release(ctx),
-			)
-		}
+		returnErr = appendInstanceOperationError(
+			returnErr,
+			"release lifecycle recovery authority",
+			locked.Release(context.WithoutCancel(ctx)),
+		)
 	}()
+	return authority.beginLockedLifecycleCleanup(ctx, caller, locked)
+}
+
+// beginLockedLifecycleCleanup moves the held VM lock and associated descriptors into the returned lease.
+func (authority *instanceAuthority) beginLockedLifecycleCleanup(
+	ctx context.Context,
+	caller instanceCaller,
+	locked *lockedInstance,
+) (*cleanupLease, error) {
 	if locked.record.lifecycle == instanceLifecycleCleaned {
 		if err := retireGuestControlWorkerForOwnedInstance(ctx, locked); err != nil {
 			return nil, err
@@ -68,7 +75,9 @@ func (authority *instanceAuthority) beginLifecycleCleanup(
 			cgroupDeps: authority.cgroupDeps,
 		}},
 	}}
-	locked = nil
+	locked.roots = nil
+	locked.directories = nil
+	locked.vmLock = nil
 	if writeErr != nil {
 		return cleanup, writeErr
 	}

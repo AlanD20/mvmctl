@@ -62,6 +62,7 @@ func readStoppedVMDeviceRecord(
 	ctx context.Context,
 	directory int,
 	record instanceRecord,
+	policy instanceAuthorityPolicy,
 ) (_ *stoppedVMLaunchDevices, returnErr error) {
 	if !vmIDPattern.MatchString(record.vmID) {
 		return nil, instanceValidationError("stopped device VM is invalid")
@@ -83,7 +84,8 @@ func readStoppedVMDeviceRecord(
 	if err != nil {
 		return nil, err
 	}
-	if before.mode != unix.S_IFREG|0600 || before.uid != 0 || before.gid != 0 || before.nlink != 1 ||
+	if before.mode != unix.S_IFREG|0600 || before.uid != policy.expectedUID || before.gid != policy.expectedGID ||
+		before.nlink != 1 ||
 		before.size == 0 ||
 		before.size > uint64(launchDeviceAuthorityMaxBytes+1024) {
 		return nil, instanceStateError(record.vmID, "stopped device archive metadata is not admitted")
@@ -142,7 +144,7 @@ func readStoppedVMLaunchDeviceAuthority(
 		return vmLaunchDeviceAuthority{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
-	archive, err := readStoppedVMDeviceRecord(ctx, fd, record)
+	archive, err := readStoppedVMDeviceRecord(ctx, fd, record, productionInstanceAuthorityPolicy())
 	if err != nil {
 		return vmLaunchDeviceAuthority{}, err
 	}
@@ -166,7 +168,7 @@ func archiveStoppedVMLaunchDevices(ctx context.Context, record instanceRecord, r
 		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(directory)) }()
-	existing, err := readStoppedVMDeviceRecord(ctx, directory, record)
+	existing, err := readStoppedVMDeviceRecord(ctx, directory, record, productionInstanceAuthorityPolicy())
 	if err != nil {
 		return err
 	}
@@ -278,12 +280,27 @@ func removeStoppedVMLaunchDeviceAuthority(ctx context.Context, record instanceRe
 		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
-	archive, err := readStoppedVMDeviceRecord(ctx, fd, record)
-	if err != nil || archive == nil {
+	directory := &instanceUIDDirectories{
+		deps: realInstanceAuthorityDeps(), policy: productionInstanceAuthorityPolicy(),
+		uid: record.ownerUID, stateFD: fd,
+	}
+	return removeStoppedVMDeviceRecord(ctx, directory, record)
+}
+
+func removeStoppedVMDeviceRecord(ctx context.Context, directory *instanceUIDDirectories, record instanceRecord) error {
+	if directory.uid != record.ownerUID {
+		return instanceStateError(record.vmID, "device archive removal owner differs from admitted directory")
+	}
+	archive, err := readStoppedVMDeviceRecord(ctx, directory.stateFD, record, directory.policy)
+	if err != nil {
 		return err
 	}
-	if err := unix.Unlinkat(fd, record.vmID+".json", 0); err != nil {
-		return err
+	if archive != nil {
+		if err := directory.deps.unlinkAt(ctx, directory.stateFD, record.vmID+".json", 0); err != nil {
+			return err
+		}
 	}
-	return unix.Fsync(fd)
+	// A prior unlink may have succeeded before its parent sync failed. The
+	// same admitted directory must be synced before retirement can complete.
+	return directory.deps.fsync(ctx, directory.stateFD)
 }

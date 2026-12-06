@@ -20,7 +20,7 @@ func (op *Operation) vmRemoveUnrecorded(ctx context.Context, input inputs.VMInpu
 	var cleaned jailer.VMCleanupResult
 	if err == nil {
 		code = errs.CodeVMCgroupCleanupFailed
-		cleaned, err = jailer.NewVMLifecycleClient().Remove(ctx, jailer.VMCleanupRequest{VMID: vmID})
+		cleaned, err = jailer.NewVMLifecycleClient().Remove(ctx, jailer.VMRemoveRequest{VMID: vmID, Force: input.Force})
 	}
 	if err == nil {
 		if leaseErr := op.Repos.Lease.ReleaseByVM(ctx, vmID); leaseErr != nil {

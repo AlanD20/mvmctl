@@ -148,6 +148,27 @@ type VMCleanupRequest struct {
 	VMID string `json:"vm_id"`
 }
 
+// VMRemoveRequest binds final retirement to a VM and explicit shutdown intent.
+type VMRemoveRequest struct {
+	VMID  string `json:"vm_id"`
+	Force bool   `json:"force"`
+}
+
+// Validate checks the closed VM selection.
+func (request VMRemoveRequest) Validate() error {
+	return (VMCleanupRequest{VMID: request.VMID}).Validate()
+}
+
+// UnmarshalJSON requires the caller to choose graceful or forced removal explicitly.
+func (request *VMRemoveRequest) UnmarshalJSON(raw []byte) error {
+	vmID, force, err := decodeVMLifecycleForceRequest(raw, "VM remove")
+	if err != nil {
+		return err
+	}
+	request.VMID, request.Force = vmID, force
+	return nil
+}
+
 // VMCleanupResult confirms complete root-authoritative cleanup of the requested VM.
 type VMCleanupResult struct {
 	VMID    string `json:"vm_id"`

@@ -10,13 +10,13 @@ import (
 	"mvmctl/internal/lib/model"
 )
 
-// Rationale: these fixtures are independent of the transition functions. Exact schema-six bytes make field renames,
+// Rationale: these fixtures are independent of the transition functions. Exact schema-seven bytes make field renames,
 // omissions, additions, and lifecycle-shape drift visible.
-func TestInstanceSchemaSixCanonicalJSON(t *testing.T) {
+func TestInstanceSchemaSevenCanonicalJSON(t *testing.T) {
 	t.Parallel()
 
-	records := schemaSixProofRecords()
-	for name, want := range schemaSixCanonicalJSON() {
+	records := schemaSevenProofRecords()
+	for name, want := range schemaSevenCanonicalJSON() {
 		name, want := name, want
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -34,23 +34,23 @@ func TestInstanceSchemaSixCanonicalJSON(t *testing.T) {
 
 // Rationale: complete independently constructed records prove each pure transition, including retained authority and
 // generation changes. Field-by-field assertions alone could miss an accidentally added or copied authority claim.
-func TestInstanceSchemaSixTransitionsMatchIndependentRecords(t *testing.T) {
+func TestInstanceSchemaSevenTransitionsMatchIndependentRecords(t *testing.T) {
 	t.Parallel()
 
-	want := schemaSixProofRecords()
+	want := schemaSevenProofRecords()
 	launching, err := registerLaunchingInstanceRecord(
 		testInstanceCaller(), testLaunchIntent(false), testLaunchProcessLocators(false), testReleaseIdentity(), nil,
 	)
 	require.NoError(t, err)
 	assertInstanceRecordEqual(t, want["launching"], launching)
 
-	launchPresent := schemaSixProofLaunch(instanceLaunchRelay{
+	launchPresent := schemaSevenProofLaunch(instanceLaunchRelay{
 		kind:    instanceRelayPresent,
 		locator: instanceProcessLocator{pid: 4343, startTimeTicks: 876543},
 	})
 	launchingPresent := want["launching"]
 	launchingPresent.launch = &launchPresent
-	active, err := activateInstanceRecord(launchingPresent, schemaSixProofActive())
+	active, err := activateInstanceRecord(launchingPresent, schemaSevenProofActive())
 	require.NoError(t, err)
 	assertInstanceRecordEqual(t, want["active"], active)
 
@@ -90,7 +90,7 @@ func assertInstanceRecordEqual(t *testing.T, want, got instanceRecord) {
 	}
 }
 
-func schemaSixCanonicalJSON() map[string]string {
+func schemaSevenCanonicalJSON() map[string]string {
 	const launchAbsent = `{"owner_gid":1001,"network_placement":"managed","execution_identity":{"uid":2000,"gid":2001},` +
 		`"snapshot_id":"","cache_locator":"/home/caller/mvmctl",` +
 		`"host_boot_id":"123e4567-e89b-42d3-a456-426614174000",` +
@@ -124,58 +124,58 @@ func schemaSixCanonicalJSON() map[string]string {
 		`"sha256":"` + testRelayHash + `"}}}`
 
 	return map[string]string{
-		"launching": `{"schema_version":6,"owner_uid":1000,"vm_id":"` + testVMID +
-			`","network_placement":"managed","lifecycle":"launching","launch_generation":1,"cleanup_generation":0,"launch":` + launchAbsent + `}`,
-		"active": `{"schema_version":6,"owner_uid":1000,"vm_id":"` + testVMID +
-			`","network_placement":"managed","lifecycle":"active","launch_generation":1,"cleanup_generation":0,"launch":` + launchPresent +
+		"launching": `{"schema_version":7,"owner_uid":1000,"vm_id":"` + testVMID +
+			`","network_placement":"managed","lifecycle":"launching","retirement":"none","launch_generation":1,"cleanup_generation":0,"launch":` + launchAbsent + `}`,
+		"active": `{"schema_version":7,"owner_uid":1000,"vm_id":"` + testVMID +
+			`","network_placement":"managed","lifecycle":"active","retirement":"none","launch_generation":1,"cleanup_generation":0,"launch":` + launchPresent +
 			`,"active":` + active + `}`,
-		"cleaning_from_launching": `{"schema_version":6,"owner_uid":1000,"vm_id":"` + testVMID +
-			`","network_placement":"managed","lifecycle":"cleaning","launch_generation":1,"cleanup_generation":1,"launch":` + launchAbsent + `}`,
-		"cleaning_from_active": `{"schema_version":6,"owner_uid":1000,"vm_id":"` + testVMID +
-			`","network_placement":"managed","lifecycle":"cleaning","launch_generation":1,"cleanup_generation":1,"launch":` + launchPresent +
+		"cleaning_from_launching": `{"schema_version":7,"owner_uid":1000,"vm_id":"` + testVMID +
+			`","network_placement":"managed","lifecycle":"cleaning","retirement":"none","launch_generation":1,"cleanup_generation":1,"launch":` + launchAbsent + `}`,
+		"cleaning_from_active": `{"schema_version":7,"owner_uid":1000,"vm_id":"` + testVMID +
+			`","network_placement":"managed","lifecycle":"cleaning","retirement":"none","launch_generation":1,"cleanup_generation":1,"launch":` + launchPresent +
 			`,"active":` + active + `}`,
-		"cleaned": `{"schema_version":6,"owner_uid":1000,"vm_id":"` + testVMID +
-			`","network_placement":"managed","lifecycle":"cleaned","launch_generation":1,"cleanup_generation":1}`,
+		"cleaned": `{"schema_version":7,"owner_uid":1000,"vm_id":"` + testVMID +
+			`","network_placement":"managed","lifecycle":"cleaned","retirement":"none","launch_generation":1,"cleanup_generation":1}`,
 	}
 }
 
-func schemaSixProofRecords() map[string]instanceRecord {
-	launchAbsent := schemaSixProofLaunch(instanceLaunchRelay{kind: instanceRelayAbsent})
-	launchPresent := schemaSixProofLaunch(instanceLaunchRelay{
+func schemaSevenProofRecords() map[string]instanceRecord {
+	launchAbsent := schemaSevenProofLaunch(instanceLaunchRelay{kind: instanceRelayAbsent})
+	launchPresent := schemaSevenProofLaunch(instanceLaunchRelay{
 		kind:    instanceRelayPresent,
 		locator: instanceProcessLocator{pid: 4343, startTimeTicks: 876543},
 	})
-	active := schemaSixProofActive()
+	active := schemaSevenProofActive()
 	return map[string]instanceRecord{
 		"launching": {
-			schemaVersion: 6, ownerUID: 1000, vmID: testVMID,
+			schemaVersion: 7, retirement: instanceRetirementNone, ownerUID: 1000, vmID: testVMID,
 			networkPlacement: model.VMNetworkPlacementManaged, lifecycle: instanceLifecycleLaunching,
 			launchGeneration: 1, cleanupGeneration: 0, launch: &launchAbsent,
 		},
 		"active": {
-			schemaVersion: 6, ownerUID: 1000, vmID: testVMID,
+			schemaVersion: 7, retirement: instanceRetirementNone, ownerUID: 1000, vmID: testVMID,
 			networkPlacement: model.VMNetworkPlacementManaged, lifecycle: instanceLifecycleActive,
 			launchGeneration: 1, cleanupGeneration: 0, launch: &launchPresent, active: &active,
 		},
 		"cleaning_from_launching": {
-			schemaVersion: 6, ownerUID: 1000, vmID: testVMID,
+			schemaVersion: 7, retirement: instanceRetirementNone, ownerUID: 1000, vmID: testVMID,
 			networkPlacement: model.VMNetworkPlacementManaged, lifecycle: instanceLifecycleCleaning,
 			launchGeneration: 1, cleanupGeneration: 1, launch: &launchAbsent,
 		},
 		"cleaning_from_active": {
-			schemaVersion: 6, ownerUID: 1000, vmID: testVMID,
+			schemaVersion: 7, retirement: instanceRetirementNone, ownerUID: 1000, vmID: testVMID,
 			networkPlacement: model.VMNetworkPlacementManaged, lifecycle: instanceLifecycleCleaning,
 			launchGeneration: 1, cleanupGeneration: 1, launch: &launchPresent, active: &active,
 		},
 		"cleaned": {
-			schemaVersion: 6, ownerUID: 1000, vmID: testVMID,
+			schemaVersion: 7, retirement: instanceRetirementNone, ownerUID: 1000, vmID: testVMID,
 			networkPlacement: model.VMNetworkPlacementManaged, lifecycle: instanceLifecycleCleaned,
 			launchGeneration: 1, cleanupGeneration: 1,
 		},
 	}
 }
 
-func schemaSixProofLaunch(relay instanceLaunchRelay) instanceLaunchRecord {
+func schemaSevenProofLaunch(relay instanceLaunchRelay) instanceLaunchRecord {
 	return instanceLaunchRecord{
 		ownerGID:          1001,
 		networkPlacement:  model.VMNetworkPlacementManaged,
@@ -195,7 +195,7 @@ func schemaSixProofLaunch(relay instanceLaunchRelay) instanceLaunchRecord {
 	}
 }
 
-func schemaSixProofActive() instanceActiveIdentity {
+func schemaSevenProofActive() instanceActiveIdentity {
 	userIDs := processCredentialIdentity{real: 2000, effective: 2000, saved: 2000, filesystem: 2000}
 	groupIDs := processCredentialIdentity{real: 2001, effective: 2001, saved: 2001, filesystem: 2001}
 	relayUserIDs := processCredentialIdentity{real: 1000, effective: 1000, saved: 1000, filesystem: 1000}
