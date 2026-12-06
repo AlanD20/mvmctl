@@ -303,18 +303,8 @@ func (op *Operation) vmBuilderExecute(
 		return fmt.Errorf("read selected SSH keys: %w", err)
 	}
 
-	// Only managed placement owns a guest endpoint and derived TAP identity.
-	if resolved.NetworkPlacement == model.VMNetworkPlacementManaged {
-		if resolved.RequestedGuestMAC != nil {
-			builder.guestMAC = *resolved.RequestedGuestMAC
-		} else {
-			builder.guestMAC = libnet.VMGenerateMAC(resolved.GuestMACPrefix)
-		}
-		tapName, err := networkservice.VMTAPName(uint32(os.Geteuid()), resolved.Network.ID, builder.vmID)
-		if err != nil {
-			return err
-		}
-		builder.tapName = tapName
+	if err := builder.selectNetworkIdentity(uint32(os.Geteuid())); err != nil {
+		return err
 	}
 	// The receiver admits only private caller-owned managed directories.
 	if err := os.MkdirAll(filepath.Dir(builder.vmDir), 0700); err != nil {
@@ -620,6 +610,24 @@ func (op *Operation) vmBuilderExecute(
 			return err
 		}
 		builder.vsockCID = cid
+	}
+	return nil
+}
+
+func (builder *VMCreateBuilder) selectNetworkIdentity(ownerUID uint32) error {
+	resolved := builder.resolved
+	if resolved.NetworkPlacement != model.VMNetworkPlacementManaged {
+		return nil
+	}
+	tapName, err := networkservice.VMTAPName(ownerUID, resolved.Network.ID, builder.vmID)
+	if err != nil {
+		return err
+	}
+	builder.tapName = tapName
+	if resolved.RequestedGuestMAC != nil {
+		builder.guestMAC = *resolved.RequestedGuestMAC
+	} else {
+		builder.guestMAC = libnet.VMGenerateMAC(ownerUID, builder.vmID, resolved.GuestMACPrefix)
 	}
 	return nil
 }

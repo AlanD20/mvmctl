@@ -75,6 +75,48 @@ func TestVMCreateBuilderUsesFixedFirecrackerLeaves(t *testing.T) {
 		resourcePathsTestVMID, infra.VMFirecrackerPIDFilename), config.PIDPath)
 }
 
+func TestVMCreateBuilderCarriesSelectedGuestMAC(t *testing.T) {
+	const ownerUID = 1000
+	const vmID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const networkID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	explicit := "0a:00:00:00:00:01"
+	// ADR-0017's v1 digest for this owner and VM starts with 1c9739ee.
+	for name, tc := range map[string]struct {
+		prefix    string
+		requested *string
+		want      string
+	}{
+		"default":           {prefix: "02:FC", want: "02:fc:1c:97:39:ee"},
+		"configured prefix": {prefix: "06:AB", want: "06:ab:1c:97:39:ee"},
+		"explicit override": {prefix: "06:AB", requested: &explicit, want: explicit},
+	} {
+		t.Run(name, func(t *testing.T) {
+			builder := &VMCreateBuilder{
+				vmID: vmID, vmDir: filepath.Join(t.TempDir(), vmID),
+				resolved: &inputs.ResolvedVMCreateInput{
+					NetworkPlacement:  model.VMNetworkPlacementManaged,
+					GuestMACPrefix:    tc.prefix,
+					RequestedGuestMAC: tc.requested,
+					Network:           &model.NetworkItem{ID: networkID},
+					Binary:            &model.BinaryItem{}, Jailer: &model.BinaryItem{},
+					Kernel: &model.KernelItem{}, Image: &model.ImageItem{},
+				},
+			}
+			require.NoError(t, builder.selectNetworkIdentity(ownerUID))
+			config := builder.buildFirecrackerConfig()
+			require.NotNil(t, config)
+			assert.Equal(t, tc.want, config.GuestMAC)
+
+			pid := 1234
+			builder.spawner = corevm.NewFirecrackerSpawner(config)
+			builder.spawner.PID = &pid
+			item := builder.toVMModel()
+			require.NotNil(t, item)
+			assert.Equal(t, tc.want, item.MAC)
+		})
+	}
+}
+
 // Rationale: public create must carry explicit absence through generated
 // Firecracker devices and the persisted VM row without inventing a network ID.
 func TestVMCreateBuilderRetainsNetworklessPlacement(t *testing.T) {
@@ -87,6 +129,7 @@ func TestVMCreateBuilderRetainsNetworklessPlacement(t *testing.T) {
 			Kernel: &model.KernelItem{}, Image: &model.ImageItem{},
 		},
 	}
+	require.NoError(t, builder.selectNetworkIdentity(1000))
 	config := builder.buildFirecrackerConfig()
 	require.NotNil(t, config)
 	assert.Equal(t, model.VMNetworkPlacementNetworkless, config.NetworkPlacement)
@@ -124,6 +167,7 @@ func TestBuildRespawnFirecrackerConfigIgnoresPersistedPaths(t *testing.T) {
 	vmItem := &model.VMItem{
 		ID:               resourcePathsTestVMID,
 		NetworkPlacement: model.VMNetworkPlacementManaged,
+		MAC:              "06:00:00:00:00:01",
 		RootfsPath:       "/user-selected/rootfs.img",
 		ConfigPath:       "/user-selected/config.json",
 		LogPath:          &logPath,
@@ -152,6 +196,7 @@ func TestBuildRespawnFirecrackerConfigIgnoresPersistedPaths(t *testing.T) {
 	assert.Equal(t, filepath.Join(vmDir, infra.VMFirecrackerLogFilename), config.LogPath)
 	assert.Equal(t, filepath.Join(vmDir, infra.VMFirecrackerConsoleLogFilename), config.SerialOutputPath)
 	assert.Equal(t, filepath.Join(vmDir, infra.VMFirecrackerMetricsFilename), config.MetricsPath)
+	assert.Equal(t, vmItem.MAC, config.GuestMAC)
 	assert.Equal(t, filepath.Join("/run/mvmctl/runtime", strconv.Itoa(os.Geteuid()),
 		resourcePathsTestVMID, infra.VMFirecrackerPIDFilename), config.PIDPath)
 	require.NotNil(t, config.VsockGuestCID)

@@ -453,7 +453,7 @@ independent protected disks. The qualification checkpoint records the bounded li
 | `--mem, --memory SIZE` | Memory (e.g. `512M`, `1G`, `4096`) | from config |
 | `--disk-size, -s SIZE` | Disk size (e.g. `512M`, `1G`) | from config |
 | `--ip ADDRESS` | Guest IP | auto-assigned |
-| `--mac ADDRESS` | Custom MAC address | auto-generated |
+| `--mac ADDRESS` | Custom unicast MAC address | derived from the operator UID and VM ID |
 | `--network, --net NAME` | Named network | from config |
 | `--no-network` | Explicitly create without a managed network, NIC, guest IP, or MAC; use vsock exec rather than SSH | `false` |
 | `--volume, -v TEXT` | Attach volume(s) to the VM | none |
@@ -477,6 +477,9 @@ independent protected disks. The qualification checkpoint records the bounded li
 | `--count, -c N` | Create N VMs in batch | `1` |
 | `--atomic` | Attempt to roll back created VMs if any creation fails | `false` |
 | `--skip-deblob` | Skip debloat operations on rootfs | `false` |
+
+Managed VMs keep the selected MAC across relaunches. The default prefix is `02:fc`. A configured
+`defaults.vm.guest_mac_prefix` replaces that prefix while keeping the deterministic suffix.
 
 Failed atomic batches report each attempted rollback in `error.details.rollback_vms`. If cleanup needs follow-up,
 `error.details.retained_vm_ids` lists the exact IDs to check.

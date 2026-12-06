@@ -1,16 +1,14 @@
 package network
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net/netip"
-	"strconv"
 	"strings"
-)
 
-const guestMACDerivationDomain = "mvmctl:guest-mac:v1"
+	netlib "mvmctl/internal/lib/network"
+)
 
 type ipv4Prefix struct {
 	value netip.Prefix
@@ -243,7 +241,7 @@ func deriveEndpointL3(key topologyKey, network managedNetworkL3, input endpointL
 		return endpointL3{}, topologyValidationError("guest address must differ from the managed network gateway")
 	}
 
-	mac := deriveDefaultGuestMAC(key.ownerUID, key.vmID)
+	mac := guestMAC(netlib.DefaultVMGuestMAC(uint32(key.ownerUID), string(key.vmID)))
 	macSelection := guestMACDerived
 	if input.requestedMAC != nil {
 		parsed, err := parseCanonicalGuestMAC(*input.requestedMAC)
@@ -367,13 +365,6 @@ func validateEndpointL3(key topologyKey, network managedNetworkL3, endpoint endp
 		return topologyValidationError("endpoint L3 authority is not canonical")
 	}
 	return nil
-}
-
-func deriveDefaultGuestMAC(ownerUID OwnerUID, vmID VMID) guestMAC {
-	preimage := guestMACDerivationDomain + "\x00" +
-		strconv.FormatUint(uint64(ownerUID), 10) + "\x00" + string(vmID)
-	digest := sha256.Sum256([]byte(preimage))
-	return guestMAC{0x02, 0xfc, digest[0], digest[1], digest[2], digest[3]}
 }
 
 func parseCanonicalGuestMAC(value string) (guestMAC, error) {

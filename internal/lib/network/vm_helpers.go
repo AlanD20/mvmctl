@@ -3,21 +3,25 @@ package network
 import (
 	"crypto/sha256"
 	"fmt"
-	"os"
+	"net"
+	"strconv"
 	"strings"
-	"time"
 )
 
-// VMGenerateMAC generates a MAC address from the given prefix using time+nano+pid.
-func VMGenerateMAC(prefix string) string {
+// DefaultVMGuestMAC derives the canonical default specified by ADR-0017.
+func DefaultVMGuestMAC(ownerUID uint32, vmID string) [6]byte {
+	preimage := "mvmctl:guest-mac:v1\x00" + strconv.FormatUint(uint64(ownerUID), 10) + "\x00" + vmID
+	digest := sha256.Sum256([]byte(preimage))
+	return [6]byte{0x02, 0xfc, digest[0], digest[1], digest[2], digest[3]}
+}
+
+// VMGenerateMAC applies a configured two-byte prefix to the derived guest MAC.
+func VMGenerateMAC(ownerUID uint32, vmID, prefix string) string {
+	mac := DefaultVMGuestMAC(ownerUID, vmID)
 	if prefix == "" {
-		prefix = "02:FC"
+		return net.HardwareAddr(mac[:]).String()
 	}
-	return strings.ToLower(prefix) + fmt.Sprintf(":%02x:%02x:%02x:%02x",
-		time.Now().UnixNano()&0xff,
-		os.Getpid()&0xff,
-		time.Now().UnixNano()>>8&0xff,
-		time.Now().UnixNano()>>16&0xff)
+	return strings.ToLower(prefix) + ":" + net.HardwareAddr(mac[2:]).String()
 }
 
 // VMGenerateTAPName generates a TAP device name from network and VM names.
