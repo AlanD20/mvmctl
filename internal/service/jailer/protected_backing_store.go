@@ -435,11 +435,6 @@ func (admission *protectedBackingAdmission) protect(
 	if err := lease.admitDisk(ctx); err != nil {
 		return nil, err
 	}
-	if lease.record.Phase == "growing" {
-		if err := lease.finishGrow(ctx); err != nil {
-			return nil, err
-		}
-	}
 	if lease.record.Phase != "ready" || (expectedBytes != 0 && uint64(lease.record.Backing.Size) != expectedBytes) {
 		return nil, managedVMResourceValidationError("protected backing size or phase differs from requested state")
 	}
@@ -571,17 +566,31 @@ func pinProtectedStoreMode(
 }
 
 func (lease *protectedBackingLease) admitDisk(ctx context.Context) error {
+	return lease.admitDiskWithGrowth(ctx, realProtectedBackingGrowthDeps())
+}
+
+func (lease *protectedBackingLease) admitDiskWithGrowth(ctx context.Context, deps protectedBackingGrowthDeps) error {
+	if lease.record.Phase == "growing" {
+		return lease.finishGrow(ctx, deps)
+	}
+
 	identity, err := protectedIdentity(lease.fd)
 	if err != nil || !sameProtectedNode(identity, lease.record.Backing) {
 		return managedVMResourceAtomicError("protected backing inode changed", err)
 	}
-	if identity.Size != lease.record.Backing.Size &&
-		(lease.record.Phase != "growing" || uint64(identity.Size) != lease.record.GrowBytes) {
+	if identity.Size != lease.record.Backing.Size || lease.record.GrowBytes != 0 {
 		return managedVMResourceValidationError("protected backing length changed outside its grow transaction")
 	}
 	if err := verifyProtectedACL(ctx, lease.fd, lease.record.References); err != nil {
 		return err
 	}
 	lease.identity, err = stableManagedVMConfigStat(ctx, realManagedFirecrackerConfigDeps(), lease.fd)
-	return err
+	if err != nil {
+		return err
+	}
+	if lease.record.Phase == "ready" && lease.canGrow() {
+		// A prior grow may have published this record before its directory sync failed.
+		return deps.sealRecord(ctx, lease.metadataFD)
+	}
+	return nil
 }

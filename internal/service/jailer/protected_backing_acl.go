@@ -250,51 +250,6 @@ func (lease *protectedBackingLease) finishACL(ctx context.Context) error {
 	return err
 }
 
-// Grow changes the protected inode only while no VM retains access. Filesystem-level growth is
-// a separate named consumer operation; this method establishes the backing-file transaction.
-func (lease *protectedBackingLease) Grow(ctx context.Context, targetBytes uint64) error {
-	lease.mu.Lock()
-	defer lease.mu.Unlock()
-	if lease.record.Kind != protectedBackingRootfs && lease.record.Kind != protectedBackingVolume {
-		return managedVMResourceValidationError("immutable launch backing cannot grow")
-	}
-	if err := lease.active(ctx); err != nil {
-		return err
-	}
-	if len(lease.record.References) != 0 || targetBytes < uint64(lease.record.Backing.Size) ||
-		targetBytes > math.MaxInt64 || (lease.record.Kind == protectedBackingRootfs && targetBytes > managedVMRootfsMaxBytes) {
-		return managedVMResourceValidationError("protected backing growth requires unreferenced valid grow-only intent")
-	}
-	lease.record.Phase = "growing"
-	lease.record.GrowBytes = targetBytes
-	if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", lease.record); err != nil {
-		return err
-	}
-	return lease.finishGrow(ctx)
-}
-
-func (lease *protectedBackingLease) finishGrow(ctx context.Context) error {
-	if len(lease.record.References) != 0 || lease.record.GrowBytes < uint64(lease.record.Backing.Size) ||
-		lease.record.GrowBytes > math.MaxInt64 {
-		return managedVMResourceValidationError("protected backing grow record is invalid")
-	}
-	if err := unix.Ftruncate(lease.fd, int64(lease.record.GrowBytes)); err != nil {
-		return managedVMResourceAtomicError("grow protected backing inode", err)
-	}
-	if err := unix.Fsync(lease.fd); err != nil {
-		return managedVMResourceAtomicError("sync grown protected backing", err)
-	}
-	lease.record.Backing.Size = int64(lease.record.GrowBytes)
-	lease.record.GrowBytes = 0
-	lease.record.Phase = "ready"
-	if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", lease.record); err != nil {
-		return err
-	}
-	var err error
-	lease.identity, err = stableManagedVMConfigStat(ctx, realManagedFirecrackerConfigDeps(), lease.fd)
-	return err
-}
-
 func (lease *protectedBackingLease) Remove(ctx context.Context) error {
 	lease.mu.Lock()
 	defer lease.mu.Unlock()

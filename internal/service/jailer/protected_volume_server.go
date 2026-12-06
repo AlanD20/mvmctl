@@ -136,13 +136,19 @@ func (server *ProtectedVolumeServer) Grow(
 		return ProtectedVolumeInspectResult{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, raw.Release()) }()
-	if request.TargetBytes < raw.identity.size {
+	return raw.grow(ctx, storage.cache, request.TargetBytes, syncGrownBacking)
+}
+
+func (raw *initialRawVolume) grow(
+	ctx context.Context, cache *managedCacheLease, target uint64, syncBacking func(context.Context, int) error,
+) (ProtectedVolumeInspectResult, error) {
+	if target < raw.identity.size {
 		return ProtectedVolumeInspectResult{}, managedVMResourceValidationError("volume storage cannot be shrunk")
 	}
-	if err := raw.requireCurrentName(ctx, storage.cache); err != nil {
+	if err := raw.requireCurrentNameAtSize(ctx, cache, raw.identity.size); err != nil {
 		return ProtectedVolumeInspectResult{}, err
 	}
-	if request.TargetBytes > raw.identity.size {
+	if target > raw.identity.size {
 		if err := ctx.Err(); err != nil {
 			return ProtectedVolumeInspectResult{}, err
 		}
@@ -150,7 +156,7 @@ func (server *ProtectedVolumeServer) Grow(
 			raw.fd,
 			0,
 			int64(raw.identity.size),
-			int64(request.TargetBytes-raw.identity.size),
+			int64(target-raw.identity.size),
 		); err != nil {
 			return ProtectedVolumeInspectResult{}, managedVMResourceAtomicError("grow pinned initial raw volume", err)
 		}
@@ -158,16 +164,16 @@ func (server *ProtectedVolumeServer) Grow(
 			return ProtectedVolumeInspectResult{}, err
 		}
 	}
-	result, err := inspectProtectedVolumeFD(ctx, request.VolumeID, raw.fd, false)
+	result, err := inspectProtectedVolumeFD(ctx, raw.id, raw.fd, false)
 	if err != nil {
 		return ProtectedVolumeInspectResult{}, err
 	}
-	if result.LogicalBytes != request.TargetBytes {
+	if result.LogicalBytes != target {
 		return ProtectedVolumeInspectResult{}, managedVMResourceValidationError(
 			"initial raw volume changed during growth",
 		)
 	}
-	if err := raw.requireCurrentName(ctx, storage.cache); err != nil {
+	if err := raw.requireCurrentNameAtSize(ctx, cache, target); err != nil {
 		return ProtectedVolumeInspectResult{}, err
 	}
 	return result, nil
@@ -328,7 +334,13 @@ func initialVolumeMountID(fd int) (uint64, error) {
 	return stat.Mnt_id, nil
 }
 
-func (raw *initialRawVolume) requireCurrentName(ctx context.Context, cache *managedCacheLease) (returnErr error) {
+func (raw *initialRawVolume) requireCurrentName(ctx context.Context, cache *managedCacheLease) error {
+	return raw.requireCurrentNameAtSize(ctx, cache, 0)
+}
+
+func (raw *initialRawVolume) requireCurrentNameAtSize(
+	ctx context.Context, cache *managedCacheLease, expectedBytes uint64,
+) (returnErr error) {
 	directory, err := openManagedVMResourceDirectory(ctx, cache.deps, cache.cacheFD,
 		"volumes", "volume store", cache.ownerUID)
 	if err != nil {
@@ -352,6 +364,9 @@ func (raw *initialRawVolume) requireCurrentName(ctx context.Context, cache *mana
 	}
 	if !sameInitialVolumeObject(raw.identity, current) || mountID != raw.mountID {
 		return managedVMResourceValidationError("initial raw volume pathname changed while admitted")
+	}
+	if expectedBytes != 0 && current.size != expectedBytes {
+		return managedVMResourceValidationError("initial raw volume extent changed while admitted")
 	}
 	return nil
 }
