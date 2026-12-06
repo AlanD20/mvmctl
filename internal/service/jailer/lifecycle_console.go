@@ -48,41 +48,54 @@ func RunLaunchConsole(ctx context.Context, args []string) (returnErr error) {
 	if err != nil || len(groups) != 0 {
 		return processAuthorityError("", "console supplementary groups must be empty", err)
 	}
-	setupCtx, cancel := context.WithTimeout(ctx, launchChildSetupBudget)
-	defer cancel()
+	authenticationCtx, cancelAuthentication := context.WithTimeout(ctx, launchChildSetupBudget)
+	defer cancelAuthentication()
 	// Console deliberately uses the same fixed gate/setup slots as the launch child; this
 	// authentication admits only inherited Unix sockets created by this process's root parent.
-	if err := authenticateLaunchChildParent(setupCtx); err != nil {
+	if err := authenticateLaunchChildParent(authenticationCtx); err != nil {
 		return err
 	}
 	gate := os.NewFile(launchChildGateFD, "console-child-gate")
-	setup := os.NewFile(launchChildSetupFD, "console-child-setup")
 	ptyFile := os.NewFile(launchConsolePTYFD, "console-child-pty")
 	defer func() {
-		returnErr = errors.Join(returnErr, gate.Close(), setup.Close(), ptyFile.Close())
+		returnErr = errors.Join(returnErr, gate.Close(), ptyFile.Close())
 	}()
+	// The readiness acknowledgement uses the Go poller for its write deadline.
+	if err := unix.SetNonblock(launchChildSetupFD, true); err != nil {
+		return errors.Join(err, unix.Close(launchChildSetupFD))
+	}
+	setup := os.NewFile(launchChildSetupFD, "console-child-setup")
+	defer func() { returnErr = errors.Join(returnErr, setup.Close()) }()
 	if _, err := unix.FcntlInt(launchConsolePTYFD, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
 		return err
 	}
 	if _, err := unix.IoctlGetInt(launchConsolePTYFD, unix.TIOCGPTN); err != nil {
 		return processAuthorityError("", "console inherited descriptor is not a PTY master", err)
 	}
-	executable, err := system.PinSystemExecutable(setupCtx)
+	executable, err := system.PinSystemExecutable(authenticationCtx)
 	if err != nil {
 		return err
 	}
-	if err := executable.Release(setupCtx); err != nil {
+	if err := executable.Release(authenticationCtx); err != nil {
 		return err
 	}
 	// Registration needs a live challenge acknowledgement before durable launching exists.
 	// Setup then transfers pinned outputs, still behind the external-effect release gate.
 	challenge := make([]byte, blockedLaunchChallengeBytes)
-	if err := readBlockedLaunchGateFull(setupCtx, launchChildGateFD, challenge); err != nil {
+	if err := readBlockedLaunchGateFull(authenticationCtx, launchChildGateFD, challenge); err != nil {
 		return processAuthorityError("", "read console launch challenge", err)
 	}
-	if err := writeBlockedLaunchGateFull(setupCtx, launchChildGateFD, challenge); err != nil {
+	if err := writeBlockedLaunchGateFull(authenticationCtx, launchChildGateFD, challenge); err != nil {
 		return processAuthorityError("", "acknowledge console launch challenge", err)
 	}
+	cancelAuthentication()
+	// The root parent prepares the outputs before sending the atomic descriptor packet.
+	// Its cancellation closes the channel. Start the I/O budget once the packet is ready.
+	if err := waitBlockedLaunchGate(ctx, launchChildSetupFD, unix.POLLIN); err != nil {
+		return processAuthorityError("", "await console descriptor packet", err)
+	}
+	setupCtx, cancelSetup := context.WithTimeout(ctx, launchChildSetupBudget)
+	defer cancelSetup()
 	plan, fds, err := receiveLaunchConsolePlan(setupCtx)
 	if err != nil {
 		return err
@@ -92,18 +105,30 @@ func RunLaunchConsole(ctx context.Context, args []string) (returnErr error) {
 	defer func() {
 		returnErr = errors.Join(returnErr, runtimeDirectory.Close(), logFile.Close())
 	}()
-	if err := writeBlockedLaunchGateFull(setupCtx, launchChildSetupFD, []byte{1}); err != nil {
-		return processAuthorityError(plan.VMID, "acknowledge console descriptor setup", err)
+	if err := awaitLaunchConsoleRelease(ctx, setupCtx, plan.VMID, launchChildGateFD, launchChildSetupFD); err != nil {
+		return err
 	}
+	cancelSetup()
+	listenerCtx, cancelListener := context.WithTimeout(ctx, launchChildSetupBudget)
+	defer cancelListener()
+	unix.Umask(0077)
+	return console.RunDescriptors(ctx, listenerCtx, ptyFile, logFile, runtimeDirectory, setup)
+}
+
+func awaitLaunchConsoleRelease(ctx, setupCtx context.Context, vmID string, gateFD, setupFD int) error {
+	if err := writeBlockedLaunchGateFull(setupCtx, setupFD, []byte{1}); err != nil {
+		return processAuthorityError(vmID, "acknowledge console descriptor setup", err)
+	}
+	// Root still owns topology and backing preparation. Abort closes the gate, and
+	// only the exact release byte permits the relay to create its socket and PID mirror.
 	release := []byte{0}
-	if err := readBlockedLaunchGateFull(setupCtx, launchChildGateFD, release); err != nil {
-		return processAuthorityError(plan.VMID, "console release gate closed before handoff", err)
+	if err := readBlockedLaunchGateFull(ctx, gateFD, release); err != nil {
+		return processAuthorityError(vmID, "console release gate closed before handoff", err)
 	}
 	if release[0] != blockedLaunchReleaseByte {
-		return processAuthorityError(plan.VMID, "invalid console release byte", nil)
+		return processAuthorityError(vmID, "invalid console release byte", nil)
 	}
-	unix.Umask(0077)
-	return console.RunDescriptors(ctx, ptyFile, logFile, runtimeDirectory, setup)
+	return nil
 }
 
 func receiveLaunchConsolePlan(ctx context.Context) (_ launchConsolePlan, descriptors []int, returnErr error) {
