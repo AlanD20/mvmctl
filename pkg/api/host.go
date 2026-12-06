@@ -282,7 +282,7 @@ func (op *Operation) HostReset(ctx context.Context) ([]string, error) {
 // HostGetRunningVMs returns the caller's root-observed running VMs, including records absent from SQLite.
 // This preflight is not host-wide quiescence authority; each network removal independently checks root references.
 func (op *Operation) HostGetRunningVMs(ctx context.Context) ([]*model.VMItem, error) {
-	inventory, err := jailer.NewRuntimeOwnerInventoryClient().Observe(ctx)
+	runningIDs, err := jailer.NewRuntimeOwnerInventoryClient().Observe(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -294,14 +294,11 @@ func (op *Operation) HostGetRunningVMs(ctx context.Context) ([]*model.VMItem, er
 	for _, item := range localVMs {
 		byID[item.ID] = item
 	}
-	running := make([]*model.VMItem, 0)
-	for _, observed := range inventory.VMs {
-		if observed.Status != jailer.RuntimeStatusRunning {
-			continue
-		}
-		item := byID[observed.VMID]
+	running := make([]*model.VMItem, 0, len(runningIDs))
+	for _, vmID := range runningIDs {
+		item := byID[vmID]
 		if item == nil {
-			item = &model.VMItem{ID: observed.VMID, Name: observed.VMID}
+			item = &model.VMItem{ID: vmID, Name: vmID}
 		}
 		item.Status = model.VMStatusRunning
 		running = append(running, item)

@@ -2,13 +2,11 @@ package jailer
 
 import (
 	"context"
-	"io"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-
-	"mvmctl/internal/lib/privilegedwire"
 )
 
 // RuntimeOwnerInventoryServer observes root-owned records without a user-database selection.
@@ -21,12 +19,22 @@ func NewRuntimeOwnerInventoryServer() *RuntimeOwnerInventoryServer {
 	return &RuntimeOwnerInventoryServer{authority: newInstanceAuthority()}
 }
 
-// Observe retains the index across enumeration and observation so newly published records cannot be omitted.
-// Every process observation uses the existing pidfd-bound observer; no recovery or signaling occurs here.
+// Observe holds the root index across a complete owner-scoped scan for each page. The running ID digest
+// detects a changed projection between pages. Per-VM status observations are live even while the index is held.
 func (server *RuntimeOwnerInventoryServer) Observe(
 	ctx context.Context,
 	caller RuntimeStatusCaller,
-	_ RuntimeOwnerInventoryRequest,
+	request RuntimeOwnerInventoryRequest,
+) (RuntimeOwnerInventoryResult, error) {
+	return server.observeWithDeps(ctx, caller, request, realProcessRecoveryDeps(), realProcessIdentityVerifierDeps())
+}
+
+func (server *RuntimeOwnerInventoryServer) observeWithDeps(
+	ctx context.Context,
+	caller RuntimeStatusCaller,
+	request RuntimeOwnerInventoryRequest,
+	recovery processRecoveryDeps,
+	identity processIdentityVerifierDeps,
 ) (result RuntimeOwnerInventoryResult, returnErr error) {
 	defer func() {
 		if returnErr != nil {
@@ -40,6 +48,9 @@ func (server *RuntimeOwnerInventoryServer) Observe(
 	if err := ctx.Err(); err != nil {
 		return result, runtimeStatusUnavailableError("", "runtime owner inventory context ended", err)
 	}
+	if err := request.Validate(); err != nil {
+		return result, err
+	}
 	privateCaller := instanceCaller{uid: caller.UID, gid: caller.GID}
 	if err := validateInstanceCaller(privateCaller); err != nil {
 		return result, err
@@ -48,8 +59,6 @@ func (server *RuntimeOwnerInventoryServer) Observe(
 		return result, runtimeStatusUnavailableError("", "runtime owner inventory server is not active", nil)
 	}
 	authority := server.authority
-	identity := realProcessIdentityVerifierDeps()
-	recovery := realProcessRecoveryDeps()
 	bootID, err := identity.readBootID(ctx)
 	if err != nil || !hostBootIDPattern.MatchString(bootID) {
 		return result, runtimeStatusUnavailableError("", "read runtime owner inventory boot identity", err)
@@ -87,9 +96,8 @@ func (server *RuntimeOwnerInventoryServer) Observe(
 		returnErr = appendInstanceOperationError(returnErr, "close runtime inventory state",
 			closeInstanceFDs(context.WithoutCancel(ctx), roots.deps, roots.retained))
 	}()
-	result.VMs = make([]RuntimeStatusObservation, 0)
 	if !found {
-		return result, nil
+		return newRuntimeOwnerInventoryPage(request, []string{})
 	}
 	ownerNames, err := roots.deps.readDirNames(ctx, roots.stateFD)
 	if err != nil {
@@ -104,7 +112,7 @@ func (server *RuntimeOwnerInventoryServer) Observe(
 		ownerFound = ownerFound || uid == caller.UID
 	}
 	if !ownerFound {
-		return result, nil
+		return newRuntimeOwnerInventoryPage(request, []string{})
 	}
 	fd, err := openInstanceDirectory(ctx, roots.deps, roots.stateFD, strconv.FormatUint(uint64(caller.UID), 10),
 		false, instancePrivateDirectory, roots.policy)
@@ -139,6 +147,7 @@ func (server *RuntimeOwnerInventoryServer) Observe(
 	if err != nil {
 		return result, err
 	}
+	running := make([]string, 0)
 	for _, id := range ids {
 		if owner, exists := owners[id]; !exists || owner != caller.UID {
 			return result, instanceAtomicError("runtime inventory ownership changed while locked", nil)
@@ -150,14 +159,38 @@ func (server *RuntimeOwnerInventoryServer) Observe(
 		if err != nil {
 			return result, err
 		}
-		result.VMs = append(result.VMs, RuntimeStatusObservation{VMID: id, Status: RuntimeStatus(status)})
+		switch status {
+		case runtimeStatusRunning:
+			running = append(running, id)
+		case runtimeStatusStopped, runtimeStatusCrashed:
+		default:
+			return result, runtimeStatusUnavailableError(id, "runtime owner inventory observation is unavailable", nil)
+		}
 	}
-	if err := result.Validate(); err != nil {
-		return result, err
+	return newRuntimeOwnerInventoryPage(request, running)
+}
+
+func newRuntimeOwnerInventoryPage(
+	request RuntimeOwnerInventoryRequest, running []string,
+) (RuntimeOwnerInventoryResult, error) {
+	digest := runtimeOwnerInventoryDigest(running)
+	if request.Digest != "" && digest != request.Digest {
+		return RuntimeOwnerInventoryResult{},
+			runtimeStatusUnavailableError("", "running VM inventory changed during observation; retry", nil)
 	}
-	// Apply the existing transport's exact response bounds without truncating a caller's inventory.
-	if err := privilegedwire.EncodeSuccess(ctx, io.Discard, RuntimeOwnerInventoryAction, result); err != nil {
-		return result, runtimeStatusUnavailableError("", "runtime owner inventory exceeds response bounds", err)
+	start := 0
+	if request.AfterVMID != "" {
+		index, found := slices.BinarySearch(running, request.AfterVMID)
+		if !found || (index+1)%runtimeOwnerInventoryPageSize != 0 {
+			return RuntimeOwnerInventoryResult{},
+				runtimeStatusUnavailableError("", "runtime owner inventory cursor is not a page boundary", nil)
+		}
+		start = index + 1
+	}
+	end := min(start+runtimeOwnerInventoryPageSize, len(running))
+	result := RuntimeOwnerInventoryResult{VMIDs: running[start:end], Digest: digest, More: end < len(running)}
+	if err := result.Validate(request); err != nil {
+		return RuntimeOwnerInventoryResult{}, err
 	}
 	return result, nil
 }

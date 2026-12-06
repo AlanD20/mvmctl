@@ -19,24 +19,52 @@ func NewRuntimeOwnerInventoryClient() *RuntimeOwnerInventoryClient {
 	return &RuntimeOwnerInventoryClient{transport: system.PrivilegedControlTransport{}}
 }
 
-// Observe accepts no VM selection; the receiver derives the owner from the authenticated control peer.
-func (client *RuntimeOwnerInventoryClient) Observe(ctx context.Context) (RuntimeOwnerInventoryResult, error) {
+// Observe returns the complete, ordered set of caller-owned running VM IDs or an error.
+// A continuation is valid only while complete observations have the same running membership.
+func (client *RuntimeOwnerInventoryClient) Observe(ctx context.Context) ([]string, error) {
 	if ctx == nil {
-		return RuntimeOwnerInventoryResult{}, instanceValidationError("runtime owner inventory context is required")
-	}
-	if err := ctx.Err(); err != nil {
-		return RuntimeOwnerInventoryResult{}, runtimeStatusUnavailableError("", "runtime inventory context ended", err)
+		return nil, instanceValidationError("runtime owner inventory context is required")
 	}
 	if client == nil {
-		return RuntimeOwnerInventoryResult{}, runtimeStatusUnavailableError(
-			"",
-			"runtime inventory client is inactive",
-			nil,
-		)
+		return nil, runtimeStatusUnavailableError("", "runtime inventory client is inactive", nil)
 	}
+	return readRuntimeOwnerInventory(ctx, client.observePage)
+}
+
+func readRuntimeOwnerInventory(
+	ctx context.Context,
+	observePage func(context.Context, RuntimeOwnerInventoryRequest) (RuntimeOwnerInventoryResult, error),
+) ([]string, error) {
+	running := make([]string, 0)
+	request := RuntimeOwnerInventoryRequest{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, runtimeStatusUnavailableError("", "runtime inventory context ended", err)
+		}
+		page, err := observePage(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		if err := page.Validate(request); err != nil {
+			return nil, err
+		}
+		running = append(running, page.VMIDs...)
+		if !page.More {
+			if runtimeOwnerInventoryDigest(running) != page.Digest {
+				return nil, runtimeStatusUnavailableError("", "runtime owner inventory response is incomplete", nil)
+			}
+			return running, nil
+		}
+		request = RuntimeOwnerInventoryRequest{AfterVMID: page.VMIDs[len(page.VMIDs)-1], Digest: page.Digest}
+	}
+}
+
+func (client *RuntimeOwnerInventoryClient) observePage(
+	ctx context.Context, pageRequest RuntimeOwnerInventoryRequest,
+) (RuntimeOwnerInventoryResult, error) {
 	var frame bytes.Buffer
 	if err := privilegedwire.EncodeRequest(ctx, &frame, RuntimeOwnerInventoryAction,
-		RuntimeOwnerInventoryRequest{}, 0); err != nil {
+		pageRequest, 0); err != nil {
 		return RuntimeOwnerInventoryResult{}, err
 	}
 	request, err := system.NewPrivilegedControlRequest(RuntimeOwnerInventoryAction, frame.Bytes(), 0, nil)
@@ -57,9 +85,5 @@ func (client *RuntimeOwnerInventoryClient) Observe(ctx context.Context) (Runtime
 	if err := response.OperationError(); err != nil {
 		return RuntimeOwnerInventoryResult{}, err
 	}
-	result := response.Result()
-	if err := result.Validate(); err != nil {
-		return RuntimeOwnerInventoryResult{}, err
-	}
-	return result, nil
+	return response.Result(), nil
 }
