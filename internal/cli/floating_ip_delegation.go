@@ -58,12 +58,12 @@ func newFloatingIPDelegationCmd(
 				return err
 			}
 			if !common.RecordListResult(items) {
-				common.RenderListing(items, floatingIPDelegationColumns,
-					common.Cli.ResolveListingStyle(cmd.Context(), configAPI, long))
+				style := common.Cli.ResolveListingStyle(cmd.Context(), configAPI, long)
+				common.RenderListing(items, floatingIPDelegationColumns(style), style)
 			}
 			return nil
 		}}
-	list.Flags().BoolVar(&long, "long", false, "Show stored incarnation and lease policy")
+	list.Flags().BoolVar(&long, "long", false, "Show full grant IDs, stored incarnation and lease policy")
 	cmd.AddCommand(list)
 	cmd.AddCommand(&cobra.Command{Use: "inspect GRANT_ID", Short: "Inspect an exact stored grant",
 		Args: cobra.ExactArgs(1), ValidArgsFunction: cobra.NoFileCompletions,
@@ -94,28 +94,36 @@ func newFloatingIPDelegationCmd(
 	return cmd
 }
 
-var floatingIPDelegationColumns = []common.ListingColumn{
-	{Header: "ID", Extract: func(v any) string { return common.Cli.FormatID(v.(*model.FloatingIPDelegationItem).ID) }},
-	{
-		Header:  "VM",
-		Extract: func(v any) string { return common.Cli.FormatID(v.(*model.FloatingIPDelegationItem).VMID) },
-	},
-	{Header: "Method", Extract: func(v any) string { return v.(*model.FloatingIPDelegationItem).Method }},
-	{Header: "State", Extract: func(v any) string { return v.(*model.FloatingIPDelegationItem).State }},
-	{
-		Header:  "Lease",
-		Extract: func(v any) string { return v.(*model.FloatingIPDelegationItem).LeaseDuration.String() },
-	},
-	{
-		Header:   "Revision",
-		Extract:  func(v any) string { return fmt.Sprint(v.(*model.FloatingIPDelegationItem).Revision) },
-		LongOnly: true,
-	},
-	{
-		Header:   "Launch",
-		Extract:  func(v any) string { return fmt.Sprint(v.(*model.FloatingIPDelegationItem).LaunchGeneration) },
-		LongOnly: true,
-	},
+func floatingIPDelegationColumns(style string) []common.ListingColumn {
+	return []common.ListingColumn{
+		{Header: "ID", Extract: func(v any) string {
+			id := v.(*model.FloatingIPDelegationItem).ID
+			if style == "long" {
+				return id
+			}
+			return common.Cli.FormatID(id)
+		}},
+		{
+			Header:  "VM",
+			Extract: func(v any) string { return common.Cli.FormatID(v.(*model.FloatingIPDelegationItem).VMID) },
+		},
+		{Header: "Method", Extract: func(v any) string { return v.(*model.FloatingIPDelegationItem).Method }},
+		{Header: "State", Extract: func(v any) string { return v.(*model.FloatingIPDelegationItem).State }},
+		{
+			Header:  "Lease",
+			Extract: func(v any) string { return v.(*model.FloatingIPDelegationItem).LeaseDuration.String() },
+		},
+		{
+			Header:   "Revision",
+			Extract:  func(v any) string { return fmt.Sprint(v.(*model.FloatingIPDelegationItem).Revision) },
+			LongOnly: true,
+		},
+		{
+			Header:   "Launch",
+			Extract:  func(v any) string { return fmt.Sprint(v.(*model.FloatingIPDelegationItem).LaunchGeneration) },
+			LongOnly: true,
+		},
+	}
 }
 
 func completeFloatingIPResources(cmd *cobra.Command, _ []string, prefix string) ([]string, cobra.ShellCompDirective) {

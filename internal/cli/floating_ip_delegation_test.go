@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +15,7 @@ import (
 
 type delegationCLIRecorder struct {
 	grant   inputs.FloatingIPDelegationGrantInput
+	listed  []*model.FloatingIPDelegationItem
 	revoked string
 }
 
@@ -23,7 +26,7 @@ func (r *delegationCLIRecorder) FloatingIPDelegationGrant(_ context.Context,
 }
 func (r *delegationCLIRecorder) FloatingIPDelegationList(context.Context,
 	inputs.FloatingIPInput) ([]*model.FloatingIPDelegationItem, error) {
-	return []*model.FloatingIPDelegationItem{}, nil
+	return r.listed, nil
 }
 func (r *delegationCLIRecorder) FloatingIPDelegationGet(context.Context,
 	inputs.FloatingIPDelegationInput) (*model.FloatingIPDelegationItem, error) {
@@ -51,6 +54,30 @@ func TestFloatingIPDelegationCLIForwardsExplicitPermissionWithoutImplicitLease(t
 	command.SetArgs([]string{"grant", "vip", "--vm", "control-1", "--method", "associate"})
 	require.NoError(t, command.ExecuteContext(t.Context()))
 	assert.Empty(t, recorder.grant.Lease, "CLI must not invent an association lease")
+}
+
+func TestFloatingIPDelegationLongListShowsExactGrantID(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	recorder := &delegationCLIRecorder{listed: []*model.FloatingIPDelegationItem{{ID: id}}}
+	selected := "managed"
+	runList := func(args ...string) string {
+		command := newFloatingIPDelegationCmd(recorder, nil, &selected)
+		command.SetArgs(append([]string{"ls", "vip"}, args...))
+		output, err := os.Create(filepath.Join(t.TempDir(), "output"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = output.Close() })
+		original := os.Stdout
+		os.Stdout = output
+		defer func() { os.Stdout = original }()
+		require.NoError(t, command.ExecuteContext(t.Context()))
+		rendered, err := os.ReadFile(output.Name())
+		require.NoError(t, err)
+		return string(rendered)
+	}
+	short := runList()
+	assert.Contains(t, short, id[:6])
+	assert.NotContains(t, short, id)
+	assert.Contains(t, runList("--long"), id)
 }
 
 func (r *delegationCLIRecorder) FloatingIPDelegationEnsure(context.Context,

@@ -77,8 +77,8 @@ not claim the address, renew ownership or prove worker readiness.
 
 Each grant binds one resource, method and current VM incarnation under the same operator and network. A guest
 cannot allocate resources, create grants, select another owner or call arbitrary host commands. Restart or restore
-does not transfer a grant to a new incarnation. Use the complete lowercase grant ID from inspection to inspect or
-revoke a delegation; prefixes and names are not accepted for those commands. Revocation fences ownership sustained
+does not transfer a grant to a new incarnation. Use the complete lowercase grant ID from `delegation ls --long` or `delegation ls --json` to inspect or
+revoke a delegation. Revocation fences ownership sustained
 by that exact grant and can finish after its VM stops. Revoking an unrelated grant does not fence an independent
 operator assignment. A current release grant for the owning VM can explicitly release its persistent assignment.
 A revoked ID cannot be reactivated.
