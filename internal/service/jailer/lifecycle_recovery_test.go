@@ -34,6 +34,7 @@ func TestVMRootfsExportRootCleanedLifecycleRetriesFailedRetirement(t *testing.T)
 		vmID:              testVMID,
 		networkPlacement:  model.VMNetworkPlacementManaged,
 		lifecycle:         instanceLifecycleCleaned,
+		stoppedRelease:    testReleaseIdentity(),
 		launchGeneration:  progress.Generation,
 		cleanupGeneration: progress.Generation,
 	}

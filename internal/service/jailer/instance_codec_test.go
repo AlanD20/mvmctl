@@ -478,6 +478,41 @@ func TestInstanceLifecycleTransitionsPreserveOnlyStateAuthority(t *testing.T) {
 	assert.Equal(t, testAuthorityGID, relaunched.launch.ownerGID)
 }
 
+func TestInstanceRelaunchRequiresBothRecordedBinaryDigests(t *testing.T) {
+	t.Parallel()
+
+	caller := testInstanceCaller()
+	launching := testLaunchingInstanceRecord()
+	cleaning, err := beginInstanceCleanup(caller, launching)
+	require.NoError(t, err)
+	stopped, err := completeInstanceCleanup(cleaning)
+	require.NoError(t, err)
+	raw, err := encodeInstanceRecord(stopped)
+	require.NoError(t, err)
+	persisted, err := decodeInstanceRecord(raw)
+	require.NoError(t, err)
+	tests := map[string]func(*releaseIdentity){
+		"Firecracker": func(release *releaseIdentity) { release.firecrackerSHA256 = strings.Repeat("0", 64) },
+		"Jailer":      func(release *releaseIdentity) { release.jailerSHA256 = strings.Repeat("0", 64) },
+	}
+	for name, modify := range tests {
+		t.Run(name, func(t *testing.T) {
+			admitted := launching.launch.release
+			modify(&admitted)
+			_, err := registerLaunchingInstanceRecord(
+				caller, testLaunchIntent(false), testLaunchProcessLocators(false), admitted, &persisted,
+			)
+			require.ErrorContains(t, err, "release differs from recorded Firecracker and Jailer pair")
+		})
+	}
+	admitted := launching.launch.release
+	relaunched, err := registerLaunchingInstanceRecord(
+		caller, testLaunchIntent(false), testLaunchProcessLocators(false), admitted, &persisted,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, admitted, relaunched.launch.release)
+}
+
 func TestInstanceLifecycleCanAbortBeforeActivation(t *testing.T) {
 	t.Parallel()
 
@@ -627,6 +662,7 @@ func TestInstanceRelaunchRejectsExhaustedGeneration(t *testing.T) {
 		vmID:              testVMID,
 		networkPlacement:  model.VMNetworkPlacementManaged,
 		lifecycle:         instanceLifecycleCleaned,
+		stoppedRelease:    testReleaseIdentity(),
 		retirement:        instanceRetirementNone,
 		launchGeneration:  math.MaxUint64,
 		cleanupGeneration: math.MaxUint64,

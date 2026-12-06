@@ -10,11 +10,15 @@ import (
 )
 
 // VMSnapshotServer composes root-owned producer, backing, and immutable-store authority.
-type VMSnapshotServer struct{ instances *instanceAuthority }
+type VMSnapshotServer struct {
+	releases  *releaseAuthority
+	instances *instanceAuthority
+}
 
 // NewVMSnapshotServer constructs the fixed privileged snapshot receiver.
 func NewVMSnapshotServer() *VMSnapshotServer {
-	return &VMSnapshotServer{instances: newInstanceAuthority()}
+	releases := newReleaseAuthority()
+	return &VMSnapshotServer{releases: releases, instances: releases.instances}
 }
 
 func pinSnapshotCache(ctx context.Context, caller instanceCaller, locator string) (*managedCacheLease, error) {

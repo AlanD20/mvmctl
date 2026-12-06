@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -117,6 +119,61 @@ func TestReleaseAuthorityRemoveInstalledUsesExactManifestIdentityForReferences(t
 		assert.Equal(t, errs.ClassConflict, domainErr.Class)
 		assert.DirExists(t, fixture.store.slotPath)
 	})
+}
+
+func TestReleaseAuthorityRemoveInstalledWaitsForDurableVMRetirement(t *testing.T) {
+	t.Parallel()
+
+	fixture := newTrustedReleaseRemovalFixture(t)
+	release, err := fixture.manifest.releaseIdentity()
+	require.NoError(t, err)
+	launching := testLaunchingInstanceRecord()
+	launching.launch.release = release
+	cleaning, err := beginInstanceCleanup(testInstanceCaller(), launching)
+	require.NoError(t, err)
+	stopped, err := completeInstanceCleanup(cleaning)
+	require.NoError(t, err)
+	for _, retirement := range []instanceRetirement{instanceRetirementNone, instanceRetirementPending} {
+		stopped.retirement = retirement
+		writeTestAuthorityRecord(t, fixture.instanceRoot, stopped)
+		removed, err := fixture.authority.removeInstalled(t.Context(), fixture.store.slot)
+		require.Error(t, err)
+		assert.Equal(t, errs.ClassConflict, errs.AsDomainError(err).Class)
+		assert.False(t, removed)
+		assert.DirExists(t, fixture.store.slotPath)
+	}
+
+	stopped, err = completeInstanceRetirement(stopped)
+	require.NoError(t, err)
+	writeTestAuthorityRecord(t, fixture.instanceRoot, stopped)
+	instanceDirs := filepath.Join(fixture.instanceRoot, "var/lib/mvmctl/instances/1000")
+	state, err := os.Open(instanceDirs)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, state.Close()) }()
+	var instanceDirStat unix.Stat_t
+	require.NoError(t, unix.Fstat(int(state.Fd()), &instanceDirStat))
+	syncCompleted := false
+	realSync := fixture.authority.instances.deps.fsync
+	fixture.authority.instances.deps.fsync = func(ctx context.Context, fd int) error {
+		var stat unix.Stat_t
+		if err := unix.Fstat(fd, &stat); err != nil {
+			return err
+		}
+		if stat.Dev == instanceDirStat.Dev && stat.Ino == instanceDirStat.Ino && !syncCompleted {
+			return unix.EIO
+		}
+		return realSync(ctx, fd)
+	}
+	removed, err := fixture.authority.removeInstalled(t.Context(), fixture.store.slot)
+	require.ErrorIs(t, err, unix.EIO)
+	assert.False(t, removed)
+	assert.DirExists(t, fixture.store.slotPath)
+
+	syncCompleted = true
+	removed, err = fixture.authority.removeInstalled(t.Context(), fixture.store.slot)
+	require.NoError(t, err)
+	assert.True(t, removed)
+	assert.NoDirExists(t, fixture.store.slotPath)
 }
 
 func TestReleaseAuthorityRemoveInstalledRejectsCorruptReferenceAuthority(t *testing.T) {

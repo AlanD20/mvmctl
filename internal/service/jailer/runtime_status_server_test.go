@@ -77,6 +77,7 @@ func runtimeStatusCleanedRecord() instanceRecord {
 		vmID:              testVMID,
 		networkPlacement:  model.VMNetworkPlacementManaged,
 		lifecycle:         instanceLifecycleCleaned,
+		stoppedRelease:    testReleaseIdentity(),
 		launchGeneration:  1,
 		cleanupGeneration: 1,
 	}

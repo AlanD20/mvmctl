@@ -84,7 +84,8 @@ func TestVMRemoveFencesCleanedGenerationAndRetriesCompletedRetirement(t *testing
 	}
 	denyRelaunch(t)
 
-	record.retirement = instanceRetirementComplete
+	record, err = completeInstanceRetirement(record)
+	require.NoError(t, err)
 	writeTestAuthorityRecord(t, root, record)
 	server := &VMLifecycleServer{instances: authority}
 	request := VMRemoveRequest{VMID: record.vmID, Force: true}

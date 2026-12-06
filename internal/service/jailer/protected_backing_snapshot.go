@@ -38,6 +38,14 @@ func openProtectedStoreBranch(
 
 func tryOpenProtectedStoreBranch(
 	ctx context.Context, cache *managedCacheLease, branch string, create bool,
+) (*protectedSnapshotStoreLease, bool, error) {
+	return tryOpenProtectedStoreBranchAt(ctx, productionManagedCachePolicy(), cache, branch, create)
+}
+
+var errProtectedSnapshotBranchAbsent = errors.New("protected snapshot branch is absent")
+
+func tryOpenProtectedStoreBranchAt(
+	ctx context.Context, policy managedCachePolicy, cache *managedCacheLease, branch string, create bool,
 ) (_ *protectedSnapshotStoreLease, contended bool, returnErr error) {
 	if branch != "snapshots" && branch != "volume-removals" {
 		return nil, false, managedVMResourceValidationError("protected store branch is outside closed policy")
@@ -45,15 +53,19 @@ func tryOpenProtectedStoreBranch(
 	if err := validateActiveManagedCacheLease(cache); err != nil {
 		return nil, false, err
 	}
-	anchor, retained, err := openProtectedAnchor(ctx, cache.ownerUID, cache.identity, create)
+	anchor, retained, err := openProtectedAnchorAt(ctx, policy, cache.ownerUID, cache.identity, create)
 	if err != nil {
 		return nil, false, err
 	}
+	branchAbsent := false
 	defer func() {
 		if returnErr != nil {
 			closeErr := closeProtectedFDs(retained)
 			contended = contended && closeErr == nil
 			returnErr = errors.Join(returnErr, closeErr)
+			if branchAbsent && closeErr == nil {
+				returnErr = errors.Join(returnErr, errProtectedSnapshotBranchAbsent)
+			}
 		}
 	}()
 	use, err := acquireProtectedStoreUse(ctx, anchor, false)
@@ -83,6 +95,18 @@ func tryOpenProtectedStoreBranch(
 	}
 	fd, err := openProtectedDirectory(ctx, store, branch, create, true)
 	if err != nil {
+		if branch == "snapshots" && !create && errors.Is(err, unix.ENOENT) {
+			// Permanent locks are created only after opening the branch and survive normal removal.
+			// Their presence makes a missing branch lost authority rather than an unused branch.
+			names, readErr := protectedCleanupNames(ctx, lockAuthority)
+			if readErr != nil {
+				return nil, false, readErr
+			}
+			if len(names) != 0 {
+				return nil, false, managedVMResourceValidationError("protected snapshot branch is missing after use")
+			}
+			branchAbsent = true
+		}
 		return nil, false, err
 	}
 	return &protectedSnapshotStoreLease{fd: fd, lockAuthorityFD: lockAuthority, retained: append(retained, fd),
@@ -119,12 +143,26 @@ func reopenProtectedSnapshotStore(
 
 func reopenProtectedCache(
 	ctx context.Context, ownerUID uint32, expected managedCacheIdentity,
-) (_ *managedCacheLease, returnErr error) {
-	anchor, retained, err := openProtectedAnchor(ctx, ownerUID, expected, false)
+) (*managedCacheLease, error) {
+	return reopenProtectedCacheAt(ctx, productionManagedCachePolicy(), ownerUID, expected)
+}
+
+func reopenProtectedCacheAt(
+	ctx context.Context, policy managedCachePolicy, ownerUID uint32, expected managedCacheIdentity,
+) (result *managedCacheLease, returnErr error) {
+	anchor, retained, err := openProtectedAnchorAt(ctx, policy, ownerUID, expected, false)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { returnErr = errors.Join(returnErr, closeProtectedFDs(retained)) }()
+	defer func() {
+		if closeErr := closeProtectedFDs(retained); closeErr != nil {
+			returnErr = errors.Join(returnErr, closeErr)
+			if result != nil {
+				returnErr = errors.Join(returnErr, result.Release(context.WithoutCancel(ctx)))
+				result = nil
+			}
+		}
+	}()
 	var record protectedBackingAnchor
 	if err := readProtectedRecord(ctx, anchor, "store.json", &record); err != nil {
 		return nil, err
@@ -140,7 +178,7 @@ func reopenProtectedCache(
 	if err != nil {
 		return nil, err
 	}
-	cache, err := pinManagedCache(ctx, realManagedCacheDeps(), productionManagedCachePolicy(),
+	cache, err := pinManagedCache(ctx, realManagedCacheDeps(), policy,
 		instanceCaller{uid: ownerUID, gid: record.OwnerGID}, locator)
 	if err != nil {
 		return nil, err
@@ -148,7 +186,7 @@ func reopenProtectedCache(
 	if protectedCacheIdentity(cache.identity) != record.Cache {
 		return nil, errors.Join(
 			managedVMResourceValidationError("protected store cache identity changed"),
-			cache.Release(ctx),
+			cache.Release(context.WithoutCancel(ctx)),
 		)
 	}
 	return cache, nil

@@ -324,6 +324,9 @@ func (prepared *preparedRelease) registerLaunching(
 		if err := existing.requireRelaunchable(); err != nil {
 			return nil, err
 		}
+		if err := existing.requireRelease(release); err != nil {
+			return nil, err
+		}
 		if err := requireVMRootfsExportIdle(ctx, directories, *existing); err != nil {
 			return nil, err
 		}
@@ -437,9 +440,12 @@ func (lease *releaseSlotLease) requireUnreferenced(
 	if referenced {
 		return errs.New(
 			errs.CodeVMStateInvalid,
-			"release is referenced by live privileged VM authority",
+			"release is referenced by privileged VM authority",
 			errs.WithClass(errs.ClassConflict),
 		)
+	}
+	if err := requireReleaseSnapshotReferencesAbsent(ctx, lease.roots.policy, release); err != nil {
+		return err
 	}
 	if err := indexLock.Release(ctx); err != nil {
 		indexLock = nil

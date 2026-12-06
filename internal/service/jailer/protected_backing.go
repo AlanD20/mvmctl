@@ -303,8 +303,14 @@ func protectedLocator(cache *managedCacheLease) string {
 
 func openProtectedAnchor(
 	ctx context.Context, ownerUID uint32, cacheIdentity managedCacheIdentity, create bool,
+) (int, []int, error) {
+	return openProtectedAnchorAt(ctx, productionManagedCachePolicy(), ownerUID, cacheIdentity, create)
+}
+
+func openProtectedAnchorAt(
+	ctx context.Context, policy managedCachePolicy, ownerUID uint32, cacheIdentity managedCacheIdentity, create bool,
 ) (_ int, _ []int, returnErr error) {
-	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Open(policy.rootPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return -1, nil, managedVMResourceAtomicError("open protected backing authority root", err)
 	}

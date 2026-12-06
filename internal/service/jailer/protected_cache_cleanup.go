@@ -183,24 +183,29 @@ func requireProtectedCleanupCache(ctx context.Context, cache *managedCacheLease,
 		stat.Ino != record.Cache.Inode {
 		return managedVMResourceValidationError("protected cleanup cache or anchor identity changed")
 	}
-	if record.Retirement != nil {
-		switch record.Retirement.Phase {
-		case "preparing", "promoting", "capturing", "removing", "removed":
-		default:
-			return managedVMResourceValidationError("protected cleanup retirement phase is invalid")
+	return validateProtectedCacheRetirement(record.Retirement)
+}
+
+func validateProtectedCacheRetirement(retirement *protectedCacheRetirement) error {
+	if retirement == nil {
+		return nil
+	}
+	switch retirement.Phase {
+	case "preparing", "promoting", "capturing", "removing", "removed":
+	default:
+		return managedVMResourceValidationError("protected cleanup retirement phase is invalid")
+	}
+	if retirement.Quarantine == nil && retirement.Phase != "preparing" ||
+		retirement.Quarantine != nil && retirement.Quarantine.Inode == 0 {
+		return managedVMResourceValidationError("protected cleanup quarantine authority is invalid")
+	}
+	seen := make(map[string]bool)
+	for _, directory := range retirement.Directories {
+		key := protectedCleanupKey(directory.Parent, directory.Name)
+		if !validProtectedCleanupDirectory(directory) || seen[key] {
+			return managedVMResourceValidationError("protected cleanup retirement inventory is invalid")
 		}
-		if record.Retirement.Quarantine == nil && record.Retirement.Phase != "preparing" ||
-			record.Retirement.Quarantine != nil && record.Retirement.Quarantine.Inode == 0 {
-			return managedVMResourceValidationError("protected cleanup quarantine authority is invalid")
-		}
-		seen := make(map[string]bool)
-		for _, directory := range record.Retirement.Directories {
-			key := protectedCleanupKey(directory.Parent, directory.Name)
-			if !validProtectedCleanupDirectory(directory) || seen[key] {
-				return managedVMResourceValidationError("protected cleanup retirement inventory is invalid")
-			}
-			seen[key] = true
-		}
+		seen[key] = true
 	}
 	return nil
 }

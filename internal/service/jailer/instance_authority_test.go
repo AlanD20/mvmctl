@@ -619,7 +619,9 @@ func TestInstanceAuthorityReleaseSlotReferenceCheckTracksLifecycle(t *testing.T)
 
 	slotLease, err = authority.lockReleaseSlot(context.Background(), releaseSlotForIdentity(release))
 	require.NoError(t, err)
-	require.NoError(t, slotLease.requireUnreferenced(context.Background(), release))
+	err = slotLease.requireUnreferenced(context.Background(), release)
+	require.Error(t, err)
+	assert.Equal(t, errs.ClassConflict, errs.AsDomainError(err).Class)
 	require.NoError(t, slotLease.Release(context.Background()))
 }
 

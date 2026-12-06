@@ -176,7 +176,11 @@ func TestTrustedReleaseCandidateReferencedOldReleaseCannotBeReplaced(t *testing.
 	require.NoError(t, err)
 	record := testLaunchingInstanceRecord()
 	record.launch.release = oldIdentity
-	writeTestAuthorityRecord(t, authorityRoot, record)
+	cleaning, err := beginInstanceCleanup(testInstanceCaller(), record)
+	require.NoError(t, err)
+	stopped, err := completeInstanceCleanup(cleaning)
+	require.NoError(t, err)
+	writeTestAuthorityRecord(t, authorityRoot, stopped)
 	exchangeCalled := false
 	candidate.architecture.deps.exchangeCandidate = func(context.Context, int, string, string) error {
 		exchangeCalled = true
