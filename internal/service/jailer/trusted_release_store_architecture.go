@@ -111,6 +111,13 @@ func validateTrustedReleaseCandidateName(prefix, name string) error {
 func (architecture *trustedReleaseArchitectureWriteLease) recoverCandidates(
 	ctx context.Context,
 ) (returnErr error) {
+	return architecture.checkCandidates(ctx, true)
+}
+
+func (architecture *trustedReleaseArchitectureWriteLease) checkCandidates(
+	ctx context.Context,
+	retire bool,
+) (returnErr error) {
 	if err := architecture.requireActiveSlotLease(); err != nil {
 		return err
 	}
@@ -144,6 +151,9 @@ func (architecture *trustedReleaseArchitectureWriteLease) recoverCandidates(
 			return err
 		}
 		candidates = append(candidates, candidate)
+	}
+	if !retire {
+		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return trustedReleaseStoreError("begin trusted release candidate recovery cleanup", err)

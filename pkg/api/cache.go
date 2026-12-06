@@ -127,12 +127,18 @@ func (op *Operation) pruneVMs(
 	if err != nil {
 		return nil, nil, errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("Failed to list VMs: %v", err), err)
 	}
-	if err := op.refreshVMRuntimeStatus(ctx, allVMs, !dryRun); err != nil {
+	if err := op.refreshVMRuntimeStatus(ctx, allVMs, false); err != nil {
 		return nil, nil, err
 	}
-	return pruneVMTargets(ctx, allVMs, dryRun, includeAll, func(ctx context.Context, vm *model.VMItem) *errs.BatchResult {
-		return op.vmRemoveResolved(ctx, []*model.VMItem{vm}, true, nil)
-	})
+	return pruneVMTargets(
+		ctx,
+		allVMs,
+		dryRun,
+		includeAll,
+		func(ctx context.Context, vm *model.VMItem) *errs.BatchResult {
+			return op.vmRemoveResolved(ctx, []*model.VMItem{vm}, true, nil, !includeAll)
+		},
+	)
 }
 
 func pruneVMTargets(

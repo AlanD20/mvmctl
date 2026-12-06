@@ -10,6 +10,27 @@ import (
 	"mvmctl/pkg/errs"
 )
 
+const trustedReleaseInUseDetail = "release_in_use"
+
+func referencedReleaseError(message string) *errs.DomainError {
+	return errs.New(errs.CodeVMStateInvalid, message, errs.WithClass(errs.ClassConflict),
+		errs.WithDetails(map[string]any{trustedReleaseInUseDetail: true}))
+}
+
+// TrustedReleaseIsInUse identifies a definitive retention decision, including across the wire.
+func TrustedReleaseIsInUse(err error) bool {
+	switch cause := err.(type) {
+	case *errs.DomainError:
+		return cause.Code == errs.CodeVMStateInvalid && cause.Class == errs.ClassConflict && cause.Err == nil &&
+			cause.Details[trustedReleaseInUseDetail] == true
+	case interface{ Unwrap() []error }:
+		causes := cause.Unwrap()
+		return len(causes) == 1 && TrustedReleaseIsInUse(causes[0])
+	default:
+		return false
+	}
+}
+
 const trustedReleaseRemovalRenameAttempts = 8
 
 type trustedReleaseRemovalTargetState uint8
@@ -80,6 +101,10 @@ func (authority *releaseAuthority) removeInstalled(
 				"release trusted release slot lease after removal",
 				slotLease.Release(cleanupCtx),
 			)
+		}
+		// A subsequent close failure changes a definitive retention result into an authority failure.
+		if domain := errs.AsDomainError(returnErr); domain != nil && !TrustedReleaseIsInUse(returnErr) {
+			delete(domain.Details, trustedReleaseInUseDetail)
 		}
 		if committed && returnErr != nil {
 			returnErr = annotateTrustedReleaseRemoved(

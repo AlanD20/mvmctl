@@ -105,11 +105,33 @@ func TestVMRemoveWireRequiresExplicitForce(t *testing.T) {
 	require.ErrorContains(t, err, "VM remove force is required")
 
 	for _, force := range []bool{false, true} {
-		want := VMRemoveRequest{VMID: testVMID, Force: force}
+		want := VMRemoveRequest{VMID: testVMID, Force: force, InactiveOnly: force}
 		frame.Reset()
 		require.NoError(t, privilegedwire.EncodeRequest(ctx, &frame, VMRemoveAction, want, 0))
 		got, err := privilegedwire.DecodeRequest[VMRemoveRequest](ctx, &frame, VMRemoveAction, 0)
 		require.NoError(t, err)
 		assert.Equal(t, want, got.Body)
 	}
+}
+
+func TestVMPruneDoesNotRetireGenerationThatStartedAfterSelection(t *testing.T) {
+	t.Parallel()
+	authority, root := newTestInstanceAuthority(t)
+	caller := testInstanceCaller()
+	record := testLaunchingInstanceRecord()
+	var err error
+	record.launch.hostBootID, err = realProcessIdentityVerifierDeps().readBootID(t.Context())
+	require.NoError(t, err)
+	writeTestAuthorityRecord(t, root, record)
+	server := &VMLifecycleServer{instances: authority}
+
+	result, err := server.Remove(t.Context(), caller.uid, caller.gid,
+		VMRemoveRequest{VMID: record.vmID, Force: true, InactiveOnly: true})
+	require.Error(t, err)
+	assert.Equal(t, errs.CodeVMPruneActive, errs.AsDomainError(err).Code)
+	assert.False(t, result.Cleaned)
+	locked, err := authority.lockOwnedInstance(t.Context(), caller, record.vmID)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, locked.Release(t.Context())) }()
+	assertInstanceRecordEqual(t, record, locked.record)
 }

@@ -94,19 +94,34 @@ func (op *Operation) imagePrune(
 		return nil, err
 	}
 	var removed []string
+	var outcomes mutationOutcomes
 	for _, img := range allImages {
 		if snapshotRefs[img.ID] > 0 || (!includeAll && (img.ID == defaultID || len(vms[img.ID]) > 0)) {
 			continue
 		}
-		if !dryRun {
-			// Calls ImageRemove through the full remove pipeline (BatchResult, VM reference, etc.)
-			result := op.ImageRemove(ctx, inputs.ImageInput{Identifiers: []string{img.ID}}, includeAll)
-			for _, failure := range result.Errors() {
-				return removed, errs.WrapMsg(errs.CodeCacheCleanFailed, "prune image "+img.ID,
-					failure.ToError(), errs.WithEntity(img.ID))
+		if dryRun {
+			if len(vms[img.ID]) == 0 {
+				removed = append(removed, img.ID)
 			}
+			continue
 		}
-		removed = append(removed, img.ID)
+		selected := *img
+		selected.VMs = vms[img.ID]
+		hardRemoved, filesRetired, err := op.Repos.Image.RetireForPrune(ctx, &selected, includeAll, op.retireImageFiles)
+		if err != nil {
+			effect := results.MutationUnknown
+			if filesRetired {
+				effect = results.MutationAcknowledged
+			}
+			return removed, outcomes.failure(img.ID, effect, err)
+		}
+		if filesRetired {
+			op.auditImageRemoval(img.ID)
+			outcomes.record(img.ID, results.MutationAcknowledged, nil)
+		}
+		if hardRemoved {
+			removed = append(removed, img.ID)
+		}
 	}
 	return removed, nil
 }
@@ -702,8 +717,7 @@ func (op *Operation) ImageRemove(ctx context.Context, input inputs.ImageInput, f
 			results = append(results, imageRemovalError(img, err))
 			continue
 		}
-		// Audit log AFTER successful removal
-		op.AuditLog.LogOperation("image.remove", map[string]any{"id": img.ID}, "")
+		op.auditImageRemoval(img.ID)
 		results = append(results, errs.OperationResult{
 			Status: "success",
 			Code:   "image.removed",

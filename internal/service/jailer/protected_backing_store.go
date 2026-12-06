@@ -477,6 +477,12 @@ func admitProtectedStoreBeforeLogical(ctx context.Context, cache *managedCacheLe
 func pinProtectedStore(
 	ctx context.Context, cache *managedCacheLease, metadata int, create bool,
 ) (int, error) {
+	return pinProtectedStoreMode(ctx, cache, metadata, create, true)
+}
+
+func pinProtectedStoreMode(
+	ctx context.Context, cache *managedCacheLease, metadata int, create, seal bool,
+) (int, error) {
 	var anchor protectedBackingAnchor
 	err := readProtectedRecord(ctx, metadata, "store.json", &anchor)
 	if errors.Is(err, unix.ENOENT) && create {
@@ -550,6 +556,9 @@ func pinProtectedStore(
 			managedVMResourceAtomicError("protected backing store identity changed", err),
 			unix.Close(store),
 		)
+	}
+	if !seal {
+		return store, nil
 	}
 	// Seal visible fresh-layout publication and the cache entry before admitting consumers.
 	if err := errors.Join(

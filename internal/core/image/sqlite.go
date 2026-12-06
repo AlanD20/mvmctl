@@ -197,6 +197,59 @@ func (r *sqliteRepo) Delete(ctx context.Context, imageID string) error {
 	return err
 }
 
+func (r *sqliteRepo) RetireForPrune(
+	ctx context.Context, selected *model.ImageItem, force bool,
+	retireFiles func(context.Context, *model.ImageItem) error,
+) (hardRemoved, filesRetired bool, err error) {
+	// Keep the writer reservation until file retirement returns, even if its caller cancels.
+	tx, err := r.db.BeginTxx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return false, false, errs.WrapMsg(errs.CodeDatabaseError, "begin image retirement", err)
+	}
+	defer tx.Rollback()
+	// A no-row update takes the writer reservation before reading default and reference eligibility.
+	if _, err := tx.ExecContext(ctx, `UPDATE images SET id = id WHERE 0`); err != nil {
+		return false, false, errs.WrapMsg(errs.CodeDatabaseError, "lock image retirement", err)
+	}
+	var current model.ImageItem
+	err = tx.GetContext(ctx, &current, `SELECT * FROM images WHERE id = ?`, selected.ID)
+	if err == sql.ErrNoRows {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, errs.WrapMsg(errs.CodeDatabaseError, "read selected image for retirement", err)
+	}
+	if current.CreatedAt != selected.CreatedAt || current.PulledAt != selected.PulledAt ||
+		(!force && current.IsDefault && current.DeletedAt == nil) {
+		return false, false, nil
+	}
+	var vmRef, snapshotRef bool
+	query := `SELECT EXISTS (SELECT 1 FROM vm_instances WHERE image_id = ?),
+		EXISTS (SELECT 1 FROM snapshots WHERE image_id = ?)`
+	if err := tx.QueryRowxContext(ctx, query, current.ID, current.ID).Scan(&vmRef, &snapshotRef); err != nil {
+		return false, false, errs.WrapMsg(errs.CodeDatabaseError, "check image retirement references", err)
+	}
+	if snapshotRef || (vmRef && !force) {
+		return false, false, nil
+	}
+	if err := retireFiles(ctx, &current); err != nil {
+		return false, false, err
+	}
+	if vmRef {
+		now := time.Now().Format(time.RFC3339)
+		_, err = tx.ExecContext(ctx, `UPDATE images SET deleted_at = ?, is_present = 0 WHERE id = ?`, now, current.ID)
+	} else {
+		_, err = tx.ExecContext(ctx, `DELETE FROM images WHERE id = ?`, current.ID)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		return false, true, errs.WrapMsg(errs.CodeDatabaseError, "commit image retirement", err)
+	}
+	return !vmRef, true, nil
+}
+
 func (r *sqliteRepo) SetDefault(ctx context.Context, imageID string) error {
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {

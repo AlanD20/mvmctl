@@ -176,10 +176,26 @@ func (authority *instanceAuthority) lockReleaseSlot(
 	ctx context.Context,
 	slot releaseSlot,
 ) (_ *releaseSlotLease, returnErr error) {
+	return authority.lockReleaseSlotMode(ctx, slot, false)
+}
+
+func (authority *instanceAuthority) lockReleaseSlotMode(
+	ctx context.Context, slot releaseSlot, readOnly bool,
+) (_ *releaseSlotLease, returnErr error) {
 	if err := validateReleaseSlotValue(slot); err != nil {
 		return nil, instanceValidationError(err.Error())
 	}
-	roots, err := openInstanceAuthorityRoots(ctx, authority.deps, authority.policy, authority.authorityTree)
+	var roots *instanceAuthorityRoots
+	var err error
+	if readOnly {
+		tree, openErr := authority.authorityTree.openExistingJailer(ctx)
+		if openErr != nil {
+			return nil, openErr
+		}
+		roots = &instanceAuthorityRoots{deps: authority.deps, policy: authority.policy, authority: tree, stateFD: -1}
+	} else {
+		roots, err = openInstanceAuthorityRoots(ctx, authority.deps, authority.policy, authority.authorityTree)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -201,6 +217,13 @@ func (authority *instanceAuthority) lockReleaseSlot(
 	releaseLock, err = roots.acquireReleaseSlotLock(ctx, slot)
 	if err != nil {
 		return nil, err
+	}
+	if readOnly {
+		observedRoots, _, err := openRuntimeStatusState(ctx, authority.deps, authority.policy, roots.authority)
+		if err != nil {
+			return nil, err
+		}
+		roots = observedRoots
 	}
 	lease := &releaseSlotLease{
 		roots: roots, releaseLock: releaseLock, slot: slot, cgroupDeps: authority.cgroupDeps,
@@ -412,9 +435,14 @@ func instanceRecordWasReplaced(err error) bool {
 	return ok && replaced
 }
 
-func (lease *releaseSlotLease) requireUnreferenced(
+func (lease *releaseSlotLease) requireUnreferenced(ctx context.Context, release releaseIdentity) error {
+	return lease.checkReferences(ctx, release, true)
+}
+
+func (lease *releaseSlotLease) checkReferences(
 	ctx context.Context,
 	release releaseIdentity,
+	sealRetirements bool,
 ) (returnErr error) {
 	if lease == nil || lease.roots == nil || !lease.releaseLock.isActive() {
 		return instanceStateError("", "release slot lease is not active")
@@ -439,18 +467,14 @@ func (lease *releaseSlotLease) requireUnreferenced(
 	if err != nil {
 		return err
 	}
-	referenced, err := lease.roots.releaseIsReferenced(ctx, release)
+	referenced, err := lease.roots.releaseIsReferenced(ctx, release, sealRetirements)
 	if err != nil {
 		return err
 	}
 	if referenced {
-		return errs.New(
-			errs.CodeVMStateInvalid,
-			"release is referenced by privileged VM authority",
-			errs.WithClass(errs.ClassConflict),
-		)
+		return referencedReleaseError("release is referenced by privileged VM authority")
 	}
-	if err := requireReleaseSnapshotReferencesAbsent(ctx, lease.roots.policy, release); err != nil {
+	if err := checkReleaseSnapshotReferences(ctx, lease.roots.policy, release, sealRetirements); err != nil {
 		return err
 	}
 	if err := indexLock.Release(ctx); err != nil {

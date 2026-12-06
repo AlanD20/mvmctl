@@ -176,7 +176,7 @@ func (op *Operation) VMCreate(
 	createdVMs := outcome.createdVMs
 	// Atomic rollback: remove all successfully created VMs.
 	if input.Atomic && len(outcome.failures) > 0 && len(createdVMs) > 0 {
-		rollback := op.vmRemoveResolved(context.WithoutCancel(ctx), createdVMs, true, outcome.receipts)
+		rollback := op.vmRemoveResolved(context.WithoutCancel(ctx), createdVMs, true, outcome.receipts, false)
 		for _, result := range rollback.Items {
 			if result.IsError() {
 				outcome.causes = append(outcome.causes, result.Exception)
@@ -691,23 +691,35 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 			},
 		}
 	}
-	return op.vmRemoveResolved(ctx, vms, input.Force, nil)
+	return op.vmRemoveResolved(ctx, vms, input.Force, nil, false)
 }
 
 func (op *Operation) vmRemoveResolved(
-	ctx context.Context, vms []*model.VMItem, force bool, receipts map[string]jailer.VMLaunchResult,
+	ctx context.Context, vms []*model.VMItem, force bool, receipts map[string]jailer.VMLaunchResult, inactiveOnly bool,
 ) *errs.BatchResult {
 	results := make([]errs.OperationResult, 0, len(vms))
 	repo := op.Repos.VM
 	for _, vmLocal := range vms {
 		// Root removes the exact process set and persistent endpoint authority before
 		// any caller-owned record or artifact can disappear.
-		request := jailer.VMRemoveRequest{VMID: vmLocal.ID, Force: force}
+		request := jailer.VMRemoveRequest{VMID: vmLocal.ID, Force: force, InactiveOnly: inactiveOnly}
 		if receipts != nil {
 			receipt := receipts[vmLocal.ID]
 			request.Launch = &receipt
 		}
 		if _, err := jailer.NewVMLifecycleClient().Remove(ctx, request); err != nil {
+			domain := errs.AsDomainError(err)
+			if inactiveOnly && domain != nil && domain.Code == errs.CodeVMPruneActive {
+				results = append(results, errs.OperationResult{
+					Status: string(
+						errs.StatusSkipped,
+					),
+					Code:    string(domain.Code),
+					Item:    vmLocal,
+					Message: domain.Message,
+				})
+				continue
+			}
 			results = append(results, errs.OperationResult{
 				Status: "error", Code: string(errs.CodeVMCgroupCleanupFailed),
 				Item: vmLocal, Message: fmt.Sprintf("remove '%s': %v", vmLocal.Name, err), Exception: err,

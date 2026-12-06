@@ -26,7 +26,15 @@ type protectedCacheRetirement struct {
 // The never-unlinked gate lives outside the selected cache. Shared holders may retain several
 // backing and branch leases; retirement alone takes exclusive authority. See ADR-0022.
 func acquireProtectedStoreUse(ctx context.Context, anchor int, exclusive bool) (int, error) {
-	fd, err := openProtectedFile(ctx, anchor, "store-use.lock", unix.O_RDWR|unix.O_CREAT)
+	return acquireProtectedStoreUseMode(ctx, anchor, exclusive, true)
+}
+
+func acquireProtectedStoreUseMode(ctx context.Context, anchor int, exclusive, create bool) (int, error) {
+	flags := unix.O_RDWR
+	if create {
+		flags |= unix.O_CREAT
+	}
+	fd, err := openProtectedFile(ctx, anchor, "store-use.lock", flags)
 	if err != nil {
 		return -1, err
 	}

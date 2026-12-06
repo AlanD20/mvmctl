@@ -160,7 +160,11 @@ func (roots *instanceAuthorityRoots) openAuthorityForLocation(
 func (roots *instanceAuthorityRoots) releaseIsReferenced(
 	ctx context.Context,
 	release releaseIdentity,
+	sealRetirements bool,
 ) (bool, error) {
+	if roots.stateFD < 0 {
+		return false, nil
+	}
 	ownerNames, err := roots.deps.readDirNames(ctx, roots.stateFD)
 	if err != nil {
 		return false, instanceAtomicError("enumerate release authority owners", err)
@@ -184,7 +188,7 @@ func (roots *instanceAuthorityRoots) releaseIsReferenced(
 		if err != nil {
 			return false, err
 		}
-		referenced, scanErr := roots.releaseReferencedByOwner(ctx, release, uid, stateFD, seenVMs)
+		referenced, scanErr := roots.releaseReferencedByOwner(ctx, release, uid, stateFD, seenVMs, sealRetirements)
 		closeErr := roots.deps.close(context.WithoutCancel(ctx), stateFD)
 		if scanErr != nil {
 			return false, appendInstanceOperationError(
@@ -209,6 +213,7 @@ func (roots *instanceAuthorityRoots) releaseReferencedByOwner(
 	uid uint32,
 	stateFD int,
 	seenVMs map[string]struct{},
+	sealRetirements bool,
 ) (bool, error) {
 	names, err := roots.deps.readDirNames(ctx, stateFD)
 	if err != nil {
@@ -246,7 +251,7 @@ func (roots *instanceAuthorityRoots) releaseReferencedByOwner(
 			)
 		}
 		record, found, readErr := directories.readRecord(ctx, vmID)
-		if readErr == nil && found && record.retirement == instanceRetirementComplete {
+		if sealRetirements && readErr == nil && found && record.retirement == instanceRetirementComplete {
 			// A terminal rename is visible even if the writer's directory sync failed.
 			if err := roots.deps.fsync(ctx, stateFD); err != nil {
 				readErr = instanceAtomicError("seal completed VM retirement", err)

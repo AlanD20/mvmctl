@@ -160,9 +160,10 @@ type VMCleanupRequest struct {
 
 // VMRemoveRequest binds final retirement to a VM and explicit shutdown intent.
 type VMRemoveRequest struct {
-	VMID   string          `json:"vm_id"`
-	Force  bool            `json:"force"`
-	Launch *VMLaunchResult `json:"launch,omitempty"`
+	VMID         string          `json:"vm_id"`
+	Force        bool            `json:"force"`
+	InactiveOnly bool            `json:"inactive_only,omitempty"`
+	Launch       *VMLaunchResult `json:"launch,omitempty"`
 }
 
 // Validate checks the closed VM selection.
@@ -176,9 +177,10 @@ func (request VMRemoveRequest) Validate() error {
 // UnmarshalJSON requires the caller to choose graceful or forced removal explicitly.
 func (request *VMRemoveRequest) UnmarshalJSON(raw []byte) error {
 	var wire struct {
-		VMID   string          `json:"vm_id"`
-		Force  *bool           `json:"force"`
-		Launch *VMLaunchResult `json:"launch,omitempty"`
+		VMID         string          `json:"vm_id"`
+		Force        *bool           `json:"force"`
+		InactiveOnly *bool           `json:"inactive_only,omitempty"`
+		Launch       *VMLaunchResult `json:"launch,omitempty"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -192,6 +194,9 @@ func (request *VMRemoveRequest) UnmarshalJSON(raw []byte) error {
 		return instanceValidationError("VM remove request has trailing JSON")
 	}
 	*request = VMRemoveRequest{VMID: wire.VMID, Force: *wire.Force, Launch: wire.Launch}
+	if wire.InactiveOnly != nil {
+		request.InactiveOnly = *wire.InactiveOnly
+	}
 	return nil
 }
 

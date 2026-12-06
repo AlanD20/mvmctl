@@ -36,7 +36,7 @@ func runtimeStatusUnavailableError(vmID, message string, cause error) *errs.Doma
 
 // observeRuntimeActive compares sealed active metadata without rehashing executables. The pidfds remain open across
 // both process observations and the final liveness sweep. Console relay lifecycle is independent of VM status.
-// CALLER MUST HOLD: the root instance index and this record's VM lock.
+// CALLER MUST HOLD: this record's VM lock. Inventory callers separately retain the root index.
 func observeRuntimeActive(
 	ctx context.Context,
 	record instanceRecord,

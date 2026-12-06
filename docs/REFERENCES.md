@@ -779,6 +779,10 @@ failed cleanup stage. A JSON preview sets `cache_dir_planned`. Completed removal
 Mounted data and changed cache paths block complete clean.
 `mvm run provision` is removed.
 
+Ordinary VM prune rechecks that the selected VM is inactive before retirement. Image prune includes eligible
+retired image records. Binary prune consults root-owned VM and snapshot references, including owners outside
+the current cache.
+
 Omit `RESOURCE` to get an error unless `--all` is passed. Each per-resource prune subcommand (`vm`, `network`, `image`, `kernel`, `binary`, `misc`) prompts for confirmation unless `--force` is set.
 
 **`cache clean` flags:**

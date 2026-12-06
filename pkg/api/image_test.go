@@ -12,11 +12,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/core/image"
+	"mvmctl/internal/core/snapshot"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/provisioner"
 	"mvmctl/internal/testutil"
 	"mvmctl/pkg/api"
 	"mvmctl/pkg/api/inputs"
+	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
 )
 
@@ -138,4 +140,91 @@ func (r retiringDefaultImageRepo) SetDefault(ctx context.Context, id string) err
 		return err
 	}
 	return r.Repository.SetDefault(ctx, id)
+}
+
+func TestImagePruneRetiresExactTombstoneAndRetriesAfterProjectionFailure(t *testing.T) {
+	if os.Getenv("MVM_IMAGE_PRUNE_TEST_CHILD") != "1" {
+		command := exec.CommandContext(t.Context(), os.Args[0],
+			"-test.run=^TestImagePruneRetiresExactTombstoneAndRetriesAfterProjectionFailure$")
+		command.Env = append(os.Environ(), "MVM_IMAGE_PRUNE_TEST_CHILD=1", "MVM_WARM_POOL=disk",
+			"MVM_CACHE_DIR="+t.TempDir())
+		output, err := command.CombinedOutput()
+		require.NoError(t, err, string(output))
+		return
+	}
+
+	ctx := t.Context()
+	db := testutil.NewInMemoryDB(t)
+	repo := image.NewRepository(db)
+	snapshots := snapshot.NewRepository(db)
+	for _, item := range []*model.ImageItem{
+		{ID: "late-reference", CreatedAt: "2025-12-31T00:00:00Z", FSType: "ext4"},
+		{ID: "retained", CreatedAt: "2026-01-01T00:00:00Z", FSType: "ext4"},
+		{ID: "default", Name: "orphan", CreatedAt: "2026-01-02T00:00:00Z", FSType: "ext4", IsDefault: true},
+		{ID: "orphan", CreatedAt: "2026-01-03T00:00:00Z", FSType: "ext4"},
+	} {
+		item.IsPresent = true
+		require.NoError(t, repo.Upsert(ctx, item))
+	}
+	require.NoError(t, repo.SoftDelete(ctx, "orphan"))
+	require.NoError(t, snapshots.Upsert(ctx, &model.SnapshotItem{ID: "image-owner", ImageID: "retained"}))
+	dir := filepath.Join(os.Getenv("MVM_CACHE_DIR"), "images")
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	for _, id := range []string{"late-reference", "retained", "default", "orphan"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, id+".raw"), []byte(id), 0600))
+	}
+	projection := &pruneSnapshotsWithLateReference{Repository: snapshots}
+	op := &api.Operation{
+		Repos:    api.Repos{Image: repo, VM: testutil.NewVMRepo(), Snapshot: projection},
+		Services: api.Services{Image: image.NewService(repo)},
+	}
+	preview, err := op.ImagePrune(ctx, true, false)
+	require.NoError(t, err)
+	testutil.AssertDiff(t, []string{"late-reference", "orphan"}, preview)
+	projection.insertAfterList = true
+	assert.FileExists(t, filepath.Join(dir, "orphan.raw"))
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER reject_orphan_retirement BEFORE DELETE ON images
+		WHEN OLD.id = 'orphan' BEGIN SELECT RAISE(ABORT, 'image row delete rejected'); END`)
+	require.NoError(t, err)
+	removed, err := op.ImagePrune(ctx, false, false)
+	var partial *results.MutationBatchError
+	require.ErrorAs(t, err, &partial)
+	assert.Empty(t, removed)
+	require.Len(t, partial.Outcomes, 1)
+	assert.Equal(t, "orphan", partial.Outcomes[0].ID)
+	assert.Equal(t, results.MutationAcknowledged, partial.Outcomes[0].Effect)
+	assert.NoFileExists(t, filepath.Join(dir, "orphan.raw"))
+	orphan, err := repo.Get(ctx, "orphan")
+	require.NoError(t, err)
+	require.NotNil(t, orphan)
+	assert.NotNil(t, orphan.DeletedAt)
+
+	_, err = db.ExecContext(ctx, `DROP TRIGGER reject_orphan_retirement`)
+	require.NoError(t, err)
+	removed, err = op.ImagePrune(ctx, false, false)
+	require.NoError(t, err)
+	testutil.AssertDiff(t, []string{"orphan"}, removed)
+	orphan, err = repo.Get(ctx, "orphan")
+	require.NoError(t, err)
+	assert.Nil(t, orphan)
+	for _, id := range []string{"retained", "default", "late-reference"} {
+		stored, err := repo.Get(ctx, id)
+		require.NoError(t, err)
+		assert.NotNil(t, stored)
+		assert.FileExists(t, filepath.Join(dir, id+".raw"))
+	}
+}
+
+type pruneSnapshotsWithLateReference struct {
+	snapshot.Repository
+	insertAfterList bool
+}
+
+func (repo *pruneSnapshotsWithLateReference) ListAll(ctx context.Context) ([]*model.SnapshotItem, error) {
+	rows, err := repo.Repository.ListAll(ctx)
+	if err != nil || !repo.insertAfterList {
+		return rows, err
+	}
+	repo.insertAfterList = false
+	return rows, repo.Repository.Upsert(ctx, &model.SnapshotItem{ID: "late-owner", ImageID: "late-reference"})
 }

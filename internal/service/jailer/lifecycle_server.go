@@ -8,6 +8,7 @@ import (
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/firewall"
 	"mvmctl/internal/service/network"
+	"mvmctl/pkg/errs"
 )
 
 // VMLifecycleServer owns the fixed schema-3 lifecycle transaction. Caller identity
@@ -457,14 +458,23 @@ func (server *VMLifecycleServer) Remove(
 		return VMCleanupResult{}, err
 	}
 	defer func() {
-		returnErr = appendInstanceOperationError(
+		closeErr := locked.Release(context.WithoutCancel(ctx))
+		if domain := errs.AsDomainError(
 			returnErr,
-			"release final VM authority",
-			locked.Release(context.WithoutCancel(ctx)),
-		)
+		); domain != nil && domain.Code == errs.CodeVMPruneActive &&
+			closeErr != nil {
+			returnErr = errs.WrapMsg(errs.CodeVMCgroupCleanupFailed, "failed to release VM prune authority", closeErr)
+			return
+		}
+		returnErr = appendInstanceOperationError(returnErr, "release final VM authority", closeErr)
 	}()
 	if request.Launch != nil {
 		if err := requireLaunchReceipt(locked.record, *request.Launch); err != nil {
+			return VMCleanupResult{}, err
+		}
+	}
+	if request.InactiveOnly {
+		if err := requireInactiveVMForRemoval(ctx, locked.record); err != nil {
 			return VMCleanupResult{}, err
 		}
 	}
@@ -501,6 +511,32 @@ func (server *VMLifecycleServer) Remove(
 		return VMCleanupResult{}, err
 	}
 	return result, nil
+}
+
+// The caller holds the VM lock from observation through publication of retirement intent.
+func requireInactiveVMForRemoval(ctx context.Context, record instanceRecord) error {
+	if record.retirement != instanceRetirementNone || record.lifecycle == instanceLifecycleCleaned {
+		return nil
+	}
+	identity := realProcessIdentityVerifierDeps()
+	boot, err := identity.readBootID(ctx)
+	if err != nil || !hostBootIDPattern.MatchString(boot) {
+		return runtimeStatusUnavailableError(record.vmID, "cannot read host boot identity for VM prune", err)
+	}
+	if record.launch.hostBootID != boot {
+		return nil
+	}
+	if record.lifecycle == instanceLifecycleActive {
+		status, err := observeRuntimeActive(ctx, record, realProcessRecoveryDeps(), identity)
+		if err != nil {
+			return err
+		}
+		if status == runtimeStatusCrashed {
+			return nil
+		}
+	}
+	return errs.New(errs.CodeVMPruneActive, "VM runtime is active or transitioning",
+		errs.WithClass(errs.ClassConflict), errs.WithEntity(record.vmID))
 }
 
 func (locked *lockedInstance) beginRetirement(ctx context.Context, caller instanceCaller) error {
