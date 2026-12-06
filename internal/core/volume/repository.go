@@ -26,7 +26,6 @@ type Repository interface {
 	// Create publishes a new immutable volume ID without replacing an existing row.
 	Create(ctx context.Context, volume *model.VolumeItem) error
 	UpdateSize(ctx context.Context, id string, size int64) error
-	UpdateOwner(ctx context.Context, id string, expected *string, owner *string, status model.VolumeStatus) error
 
 	// Delete removes a volume by ID. No-op if not found.
 	Delete(ctx context.Context, id string) error

@@ -202,6 +202,13 @@ CREATE INDEX idx_vm_instances_name ON vm_instances(name);
 CREATE INDEX idx_vm_instances_status ON vm_instances(status);
 CREATE INDEX idx_vm_instances_jailer_binary ON vm_instances(jailer_binary_id);
 
+-- A removed VM releases only the data volumes it still owns.
+CREATE TRIGGER release_removed_vm_volumes AFTER DELETE ON vm_instances
+BEGIN
+    UPDATE volumes SET vm_id = NULL, status = 'available', updated_at = CURRENT_TIMESTAMP
+    WHERE vm_id = OLD.id;
+END;
+
 -- HOST_STATE: Host initialization state (singleton, always id=1)
 CREATE TABLE host_state (
     id INTEGER PRIMARY KEY,

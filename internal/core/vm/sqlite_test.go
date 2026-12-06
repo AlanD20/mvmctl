@@ -222,6 +222,38 @@ func TestRepositoryFindBySSHKeyIDMatchesExactStoredValue(t *testing.T) {
 	}
 }
 
+func TestRepositoryDeleteReleasesOnlyOwnedVolumes(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	repo := vm.NewRepository(database)
+	item := &model.VMItem{ID: "target", Name: "target", NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID: "image", KernelID: "kernel", BinaryID: "binary", VolumeIDs: []string{"reassigned"}}
+	require.NoError(t, repo.Create(ctx, item))
+	_, err = database.ExecContext(ctx, `INSERT INTO volumes
+		(id, name, size_bytes, cache_type, path, status, vm_id)
+		VALUES ('unlisted', 'unlisted', 1, 'unsafe', '/owned', 'attached', 'target'),
+		       ('reassigned', 'reassigned', 1, 'unsafe', '/other', 'attached', 'other')`)
+	require.NoError(t, err)
+
+	require.NoError(t, repo.Delete(ctx, item.ID))
+
+	type volumeState struct {
+		ID     string         `db:"id"`
+		Status string         `db:"status"`
+		Owner  sql.NullString `db:"vm_id"`
+	}
+	var volumes []volumeState
+	require.NoError(t, database.SelectContext(ctx, &volumes, "SELECT id, status, vm_id FROM volumes ORDER BY id"))
+	if diff := cmp.Diff([]volumeState{
+		{ID: "reassigned", Status: "attached", Owner: sql.NullString{String: "other", Valid: true}},
+		{ID: "unlisted", Status: "available"},
+	}, volumes); diff != "" {
+		t.Errorf("volume ownership after VM removal (-want +got):\n%s", diff)
+	}
+}
+
 func TestRepositoryRecordLaunchPreservesCurrentVolumesAndCannotRecreateVM(t *testing.T) {
 	ctx := t.Context()
 	database := testutil.NewInMemoryDB(t)

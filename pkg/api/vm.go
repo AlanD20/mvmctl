@@ -20,6 +20,7 @@ import (
 	"mvmctl/internal/infra"
 	"mvmctl/internal/infra/event"
 	"mvmctl/internal/infra/timinglog"
+	"mvmctl/internal/lib/authorityfs"
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/guestcontrolauth"
 	"mvmctl/internal/lib/model"
@@ -640,7 +641,7 @@ func (op *Operation) vmBuilderCleanup(ctx context.Context, builder *VMCreateBuil
 		return fmt.Errorf("release partial VM lease: %w", err)
 	}
 	if builder.wasCreated("vm_dir") {
-		if err := os.RemoveAll(builder.vmDir); err != nil {
+		if err := authorityfs.RemoveVMCacheDirectory(ctx, op.CacheDir, builder.vmID); err != nil {
 			return fmt.Errorf("remove partial VM directory: %w", err)
 		}
 	}
@@ -684,7 +685,6 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 	results := make([]errs.OperationResult, 0, len(vms))
 	repo := op.Repos.VM
 	for _, vmLocal := range vms {
-		vmDir := infra.GetVMDirByID(vmLocal.ID)
 		// Root removes the exact process set and persistent endpoint authority before
 		// any caller-owned record or artifact can disappear.
 		if _, err := jailer.NewVMLifecycleClient().Remove(
@@ -718,27 +718,14 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 			})
 			continue
 		}
-		// Detach volumes
-		if len(vmLocal.VolumeIDs) > 0 {
-			var vols []*model.VolumeItem
-			for _, vid := range vmLocal.VolumeIDs {
-				v, _ := op.Repos.Volume.Get(ctx, vid)
-				if v != nil && v.VMID != nil && *v.VMID == vmLocal.ID {
-					vols = append(vols, v)
-				}
-			}
-			if len(vols) > 0 {
-				_ = op.Services.Volume.SetVolumesState(ctx, vols, model.VolumeStatusAvailable, nil)
-			}
-		}
-		if err := os.RemoveAll(vmDir); err != nil {
+		if err := authorityfs.RemoveVMCacheDirectory(ctx, op.CacheDir, vmLocal.ID); err != nil {
 			results = append(results, errs.OperationResult{
 				Status: "error", Code: "vm.remove_failed", Item: vmLocal,
 				Message: fmt.Sprintf("remove files for '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
 		}
-		// Delete from DB
+		// The database clears exact volume ownership in the same delete.
 		if err := repo.Delete(ctx, vmLocal.ID); err != nil {
 			slog.Warn("failed to delete VM from DB", "vm", vmLocal.Name, "error", err)
 			results = append(results, errs.OperationResult{

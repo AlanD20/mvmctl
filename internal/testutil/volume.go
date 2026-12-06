@@ -108,29 +108,6 @@ func (r *VolumeRepo) UpdateSize(ctx context.Context, id string, size int64) erro
 	return nil
 }
 
-func (r *VolumeRepo) UpdateOwner(
-	ctx context.Context, id string, expected *string, owner *string, status model.VolumeStatus,
-) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	current := r.volumes[id]
-	if current == nil || (current.VMID == nil) != (expected == nil) ||
-		(expected != nil && *current.VMID != *expected) {
-		return errs.New(
-			errs.CodeVolumeError,
-			"volume was removed or its owner changed",
-			errs.WithClass(errs.ClassConflict),
-		)
-	}
-	updated := *current
-	updated.VMID, updated.Status = owner, status
-	r.volumes[id] = &updated
-	return nil
-}
-
 func (r *VolumeRepo) Delete(_ context.Context, id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
