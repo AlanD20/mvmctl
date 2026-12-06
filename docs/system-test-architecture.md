@@ -632,7 +632,7 @@ Fixture scoping determines trade-offs between test speed and isolation. The foll
 
 Any test that modifies Firecracker or kernel state (hotplug, snapshot, nested virt, PCI operations) **must** use a function-scoped fixture. Module-scoped VMs leak state across tests because:
 
-- Firecracker is Developer Preview — hotplug/unplug does not fully reset PCI BARs.
+- PCI state can carry across cases. For example, Firecracker 1.16.2 had a BAR relocation failure after hot unplug.
 - Nested VMs can leave orphaned managed namespaces, links, or firewall state after a failed teardown.
 - Volume attachment state persists in Firecracker even after CLI-level detach.
 
@@ -642,16 +642,8 @@ Any test that modifies Firecracker or kernel state (hotplug, snapshot, nested vi
 
 ## 13. Known-Limitation Patterns (xfail)
 
-Firecracker itself has limitations (especially in Developer Preview features). When a test exercises a code path that Firecracker does not support, **do not silently skip**. Use `pytest.mark.xfail` with an explicit reason:
-
-```python
-@pytest.mark.xfail(
-    reason="Firecracker v1.16 dev-preview hot-unplug does not fully reset PCI BARs; "
-           "re-attaching the same volume to the same running VM fails virtio-blk probe."
-)
-def test_hotplug_re_attach_after_hot_unplug(self, ...):
-    ...
-```
+Use `pytest.mark.xfail` with an explicit reason for known downstream limitations. The same-volume detach and
+reattach case requires a passing result on the supported Firecracker/Jailer 1.17.0 pair.
 
 ### xfail rules
 
