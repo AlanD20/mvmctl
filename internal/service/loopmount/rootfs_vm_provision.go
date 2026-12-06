@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/infra/provcontent"
 	"mvmctl/internal/lib/guestcontrolauth"
 	"mvmctl/internal/lib/system"
 )
@@ -1014,7 +1015,7 @@ func applyRootfsProvisionPlan(
 				}
 			}
 			files = append(files, rootfsProvisionFile{
-				path: rootfsAgentSystemdPath, content: rootfsAgentSystemdService(plan.Agent.Port), mode: 0644,
+				path: rootfsAgentSystemdPath, content: provcontent.AgentSystemdService(plan.Agent.Port), mode: 0644,
 			})
 		case rootfsAgentInitOpenRC:
 			for _, directory := range []string{rootfsAgentOpenRCInitPath, rootfsAgentOpenRCRunlevelPath} {
@@ -1023,7 +1024,7 @@ func applyRootfsProvisionPlan(
 				}
 			}
 			files = append(files, rootfsProvisionFile{
-				path: rootfsAgentOpenRCPath, content: rootfsAgentOpenRCService(plan.Agent.Port), mode: 0755,
+				path: rootfsAgentOpenRCPath, content: provcontent.AgentOpenRCService(plan.Agent.Port), mode: 0755,
 			})
 		default:
 			return filesWritten, rootfsAtomicError("managed guest agent init layout is unsupported", nil)
@@ -1126,39 +1127,4 @@ func rootfsSSHDConfig(user string) []byte {
 		return []byte(content + "PermitRootLogin prohibit-password\n")
 	}
 	return []byte(content + "AllowUsers " + user + "\n")
-}
-
-func rootfsAgentSystemdService(port int) []byte {
-	return fmt.Appendf(nil, `[Unit]
-Description=MVM Agent
-DefaultDependencies=no
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/mvm-agent -port %d -token-file %s
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=sysinit.target
-`, port, rootfsAgentTokenPath)
-}
-
-func rootfsAgentOpenRCService(port int) []byte {
-	// Management must not wait for IP configuration or clock synchronization. Module ordering is
-	// soft so kernels with built-in virtio-vsock do not require a missing module-loader service.
-	return fmt.Appendf(nil, `#!/sbin/openrc-run
-
-description="MVM Agent"
-command=/usr/bin/mvm-agent
-command_args="-port %d -token-file %s"
-pidfile=/run/mvm-agent.pid
-command_background=true
-
-depend() {
-    need localmount
-    after modules
-    before networking chronyd cloud-init-local cloud-init cloud-config cloud-final mvm-ssh-setup
-}
-`, port, rootfsAgentTokenPath)
 }

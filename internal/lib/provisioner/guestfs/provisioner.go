@@ -21,7 +21,7 @@ var pc = provcontent.Builder{}
 // --- ProvisioningConfig ---
 
 // ProvisioningConfig describes an entire provisioning operation.
-// Pass to RunDeferred — no builder pattern, one shot, two guestfish sessions.
+// Pass to RunDeferred to execute the queued operations.
 type ProvisioningConfig struct {
 	GuestControlAgent []byte // Sensitive agent-only material; never command text or a public result.
 	RootfsPath        string
@@ -32,25 +32,25 @@ type ProvisioningConfig struct {
 	UserGID           int
 
 	// Operations (zero-value = skip)
-	TargetSize       int64                   // resize target, 0 = no resize
-	Hostname         string                  // set hostname, "" = skip
-	User             string                  // ensure user, "" = skip
-	SSHPubkeys       []string                // SSH authorized keys, nil = skip
-	CloudInitDir     string                  // inject cloud-init seed, "" = skip
-	DNSServer        string                  // inject DNS, "" = skip
-	Shrink           bool                    // shrink filesystem to minimum
-	Deblob           bool                    // OS cache cleanup + mask services
-	FixFstab         bool                    // fix PARTUUID → /dev/vda in fstab
-	DisableCloudInit bool                    // mask cloud-init services
-	SetupSudo        bool                    // fix sudo ownership + setuid + sudoers drop-in
-	CustomOps        []provcontent.Operation // arbitrary FileOp/ChrootOp ops queued via ApplyOps
+	TargetSize       int64    // resize target, 0 = no resize
+	Hostname         string   // set hostname, "" = skip
+	User             string   // ensure user, "" = skip
+	SSHPubkeys       []string // SSH authorized keys, nil = skip
+	CloudInitDir     string   // inject cloud-init seed, "" = skip
+	DNSServer        string   // inject DNS, "" = skip
+	Shrink           bool     // shrink filesystem to minimum
+	Deblob           bool     // OS cache cleanup + mask services
+	FixFstab         bool     // fix PARTUUID → /dev/vda in fstab
+	DisableCloudInit bool     // mask cloud-init services
+	SetupSudo        bool     // fix sudo ownership + setuid + sudoers drop-in
+	agentFiles       []provcontent.FileOp
 }
 
-// --- RunDeferred -- one-shot, two guestfish sessions ---
+// --- RunDeferred ---
 
 // RunDeferred executes all provisioning operations in a single guestfish session
-// (plus one pre-read session for root device detection).
-// All conditional logic runs inside the guest via sh commands.
+// after detecting the root device. A grow that installs the agent checks the
+// existing layout read-only before extending the backing file.
 func RunDeferred(ctx context.Context, cfg ProvisioningConfig) error {
 	needsResize := cfg.TargetSize > 0
 	if needsResize {
@@ -61,7 +61,7 @@ func RunDeferred(ctx context.Context, cfg ProvisioningConfig) error {
 	}
 	hasOps := cfg.Hostname != "" || cfg.DNSServer != "" || len(cfg.SSHPubkeys) > 0 ||
 		cfg.CloudInitDir != "" || cfg.DisableCloudInit || cfg.Shrink || cfg.Deblob || cfg.FixFstab
-	if !needsResize && !hasOps && len(cfg.GuestControlAgent) == 0 {
+	if !needsResize && !hasOps && len(cfg.agentFiles) == 0 && len(cfg.GuestControlAgent) == 0 {
 		return nil
 	}
 
@@ -73,6 +73,13 @@ func RunDeferred(ctx context.Context, cfg ProvisioningConfig) error {
 
 	// Phase 0: file truncation (before guestfish mount) — only when resizing
 	if needsResize {
+		if len(cfg.agentFiles) > 0 {
+			preflight := guestAgentCommand(agentPreflightScript)
+			input := fmt.Sprintf("run\nmount-ro %s /\n%s\n", rootDevice, preflight)
+			if _, err := guestfishRun(ctx, cfg.RootfsPath, true, input); err != nil {
+				return fmt.Errorf("guestfs: agent preflight before resizing: %w", err)
+			}
+		}
 		doTruncateFile(cfg.RootfsPath, cfg.TargetSize)
 	}
 
@@ -145,6 +152,10 @@ func buildScript(cfg ProvisioningConfig, rootDevice string, needsResize bool, tm
 	var cmds []string
 	cmds = append(cmds, "run")
 	cmds = append(cmds, fmt.Sprintf("mount %s /", rootDevice))
+
+	if len(cfg.agentFiles) > 0 {
+		cmds = append(cmds, guestAgentCommand(agentPreflightScript))
+	}
 
 	// Resize (grow) — before other modifications
 	if needsResize {
@@ -257,40 +268,20 @@ func buildScript(cfg ProvisioningConfig, rootDevice string, needsResize bool, tm
 		cmds = append(cmds, fmt.Sprintf("resize2fs-size %s 0", rootDevice))
 	}
 
-	// Custom ops (queued via ApplyOps) — FileOp (upload + chmod) and ChrootOp (sh)
-	if len(cfg.CustomOps) > 0 {
-		cmds = append(cmds, "# Custom operations (ApplyOps)")
-		var hasCustomOps bool
-		for _, op := range cfg.CustomOps {
-			switch o := op.(type) {
-			case provcontent.FileOp:
-				hasCustomOps = true
-				// Write file content to a temp file, then upload via guestfish
-				relPath := strings.ReplaceAll(o.Path, "/", "_")
-				tmpFile := filepath.Join(tmpDir, relPath)
-				if err := os.WriteFile(tmpFile, o.Data, 0644); err != nil {
-					return nil, fmt.Errorf("write custom op temp file %s: %w", o.Path, err)
-				}
-				if idx := strings.LastIndex(o.Path, "/"); idx > 0 {
-					// Use sh command instead of guestfish mkdir-p because
-					// mkdir-p does NOT follow symlinks (e.g., /var/run → /run).
-					cmds = append(cmds, fmt.Sprintf(`sh "mkdir -p %s"`, o.Path[:idx]))
-				}
-				cmds = append(cmds, fmt.Sprintf("upload %s %s", tmpFile, o.Path))
-				mode := o.Mode
-				if mode == 0 {
-					mode = 0644
-				}
-				cmds = append(cmds, fmt.Sprintf("chmod %o %s", mode, o.Path))
-			case provcontent.ChrootOp:
-				hasCustomOps = true
-				// Execute as shell command inside the guest
-				cmds = append(cmds, fmt.Sprintf("sh %q", o.Command))
+	if len(cfg.agentFiles) > 0 {
+		cmds = append(cmds, "# Install managed agent")
+		for _, file := range cfg.agentFiles {
+			name := strings.ReplaceAll(file.Path, "/", "_")
+			tmpFile := filepath.Join(tmpDir, name)
+			if err := os.WriteFile(tmpFile, file.Data, 0600); err != nil {
+				return nil, fmt.Errorf("write agent upload file %s: %w", file.Path, err)
 			}
+			// Use the guest shell so conventional guest path aliases still work.
+			cmds = append(cmds, fmt.Sprintf(`sh "mkdir -p %s"`, filepath.Dir(file.Path)),
+				fmt.Sprintf("upload %s %s", tmpFile, file.Path),
+				fmt.Sprintf("chmod %o %s", file.Mode, file.Path))
 		}
-		if !hasCustomOps {
-			_ = cmds // no useful custom ops added
-		}
+		cmds = append(cmds, guestAgentCommand(agentEnableScript))
 	}
 
 	if len(cfg.GuestControlAgent) != 0 {

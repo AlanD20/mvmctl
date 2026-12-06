@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/infra/provcontent"
 	"mvmctl/internal/lib/system"
 	"mvmctl/pkg/errs"
 )
@@ -767,15 +768,15 @@ func TestRootfsProvisionFixedServiceContentUsesAProtectedTokenFile(t *testing.T)
 	t.Parallel()
 
 	for name, content := range map[string][]byte{
-		"systemd": rootfsAgentSystemdService(1024),
-		"openrc":  rootfsAgentOpenRCService(1024),
+		"systemd": provcontent.AgentSystemdService(1024),
+		"openrc":  provcontent.AgentOpenRCService(1024),
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Contains(t, string(content), "-port 1024")
 			assert.Contains(t, string(content), "-token-file "+rootfsAgentTokenPath)
 		})
 	}
-	assert.Contains(t, string(rootfsAgentSystemdService(1024)), "WantedBy=sysinit.target")
+	assert.Contains(t, string(provcontent.AgentSystemdService(1024)), "WantedBy=sysinit.target")
 	assert.Equal(t, infra.GuestAgentTokenPath, rootfsAgentTokenPath)
 	assert.Contains(t, string(rootfsSSHDConfig("root")), "PermitRootLogin prohibit-password")
 	assert.Contains(t, string(rootfsSSHDConfig("alice")), "AllowUsers alice")
@@ -806,7 +807,7 @@ func TestApplyRootfsProvisionPlanEnablesAgentForExistingSystemdLayout(t *testing
 		t,
 		root,
 		"/etc/systemd/system/mvm-agent.service",
-		rootfsAgentSystemdService(1024),
+		provcontent.AgentSystemdService(1024),
 		0644,
 	)
 	assertRootfsProvisionedSymlink(
@@ -850,7 +851,7 @@ func TestApplyRootfsProvisionPlanEnablesAgentForUbuntuUsrmergedSystemdLayout(t *
 	assertRootfsProvisionedFile(t, root, "/usr/bin/mvm-agent", agentBytes, 0755)
 	assertRootfsProvisionedFile(t, root, infra.GuestAgentTokenPath, []byte(token+"\n"), 0600)
 	assertRootfsProvisionedFile(
-		t, root, "/etc/systemd/system/mvm-agent.service", rootfsAgentSystemdService(1024), 0644,
+		t, root, "/etc/systemd/system/mvm-agent.service", provcontent.AgentSystemdService(1024), 0644,
 	)
 	assertRootfsProvisionedSymlink(
 		t, root, "/etc/systemd/system/sysinit.target.wants/mvm-agent.service", "../mvm-agent.service",
@@ -1138,7 +1139,7 @@ func TestApplyRootfsProvisionPlanPublishesRequestedContentAndBootEffects(t *test
 		{"/etc/sudoers.d/mvm-guest", []byte("alice ALL=(ALL) NOPASSWD: ALL\n"), 0440},
 		{rootfsAgentBinaryPath, []byte("agent-binary"), 0755},
 		{rootfsAgentTokenPath, []byte(token + "\n"), 0600},
-		{rootfsAgentSystemdPath, rootfsAgentSystemdService(1024), 0644},
+		{rootfsAgentSystemdPath, provcontent.AgentSystemdService(1024), 0644},
 		{
 			rootfsFstabPath,
 			[]byte("/dev/vda / ext4 noatime,defaults 0 1\n# mvmctl: /dev/vda1 /boot ext4 defaults 0 2\n"),
