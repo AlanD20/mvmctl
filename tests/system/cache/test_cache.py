@@ -1920,7 +1920,8 @@ assert request['qualification_host'] and (
 assert request['owner'] == 1000 and Path('/proc/sys/kernel/random/boot_id').read_text().strip() == request['boot']
 assert uuid.UUID(hex=request['token']).hex == request['token']
 BOUND = request
-base = Path('/var/lib/mvmctl') / ('qa-cache-retirement-' + BOUND['token'])
+# The operator must traverse the fixture mount. Keep it beside the private authority tree.
+base = Path('/var/lib') / ('mvmctl-qa-cache-retirement-' + BOUND['token'])
 image, mount, receipt = base / 'backing.ext4', base / 'mount', base / 'mount-receipt.json'
 operator = mount / 'operator-1000'
 action = request['action']
@@ -1975,6 +1976,7 @@ def loop_binding(loop):
 
 for path in (Path('/'), Path('/var'), Path('/var/lib'), Path('/var/lib/mvmctl')):
     root_directory(path)
+assert base.parent.stat().st_dev == Path('/var/lib/mvmctl').stat().st_dev
 if action == 'provision':
     assert not os.path.lexists(base), 'never adopt an existing QA mount/backing'
     space = os.statvfs(base.parent)
@@ -2100,8 +2102,8 @@ def _retirement_distinct_parent(runner_vm, output, provisioned):
     ), "administrator fault requires explicit exact qualification-host admission"
     receipt = Path(provisioned["receipt"])
     base = receipt.parent
-    assert base.parent == Path("/var/lib/mvmctl") and receipt.name == "mount-receipt.json"
-    prefix = "qa-cache-retirement-"
+    assert base.parent == Path("/var/lib") and receipt.name == "mount-receipt.json"
+    prefix = "mvmctl-qa-cache-retirement-"
     assert base.name.startswith(prefix) and uuid.UUID(hex=base.name[len(prefix):]).hex == base.name[len(prefix):]
     info = receipt.lstat()
     assert info.st_uid == info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o644
