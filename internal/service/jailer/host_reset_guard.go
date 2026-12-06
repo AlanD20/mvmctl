@@ -28,7 +28,7 @@ type hostResetGuardState struct {
 	releaseErr          error
 }
 
-// AcquireHostResetGuard admits only globally cleaned schema-3 instance authority
+// AcquireHostResetGuard admits only globally cleaned current-schema instance authority
 // and absent fixed VM jail, runtime and cgroup resources. It never cleans or adopts.
 // CRITICAL: The administrator must already hold exclusive host admission, including
 // its durable disabled gate, and retain it until reset or rollback has finished.
@@ -169,6 +169,15 @@ func (guard *HostResetGuard) requireCleanedInstanceInventory(ctx context.Context
 		}
 		sort.Strings(records)
 		for _, filename := range records {
+			if err := ctx.Err(); err != nil {
+				return instanceAtomicError("scan host reset instance records", err)
+			}
+			if isInstanceTempName(filename) {
+				if err := verifyUnpublishedInstanceStage(ctx, directories, filename); err != nil {
+					return err
+				}
+				continue
+			}
 			vmID, suffix := strings.CutSuffix(filename, ".json")
 			if !suffix || !vmIDPattern.MatchString(vmID) {
 				return instanceAtomicError("host reset found an unexpected instance entry", nil)
@@ -185,6 +194,34 @@ func (guard *HostResetGuard) requireCleanedInstanceInventory(ctx context.Context
 				return instanceStateError(vmID, "host reset requires every instance to be cleaned")
 			}
 		}
+	}
+	return nil
+}
+
+// Exclusive host admission excludes writers. A private, single-link file in
+// the reserved temporary namespace can only be an unpublished write. Its
+// bytes may be incomplete, and only the canonical rename publishes authority.
+func verifyUnpublishedInstanceStage(ctx context.Context, dirs *instanceUIDDirectories, name string) (returnErr error) {
+	fd, err := unix.Openat2(dirs.stateFD, name, &unix.OpenHow{
+		Flags:   instanceInspectFlags,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
+	})
+	if err != nil {
+		return instanceAtomicError("open unpublished instance record", err)
+	}
+	defer func() {
+		returnErr = appendInstanceOperationError(returnErr, "close unpublished instance record",
+			dirs.deps.close(context.WithoutCancel(ctx), fd))
+	}()
+	var stat unix.Stat_t
+	if err := dirs.deps.fstat(ctx, fd, &stat); err != nil {
+		return instanceAtomicError("inspect unpublished instance record", err)
+	}
+	// An interrupted create can retain a mode restricted by the process umask.
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&07777&^instanceStateFileMode != 0 ||
+		stat.Uid != dirs.policy.expectedUID || stat.Gid != dirs.policy.expectedGID || stat.Nlink != 1 ||
+		stat.Size < 0 || stat.Size > maxSnapshotInstanceRecordBytes {
+		return instanceAtomicError("host reset found an unsafe unpublished instance record", nil)
 	}
 	return nil
 }
