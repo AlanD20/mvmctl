@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -126,22 +125,13 @@ func floatingIPDelegationColumns(style string) []common.ListingColumn {
 	}
 }
 
-func completeFloatingIPResources(cmd *cobra.Command, _ []string, prefix string) ([]string, cobra.ShellCompDirective) {
+func completeFloatingIPResources(
+	cmd *cobra.Command,
+	args []string,
+	prefix string,
+) ([]string, cobra.ShellCompDirective) {
 	if opRef == nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	selected, _ := cmd.Flags().GetString("network")
-	items, err := opRef.FloatingIPList(cmd.Context(), inputs.FloatingIPNetworkInput{Network: selected})
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveNoFileComp
-	}
-	result := []string{}
-	for _, item := range items {
-		for _, value := range []string{item.Name, item.ID} {
-			if strings.HasPrefix(value, prefix) {
-				result = append(result, value)
-			}
-		}
-	}
-	return result, cobra.ShellCompDirectiveNoFileComp
+	return completeFloatingIPReservations(opRef.FloatingIPList)(cmd, args, prefix)
 }
