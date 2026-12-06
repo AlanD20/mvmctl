@@ -91,23 +91,26 @@ func (service *Service) Remove(ctx context.Context, network *model.NetworkItem, 
 			errs.WithClass(errs.ClassConflict),
 		)
 	}
-	if force {
-		items, err := service.ListFloatingIPs(ctx, network.ID)
-		if err != nil && !errs.IsNotFound(err) {
-			return err
-		}
-		for _, item := range items {
-			if _, err := service.RemoveFloatingIP(ctx, item); err != nil {
-				return err
-			}
-		}
-	}
-	if _, err := service.managed.RemoveManagedNetwork(
+	result, err := service.managed.RemoveManagedNetwork(
 		ctx,
-		networkservice.ManagedNetworkRemoveRequest{NetworkID: network.ID},
-	); err != nil {
+		networkservice.ManagedNetworkRemoveRequest{NetworkID: network.ID, RetireFloatingIPs: force},
+	)
+	if err != nil {
 		slog.Error("failed to remove root-owned network", "network_id", network.ID, "error", err)
 		return err
+	}
+	if result.RetiredInventory {
+		if err := service.invalidateRetiredFloatingIPs(ctx, network.ID); err != nil {
+			slog.Error(
+				"failed to invalidate retired network floating-IP policy projections",
+				"network_id", network.ID, "error", err,
+			)
+			return errs.WrapMsg(
+				errs.CodePolicyRemoveFailed,
+				"root network removed but floating-IP projection cleanup failed",
+				err,
+			)
+		}
 	}
 	if err := service.trafficRepo.InvalidateByNetwork(ctx, network.ID); err != nil {
 		slog.Error("failed to invalidate removed network policy projection", "network_id", network.ID, "error", err)

@@ -53,7 +53,9 @@ func TestReleaseSnapshotStoreExactAuthority(t *testing.T) {
 			if tc.edit != nil {
 				tc.edit(&id)
 			}
-			err = requireReleaseSnapshotStoreReferencesAbsent(t.Context(), store, 1000, id)
+			err = requireProtectedSnapshotStoreReferencesAbsent(
+				t.Context(), store, 1000, protectedSnapshotDependency{release: id},
+			)
 			if tc.wantErr != nil {
 				assert.ErrorIs(t, err, tc.wantErr)
 				return
@@ -65,6 +67,29 @@ func TestReleaseSnapshotStoreExactAuthority(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
+}
+
+func TestNetworkSnapshotCensusMatchesExactProtectedNetwork(t *testing.T) {
+	requireReleaseSnapshotRoot(t)
+	ctx := t.Context()
+	root := openProtectedBranchTestFD(t, t.TempDir())
+	locks, err := openProtectedDirectory(ctx, root, protectedSnapshotLockDirectory, true, true)
+	require.NoError(t, err)
+	data, err := openProtectedDirectory(ctx, root, "snapshots", true, true)
+	require.NoError(t, err)
+	store := &protectedSnapshotStoreLease{fd: data, lockAuthorityFD: locks, retained: []int{root, locks, data}}
+	t.Cleanup(func() { require.NoError(t, store.Release(context.Background())) })
+	seedReleaseSnapshot(t, store, 1000, "")
+
+	dependency := protectedSnapshotDependency{ownerUID: 1000, networkID: strings.Repeat("b", 64)}
+	err = requireProtectedSnapshotStoreReferencesAbsent(ctx, store, 1000, dependency)
+	var domain *errs.DomainError
+	require.ErrorAs(t, err, &domain)
+	require.Equal(t, errs.CodeNetworkRemoveFailed, domain.Code)
+	require.Equal(t, errs.ClassConflict, domain.Class)
+
+	dependency.networkID = strings.Repeat("a", 64)
+	require.NoError(t, requireProtectedSnapshotStoreReferencesAbsent(ctx, store, 1000, dependency))
 }
 
 func TestReleaseSnapshotCensusWithOfflineAnchors(t *testing.T) {

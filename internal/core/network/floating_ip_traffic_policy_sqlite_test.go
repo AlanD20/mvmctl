@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 func TestFloatingIPTrafficPolicyProjectionReceiptsAndInvalidation(t *testing.T) {
@@ -64,15 +65,38 @@ func TestFloatingIPTrafficPolicyProjectionReceiptsAndInvalidation(t *testing.T) 
 	got, err = repo.GetVMToFloatingIP(ctx, vm.ID)
 	require.NoError(t, err)
 	require.NotNil(t, got)
+	require.NoError(t, repo.ProjectVMToFloatingIP(ctx, vm), "a failed cleanup must roll back its retirement fence")
+	lateVM, lateNetwork := *vm, *net
+	lateVM.Incarnation, lateNetwork.Incarnation = "late-vm-receipt", "late-network-receipt"
 	_, err = database.Exec(`DROP TRIGGER refuse_fp_delete`)
 	require.NoError(t, err)
 	require.NoError(t, repo.InvalidateByFloatingIP(ctx, resource))
+	require.NoError(t, repo.InvalidateByFloatingIP(ctx, resource))
+	for _, late := range []struct {
+		name    string
+		project func() error
+	}{
+		{name: "VM", project: func() error { return repo.ProjectVMToFloatingIP(ctx, &lateVM) }},
+		{name: "network", project: func() error { return repo.ProjectNetworkToFloatingIP(ctx, &lateNetwork) }},
+	} {
+		t.Run("late "+late.name+" receipt", func(t *testing.T) {
+			var domain *errs.DomainError
+			require.ErrorAs(t, late.project(), &domain)
+			require.Equal(t, errs.CodePolicyCreateFailed, domain.Code)
+			require.Equal(t, errs.ClassConflict, domain.Class)
+			require.Equal(t, resource, domain.Entity)
+		})
+	}
 	vms, err := repo.ListVMToFloatingIP(ctx)
 	require.NoError(t, err)
 	require.Empty(t, vms)
 	nets, err := repo.ListNetworkToFloatingIP(ctx)
 	require.NoError(t, err)
 	require.Empty(t, nets)
+	// Another reservation lifetime remains eligible even when it reuses the retired name or address.
+	replacement := strings.Repeat("d", 32)
+	vm.ID, vm.DestinationFloatingIPID = strings.Repeat("e", 64), replacement
+	net.ID, net.DestinationFloatingIPID = strings.Repeat("f", 64), replacement
 	require.NoError(t, repo.ProjectVMToFloatingIP(ctx, vm))
 	require.NoError(t, repo.ProjectNetworkToFloatingIP(ctx, net))
 	require.NoError(t, repo.InvalidateByVM(ctx, "vm-a"))

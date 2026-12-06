@@ -18,7 +18,8 @@ func (r *trafficPolicySQLiteRepo) ProjectVMToFloatingIP(
 		`INSERT INTO vm_floating_ip_traffic_policies
  (id,source_vm_id,destination_floating_ip_id,protocol,destination_port_start,destination_port_end,
  created_at,updated_at,claim_id,incarnation)
- VALUES (?,?,?,?,?,?,?,?,?,?)
+ SELECT ?,?,?,?,?,?,?,?,?,?
+ WHERE NOT EXISTS (SELECT 1 FROM retired_floating_ip_projections WHERE resource_id=?)
  ON CONFLICT(id) DO UPDATE SET claim_id=excluded.claim_id,
  incarnation=excluded.incarnation,updated_at=excluded.updated_at
  WHERE vm_floating_ip_traffic_policies.source_vm_id=excluded.source_vm_id
@@ -37,18 +38,12 @@ func (r *trafficPolicySQLiteRepo) ProjectVMToFloatingIP(
 		intent.UpdatedAt,
 		intent.ClaimID,
 		intent.Incarnation,
+		intent.DestinationFloatingIPID,
 	)
 	if err != nil {
 		return err
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if count != 1 {
-		return errs.New(errs.CodePolicyAlreadyExists, "local policy projection identity differs from root receipt")
-	}
-	return nil
+	return r.floatingIPProjectionResult(ctx, result, intent.DestinationFloatingIPID)
 }
 
 // DeleteOwnedVMToFloatingIP cannot delete a concurrently replaced local projection.
@@ -109,7 +104,8 @@ func (r *trafficPolicySQLiteRepo) ProjectNetworkToFloatingIP(
 		`INSERT INTO network_floating_ip_traffic_policies
  (id,source_network_id,destination_floating_ip_id,protocol,destination_port_start,destination_port_end,
  created_at,updated_at,claim_id,incarnation)
- VALUES (?,?,?,?,?,?,?,?,?,?)
+ SELECT ?,?,?,?,?,?,?,?,?,?
+ WHERE NOT EXISTS (SELECT 1 FROM retired_floating_ip_projections WHERE resource_id=?)
  ON CONFLICT(id) DO UPDATE SET claim_id=excluded.claim_id,
  incarnation=excluded.incarnation,updated_at=excluded.updated_at
  WHERE network_floating_ip_traffic_policies.source_network_id=excluded.source_network_id
@@ -128,18 +124,38 @@ func (r *trafficPolicySQLiteRepo) ProjectNetworkToFloatingIP(
 		intent.UpdatedAt,
 		intent.ClaimID,
 		intent.Incarnation,
+		intent.DestinationFloatingIPID,
 	)
 	if err != nil {
 		return err
 	}
+	return r.floatingIPProjectionResult(ctx, result, intent.DestinationFloatingIPID)
+}
+
+func (r *trafficPolicySQLiteRepo) floatingIPProjectionResult(
+	ctx context.Context, result sql.Result, resourceID string,
+) error {
 	count, err := result.RowsAffected()
 	if err != nil {
 		return err
 	}
-	if count != 1 {
-		return errs.New(errs.CodePolicyAlreadyExists, "local policy projection identity differs from root receipt")
+	if count == 1 {
+		return nil
 	}
-	return nil
+	var retired bool
+	if err := r.db.GetContext(ctx, &retired,
+		`SELECT EXISTS (SELECT 1 FROM retired_floating_ip_projections WHERE resource_id=?)`,
+		resourceID,
+	); err != nil {
+		return err
+	}
+	if retired {
+		return errs.New(
+			errs.CodePolicyCreateFailed, "floating-IP destination is retired",
+			errs.WithClass(errs.ClassConflict), errs.WithEntity(resourceID),
+		)
+	}
+	return errs.New(errs.CodePolicyAlreadyExists, "local policy projection identity differs from root receipt")
 }
 
 // DeleteOwnedNetworkToFloatingIP cannot delete a concurrently replaced local projection.
@@ -192,13 +208,20 @@ func (r *trafficPolicySQLiteRepo) ListNetworkToFloatingIP(
 	return intents, err
 }
 
-// InvalidateByFloatingIP removes both destination projections in one transaction after root retirement.
+// InvalidateByFloatingIP drops both destination projections and prevents late root receipts from recreating them.
 func (r *trafficPolicySQLiteRepo) InvalidateByFloatingIP(ctx context.Context, resourceID string) error {
 	tx, err := r.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO retired_floating_ip_projections (resource_id) VALUES (?) ON CONFLICT(resource_id) DO NOTHING`,
+		resourceID,
+	); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM vm_floating_ip_traffic_policies WHERE destination_floating_ip_id=?`,

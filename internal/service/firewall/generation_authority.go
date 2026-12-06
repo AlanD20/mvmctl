@@ -57,6 +57,12 @@ type persistentGenerationAuthorityDeps struct {
 	readBootID          func(context.Context) (string, error)
 }
 
+type generationAdmission struct {
+	committedOnly    bool
+	inspectPriorBoot bool
+	inspectApplying  bool
+}
+
 type persistentGenerationAuthority struct {
 	deps persistentGenerationAuthorityDeps
 }
@@ -90,6 +96,20 @@ func newPersistentGenerationAuthorityWithDeps(
 func (authority *persistentGenerationAuthority) acquireAfterNetwork(
 	ctx context.Context,
 	network generationNetworkAuthority,
+) (generationPersistentLease, error) {
+	return authority.acquire(ctx, network, false)
+}
+
+func (authority *persistentGenerationAuthority) acquire(
+	ctx context.Context,
+	network generationNetworkAuthority,
+	committedOnly bool,
+) (generationPersistentLease, error) {
+	return authority.acquireWithRetirement(ctx, network, generationAdmission{committedOnly: committedOnly})
+}
+
+func (authority *persistentGenerationAuthority) acquireWithRetirement(
+	ctx context.Context, network generationNetworkAuthority, mode generationAdmission,
 ) (_ generationPersistentLease, returnErr error) {
 	if authority == nil || network == nil {
 		return nil, generationAuthorityError(
@@ -162,6 +182,14 @@ func (authority *persistentGenerationAuthority) acquireAfterNetwork(
 	if err != nil {
 		return nil, preserveGenerationAuthorityError("read firewall generation authority record", err)
 	}
+	isHistorical := found && record.binding.bootID != binding.bootID
+	admitHistorical := isHistorical && mode.inspectPriorBoot
+	admitApplying := mode.inspectApplying && found && record.binding == binding &&
+		record.lifecycle == generationRecordApplying
+	if mode.committedOnly && !admitHistorical && !admitApplying &&
+		(!found || record.binding != binding || record.lifecycle != generationRecordCommitted) {
+		return nil, generationAuthorityError("network removal requires a committed current firewall generation", nil, nil)
+	}
 	if !found {
 		// CRITICAL: Only the production concrete network hold can establish initial authority, and only
 		// after fresh strict kernel observation proves both reserved tables absent under the global lock.
@@ -177,7 +205,10 @@ func (authority *persistentGenerationAuthority) acquireAfterNetwork(
 			return nil, err
 		}
 	}
-	if record.binding.bootID != binding.bootID {
+	if admitHistorical {
+		// Inspected historical intent must remain bound to its old boot until removal is admitted.
+		binding = record.binding
+	} else if record.binding.bootID != binding.bootID {
 		production, productionOK := network.(*productionGenerationNetworkAuthority)
 		productionStore, storeOK := store.(*generationRecordStore)
 		if productionOK && storeOK {
@@ -437,20 +468,25 @@ func (authority *systemFirewallGlobalAuthority) Release(ctx context.Context) err
 	return authority.authority.Release(ctx)
 }
 
-func realPersistentGenerationAuthorityDeps() persistentGenerationAuthorityDeps {
+func realPersistentGenerationAuthorityDeps(mode generationAdmission) persistentGenerationAuthorityDeps {
+	openAuthority := authorityfs.OpenFirewall
+	if mode.committedOnly && !mode.inspectPriorBoot {
+		openAuthority = authorityfs.OpenExistingFirewall
+	}
 	return persistentGenerationAuthorityDeps{
 		openGlobalAuthority: func(ctx context.Context) (firewallGlobalAuthority, error) {
-			authority, err := authorityfs.OpenFirewall(ctx)
+			authority, err := openAuthority(ctx)
 			if err != nil {
 				return nil, err
 			}
 			return &systemFirewallGlobalAuthority{authority: authority}, nil
 		},
 		openRecordStore: func(ctx context.Context) (generationAuthorityStore, error) {
-			return openGenerationRecordStore(
+			return openGenerationRecordStoreMode(
 				ctx,
 				realGenerationRecordStoreDeps(),
 				productionGenerationRecordStorePolicy(),
+				!mode.committedOnly,
 			)
 		},
 		readBootID: readSystemBootID,

@@ -116,3 +116,17 @@ func TestFloatingIPInventoryAcknowledgementAcceptsCompleteContinuation(t *testin
 	page.NextID = "00000000000000000000000000000041"
 	require.Error(t, page.validate(request), "the cursor must bind the last returned resource")
 }
+
+func TestFloatingIPRetiredInventoryAllowsDistinctLifetimesWithReusedNameAndAddress(t *testing.T) {
+	first := FloatingIPResult{
+		ID: strings.Repeat("a", 32), NetworkID: testNetworkID, Name: "api", IPv4: "10.10.0.100",
+		Generation: 2, Retired: true,
+	}
+	second := first
+	second.ID = strings.Repeat("b", 32)
+	request := FloatingIPListRequest{NetworkID: testNetworkID, Retired: true}
+	page := FloatingIPPage{Items: []FloatingIPResult{first, second}}
+	require.NoError(t, page.validate(request))
+	page.Items[1].Retired = false
+	require.Error(t, page.validate(request))
+}

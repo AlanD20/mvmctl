@@ -15,18 +15,40 @@ var networkStoreTempNamePattern = regexp.MustCompile(`^\.mvm-network-[a-f0-9]{32
 func (uid *networkStoreUID) readRecord(
 	ctx context.Context,
 	networkID NetworkID,
-) (record networkAuthorityRecord, found bool, returnErr error) {
+) (networkAuthorityRecord, bool, error) {
+	raw, found, readErr := uid.readAuthorityFile(ctx, networkID)
+	if !found {
+		return networkAuthorityRecord{}, false, readErr
+	}
+	record, err := decodeNetworkAuthorityRecord(raw)
+	if err != nil {
+		return networkAuthorityRecord{}, false, appendNetworkAuthorityError(err, "close network authority record", readErr)
+	}
+	if record.ownerUID != uid.uid || record.networkID != networkID {
+		err := networkAuthorityCorruptError(
+			"network authority record identity is inconsistent",
+			nil,
+		)
+		return networkAuthorityRecord{}, false, appendNetworkAuthorityError(err, "close network authority record", readErr)
+	}
+	return record, true, readErr
+}
+
+func (uid *networkStoreUID) readAuthorityFile(
+	ctx context.Context,
+	networkID NetworkID,
+) (_ []byte, found bool, returnErr error) {
 	if uid == nil || uid.stateFD < 0 {
-		return networkAuthorityRecord{}, false, networkAuthorityCorruptError(
+		return nil, false, networkAuthorityCorruptError(
 			"network authority owner directory is released",
 			nil,
 		)
 	}
 	if !networkIDPattern.MatchString(string(networkID)) {
-		return networkAuthorityRecord{}, false, networkAuthorityValidationError("network ID is invalid")
+		return nil, false, networkAuthorityValidationError("network ID is invalid")
 	}
 	if err := ctx.Err(); err != nil {
-		return networkAuthorityRecord{}, false, networkAuthorityEffectError("open network authority record", err)
+		return nil, false, networkAuthorityEffectError("open network authority record", err)
 	}
 	name := string(networkID) + ".json"
 	fd, err := uid.deps.openAt2(ctx, uid.stateFD, name, &unix.OpenHow{
@@ -35,15 +57,15 @@ func (uid *networkStoreUID) readRecord(
 	})
 	if errors.Is(err, unix.ENOENT) {
 		if contextErr := ctx.Err(); contextErr != nil {
-			return networkAuthorityRecord{}, false, networkAuthorityEffectError(
+			return nil, false, networkAuthorityEffectError(
 				"open network authority record",
 				contextErr,
 			)
 		}
-		return networkAuthorityRecord{}, false, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return networkAuthorityRecord{}, false, networkAuthorityEffectError("open network authority record", err)
+		return nil, false, networkAuthorityEffectError("open network authority record", err)
 	}
 	defer func() {
 		if err := uid.deps.close(context.WithoutCancel(ctx), fd); err != nil {
@@ -52,33 +74,23 @@ func (uid *networkStoreUID) readRecord(
 	}()
 	before, err := inspectNetworkAuthorityRecordFile(ctx, uid.deps, fd, uid.policy)
 	if err != nil {
-		return networkAuthorityRecord{}, false, err
+		return nil, false, err
 	}
 	raw, err := readAllNetworkAuthorityRecord(ctx, uid.deps, fd)
 	if err != nil {
-		return networkAuthorityRecord{}, false, networkAuthorityEffectError("read network authority record", err)
+		return nil, false, networkAuthorityEffectError("read network authority record", err)
 	}
 	after, err := inspectNetworkAuthorityRecordFile(ctx, uid.deps, fd, uid.policy)
 	if err != nil {
-		return networkAuthorityRecord{}, false, err
+		return nil, false, err
 	}
 	if !sameNetworkAuthorityRecordStat(before, after) || after.Size != int64(len(raw)) {
-		return networkAuthorityRecord{}, false, networkAuthorityCorruptError(
+		return nil, false, networkAuthorityCorruptError(
 			"network authority record changed while being read",
 			nil,
 		)
 	}
-	record, err = decodeNetworkAuthorityRecord(raw)
-	if err != nil {
-		return networkAuthorityRecord{}, false, err
-	}
-	if record.ownerUID != uid.uid || record.networkID != networkID {
-		return networkAuthorityRecord{}, false, networkAuthorityCorruptError(
-			"network authority record identity is inconsistent",
-			nil,
-		)
-	}
-	return record, true, nil
+	return raw, true, nil
 }
 
 func inspectNetworkAuthorityRecordFile(
@@ -133,6 +145,13 @@ func (uid *networkStoreUID) writeRecord(ctx context.Context, record networkAutho
 	if err != nil {
 		return err
 	}
+	return uid.createAuthorityFile(ctx, record.networkID, raw)
+}
+
+func (uid *networkStoreUID) createAuthorityFile(ctx context.Context, networkID NetworkID, raw []byte) error {
+	if !networkIDPattern.MatchString(string(networkID)) {
+		return networkAuthorityValidationError("network ID is invalid")
+	}
 	tempName, tempFD, err := createNetworkAuthorityTemp(ctx, uid)
 	if err != nil {
 		return err
@@ -174,7 +193,7 @@ func (uid *networkStoreUID) writeRecord(ctx context.Context, record networkAutho
 	if err := ctx.Err(); err != nil {
 		return abort(networkAuthorityEffectError("publish network authority record", err))
 	}
-	name := string(record.networkID) + ".json"
+	name := string(networkID) + ".json"
 	if err := uid.deps.renameNoReplace(ctx, uid.stateFD, tempName, uid.stateFD, name); err != nil {
 		return abort(networkAuthorityEffectError("atomically create network authority record", err))
 	}

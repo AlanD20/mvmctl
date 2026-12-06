@@ -18,18 +18,22 @@ type MutationLease struct{ state *mutationLeaseState }
 
 type mutationLeaseState struct {
 	// mu guards graph transactions, endpoint verification and release of retained kernel/record authority.
-	mu              sync.Mutex
-	network         *productionGenerationNetworkAuthority
-	persistent      *persistentGenerationLease
-	store           *generationRecordStore
-	binding         EndpointBinding
-	intent          Intent
-	compiled        compiledGeneration
-	journalRaw      []byte
-	journalEvidence generationRecordFileEvidence
-	released        bool
-	releaseErr      error
-	uncertain       bool
+	mu                sync.Mutex
+	network           *productionGenerationNetworkAuthority
+	persistent        *persistentGenerationLease
+	store             *generationRecordStore
+	binding           EndpointBinding
+	intent            Intent
+	compiled          compiledGeneration
+	journalRaw        []byte
+	journalEvidence   generationRecordFileEvidence
+	released          bool
+	releaseErr        error
+	uncertain         bool
+	pendingPriorBoot  bool
+	pendingRemoval    *intentJournal
+	removalAdmitted   bool
+	removalHistorical bool
 }
 
 // VerifiedVMEndpointLease is private endpoint cleanup authority minted only after exact kernel readback.
@@ -60,6 +64,12 @@ func BeginVMEndpoint(
 
 func beginMutation(
 	ctx context.Context, mutation *authorityfs.NetworkMutation, binding EndpointBinding,
+) (*MutationLease, error) {
+	return beginMutationWithAdmission(ctx, mutation, binding, generationAdmission{})
+}
+
+func beginMutationWithAdmission(
+	ctx context.Context, mutation *authorityfs.NetworkMutation, binding EndpointBinding, mode generationAdmission,
 ) (_ *MutationLease, returnErr error) {
 	if err := verifyNetworkMutation(ctx, mutation, binding); err != nil {
 		return nil, err
@@ -75,7 +85,7 @@ func beginMutation(
 		return nil, err
 	}
 	network := &productionGenerationNetworkAuthority{mutation: mutation, kernel: kernel, identity: identity}
-	state := &mutationLeaseState{network: network, binding: binding}
+	state := &mutationLeaseState{network: network, binding: binding, removalHistorical: mode.inspectPriorBoot}
 	lease := &MutationLease{state: state}
 	defer func() {
 		if returnErr != nil {
@@ -86,8 +96,8 @@ func beginMutation(
 			)
 		}
 	}()
-	authority := newPersistentGenerationAuthorityWithDeps(realPersistentGenerationAuthorityDeps())
-	admitted, err := authority.acquireAfterNetwork(ctx, network)
+	authority := newPersistentGenerationAuthorityWithDeps(realPersistentGenerationAuthorityDeps(mode))
+	admitted, err := authority.acquireWithRetirement(ctx, network, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +115,29 @@ func beginMutation(
 		return nil, generationAuthorityError("firewall production record store is unavailable", nil, nil)
 	}
 	state.store = store
-	if err := state.loadIntent(ctx); err != nil {
+	if mode.inspectPriorBoot || mode.inspectApplying {
+		record, err := persistent.admittedRecord()
+		if err != nil {
+			return nil, err
+		}
+		if mode.inspectPriorBoot && record.binding.bootID != binding.BootID {
+			current := generationRecordBinding{bootID: binding.BootID, namespace: identity}
+			plan, err := inspectPriorBootRetirement(ctx, kernel, store, current, record)
+			if err != nil {
+				return nil, err
+			}
+			state.intent, state.compiled = plan.reset.Target, plan.empty
+			state.pendingPriorBoot = true
+			return lease, nil
+		}
+		if mode.inspectApplying && record.lifecycle == generationRecordApplying {
+			if err := state.loadPendingNetworkRemoval(ctx, record); err != nil {
+				return nil, err
+			}
+			return lease, nil
+		}
+	}
+	if err := state.loadIntent(ctx, mode.committedOnly); err != nil {
 		return nil, err
 	}
 	return lease, nil
@@ -133,10 +165,13 @@ func verifyNetworkMutation(ctx context.Context, mutation *authorityfs.NetworkMut
 }
 
 // CALLER MUST HOLD: state.mu or exclusive ownership during construction.
-func (state *mutationLeaseState) loadIntent(ctx context.Context) error {
+func (state *mutationLeaseState) loadIntent(ctx context.Context, committedOnly bool) error {
 	record, err := state.persistent.admittedRecord()
 	if err != nil {
 		return err
+	}
+	if committedOnly && record.lifecycle != generationRecordCommitted {
+		return generationAuthorityError("network removal requires the committed firewall intent journal", nil, nil)
 	}
 	if record.binding.bootID != state.binding.BootID || record.binding.namespace != state.network.identity {
 		return generationAuthorityError(
@@ -148,6 +183,9 @@ func (state *mutationLeaseState) loadIntent(ctx context.Context) error {
 	journal, raw, evidence, found, err := state.store.readIntent(ctx)
 	if err != nil {
 		return err
+	}
+	if committedOnly && !found {
+		return generationAuthorityError("network removal requires the committed firewall intent journal", nil, nil)
 	}
 	if !found {
 		empty, err := compileGeneration(generationIntent{})
@@ -225,7 +263,7 @@ func (state *mutationLeaseState) ready(ctx context.Context) error {
 		return err
 	}
 	if state.uncertain {
-		return state.loadIntent(ctx)
+		return state.loadIntent(ctx, false)
 	}
 	return nil
 }
@@ -249,6 +287,9 @@ func (state *mutationLeaseState) verifyRetainedRecord(ctx context.Context) error
 }
 
 func (state *mutationLeaseState) applyIntent(ctx context.Context, target Intent) error {
+	if state.pendingPriorBoot || state.pendingRemoval != nil {
+		return generationAuthorityError("prior-boot network removal has not admitted effects", nil, nil)
+	}
 	compiled, err := target.compile()
 	if err != nil {
 		return err
