@@ -145,7 +145,7 @@ func (r *VolumeRepo) AttachConfiguredVolumes(
 	return errs.New(errs.CodeDatabaseError, "volume-only test repository cannot attach VM references")
 }
 
-func (r *VolumeRepo) DetachConfiguredVolume(context.Context, string, string) error {
+func (r *VolumeRepo) DetachConfiguredVolume(context.Context, string, string, func(context.Context) error) error {
 	return errs.New(errs.CodeDatabaseError, "volume-only test repository cannot detach VM references")
 }
 

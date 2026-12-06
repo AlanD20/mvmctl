@@ -39,7 +39,8 @@ type Repository interface {
 	// AttachConfiguredVolumes admits backing and commits both parts of the configured binding under one writer.
 	AttachConfiguredVolumes(ctx context.Context, vmID string, volumeIDs []string,
 		admit func(context.Context, *model.VolumeItem) error) error
-	DetachConfiguredVolume(ctx context.Context, vmID, volumeID string) error
+	// DetachConfiguredVolume optionally confirms live absence under the same writer as the binding update.
+	DetachConfiguredVolume(ctx context.Context, vmID, volumeID string, confirmAbsent func(context.Context) error) error
 
 	// FindByIDs returns all volumes matching the given IDs.
 	FindByIDs(ctx context.Context, ids []string) ([]*model.VolumeItem, error)
