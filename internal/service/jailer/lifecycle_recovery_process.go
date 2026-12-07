@@ -8,8 +8,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Recovered exit observations carry no signal authority. A live reused PID
-// rejects the entire admission without signaling any member of the process set.
+// Recovered absence observations carry no signal authority. Lifecycle admission
+// independently checks whether the managed cgroup is absent or empty.
 func reopenLifecycleRecordedProcesses(
 	ctx context.Context,
 	deps processRecoveryDeps,
@@ -58,7 +58,18 @@ func (processes *reopenedRecordedProcesses) reopenLifecycleProcess(
 	if err != nil || flags&unix.FD_CLOEXEC == 0 {
 		return processVerificationError(state.vmID, "lifecycle pidfd is not close-on-exec", err)
 	}
-	return refreshLifecycleProcess(ctx, state, process)
+	absent, err := recordedProcessAbsentFromNewPIDFD(ctx, state.deps, fd, locator)
+	if err != nil {
+		return processVerificationError(state.vmID, "observe reopened lifecycle "+role+" process", err)
+	}
+	if absent {
+		process.pidfd = -1
+		process.reaped = true
+		if err := state.deps.close(context.WithoutCancel(ctx), fd); err != nil {
+			return processVerificationError(state.vmID, "close absent lifecycle "+role+" pidfd", err)
+		}
+	}
+	return nil
 }
 
 func refreshLifecycleProcess(

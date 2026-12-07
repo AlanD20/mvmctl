@@ -193,7 +193,7 @@ func (lease *GuestControlWorkerLease) RecordSpawn(ctx context.Context, process *
 }
 
 // StopVerified fences the exact fixed root record before signaling a freshly verified pidfd.
-// It cannot select an arbitrary process, and a replaced PID/executable fails without signaling.
+// A reused PID confirms absence of the worker. Other live identity mismatches block retirement.
 func (lease *GuestControlWorkerLease) StopVerified(ctx context.Context) (returnErr error) {
 	if lease == nil || lease.state == nil {
 		return instanceValidationError("worker lease is unavailable")

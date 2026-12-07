@@ -264,24 +264,34 @@ func TestGuestControlWorkerStoreRejectsForeignRecordAndHardlinkedLockWithoutRepa
 	}
 }
 
-func TestGuestControlWorkerProcessRefusesReboundPIDLocatorWithoutAdoption(t *testing.T) {
+func TestGuestControlWorkerProcessTreatsReusedPIDAsAbsent(t *testing.T) {
 	boot, err := realProcessIdentityVerifierDeps().readBootID(t.Context())
 	require.NoError(t, err)
-	record := guestControlWorkerTestRecord()
-	record.BootID = boot
-	process := guestControlWorkerTestProcess()
-	process.PID = os.Getpid()
-	process.StartTimeTicks = 1
-	record.Phase = "spawned"
-	record.Process = &process
-	fd, absent, err := reopenGuestControlWorkerProcess(t.Context(), record)
-	require.Error(t, err)
-	require.False(t, absent)
-	require.Equal(t, -1, fd)
 	self, err := unix.PidfdOpen(os.Getpid(), 0)
 	require.NoError(t, err)
 	defer unix.Close(self)
+	locator, err := deriveProcessLocatorFromPIDFD(t.Context(), self)
+	require.NoError(t, err)
+
+	record := guestControlWorkerTestRecord()
+	record.BootID = boot
+	process := guestControlWorkerTestProcess()
+	process.PID = locator.pid
+	process.StartTimeTicks = locator.startTimeTicks + 1
+	record.Phase = "spawned"
+	record.Process = &process
+	fd, absent, err := reopenGuestControlWorkerProcess(t.Context(), record)
+	require.NoError(t, err)
+	require.True(t, absent)
+	require.Equal(t, -1, fd)
 	alive, err := processPIDFDAlive(t.Context(), self)
 	require.NoError(t, err)
 	require.True(t, alive)
+
+	// A matching locator must still reject the fixture's unrelated executable identity.
+	process.StartTimeTicks = locator.startTimeTicks
+	fd, absent, err = reopenGuestControlWorkerProcess(t.Context(), record)
+	require.Error(t, err)
+	require.False(t, absent)
+	require.Equal(t, -1, fd)
 }
