@@ -242,7 +242,7 @@ func (mutation *logicalPolicyMutation) publish(ctx context.Context, target Inten
 }
 
 func (mutation *logicalPolicyMutation) recoverExecPolicyIndex(ctx context.Context, ownerUID uint32) error {
-	status, found, err := mutation.store.execPolicyIndexState(ctx, ownerUID)
+	status, found, err := mutation.store.sealCommittedExecPolicyIndex(ctx, ownerUID, mutation.before)
 	if err != nil {
 		return err
 	}
