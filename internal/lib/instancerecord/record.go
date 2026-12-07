@@ -101,7 +101,29 @@ type Launch struct {
 	ManagedCache      ManagedCacheIdentity     `json:"managed_cache"`
 	Release           ReleaseIdentity          `json:"release"`
 
-	SnapshotRestoreReceipt string `json:"snapshot_restore_receipt,omitempty"`
+	JailTree               *JailTree `json:"jail_tree,omitempty"`
+	SnapshotRestoreReceipt string    `json:"snapshot_restore_receipt,omitempty"`
+}
+
+// JailTree reserves a private staging name and binds the exact directory before publication.
+type JailTree struct {
+	Token     string          `json:"token"`
+	Parent    ObjectIdentity  `json:"parent"`
+	Directory *ObjectIdentity `json:"directory,omitempty"`
+}
+
+// Valid checks the generation-local reservation and optional descriptor identity.
+func (tree JailTree) Valid() bool {
+	if !ValidJailTreeToken(tree.Token) || tree.Parent.Device == 0 || tree.Parent.Inode == 0 {
+		return false
+	}
+	return tree.Directory == nil || (tree.Directory.Device == tree.Parent.Device && tree.Directory.Inode != 0 &&
+		tree.Directory.Inode != tree.Parent.Inode)
+}
+
+// ValidJailTreeToken admits only a fixed lowercase hexadecimal staging token.
+func ValidJailTreeToken(token string) bool {
+	return topologyDigestPattern.MatchString(token)
 }
 
 type ExecutionIdentity struct {

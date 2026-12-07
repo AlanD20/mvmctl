@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/instancerecord"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/system"
 )
@@ -64,6 +65,7 @@ type launchChildPlan struct {
 	NestedVirt        bool                      `json:"nested_virt"`
 	HostBootID        string                    `json:"host_boot_id"`
 	LaunchGeneration  uint64                    `json:"launch_generation"`
+	JailTreeToken     string                    `json:"jail_tree_token"`
 }
 
 // The descriptor ordering is fixed by the root-built launch plan; none is selected by caller argv.
@@ -252,6 +254,9 @@ func receiveLaunchChildPlan(ctx context.Context) (_ launchChildPlan, descriptors
 }
 
 func validateLaunchChildPlan(plan launchChildPlan, descriptors []int) error {
+	if !instancerecord.ValidJailTreeToken(plan.JailTreeToken) {
+		return instanceValidationError("launch child plan lacks an exact jail tree reservation")
+	}
 	if !authorityHashPattern.MatchString(plan.FirecrackerSHA256) ||
 		!authorityHashPattern.MatchString(plan.JailerSHA256) {
 		return instanceValidationError("launch child release hashes are incomplete")
@@ -339,17 +344,7 @@ func prepareLaunchChildMounts(ctx context.Context, plan launchChildPlan, fds []i
 		return processAuthorityError(plan.VMID, "reopen fixed jail parent in private mount namespace", err)
 	}
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(jailParentFD)) }()
-	// CRITICAL: The root child alone creates the fresh VM tree after the parent's final
-	// absence check. EEXIST is never adopted, even when an existing tree appears correctly owned.
-	if err := unix.Mkdirat(jailParentFD, plan.VMID, 0700); err != nil {
-		return processAuthorityError(plan.VMID, "create exclusive jail VM directory", err)
-	}
-	vmFD, err := unix.Openat(
-		jailParentFD,
-		plan.VMID,
-		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW,
-		0,
-	)
+	vmFD, err := publishLaunchChildJailTree(ctx, jailParentFD, plan)
 	if err != nil {
 		return err
 	}

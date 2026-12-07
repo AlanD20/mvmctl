@@ -108,6 +108,7 @@ func instanceLaunchToWire(launch instanceLaunchRecord) *instancerecord.Launch {
 		Release: instanceReleaseToWire(launch.release),
 	}
 	wire.SnapshotRestoreReceipt = launch.snapshotRestoreReceipt
+	wire.JailTree = launch.jailTree
 	if launch.outputIdentity != nil {
 		wire.OutputIdentity = &instancerecord.OutputIdentities{
 			Log: instancerecord.ObjectIdentity{
@@ -249,6 +250,7 @@ func instanceLaunchFromWire(wire instancerecord.Launch) (instanceLaunchRecord, e
 		release:           instanceReleaseFromWire(wire.Release),
 	}
 	launch.snapshotRestoreReceipt = wire.SnapshotRestoreReceipt
+	launch.jailTree = wire.JailTree
 	if wire.OutputIdentity != nil {
 		launch.outputIdentity = &instanceOutputIdentities{
 			log: instanceObjectIdentity{device: wire.OutputIdentity.Log.Device, inode: wire.OutputIdentity.Log.Inode},

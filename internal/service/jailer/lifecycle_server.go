@@ -219,6 +219,9 @@ func (server *VMLifecycleServer) launch(
 	if err := launching.prepareJailDestination(ctx, realJailDestinationDeps()); err != nil {
 		return VMLaunchResult{}, err
 	}
+	if err := launching.reserveJailTree(ctx); err != nil {
+		return VMLaunchResult{}, err
+	}
 	if err := launching.prepareManagedVMCgroup(ctx, request.CgroupLimits); err != nil {
 		return VMLaunchResult{}, err
 	}
@@ -349,6 +352,9 @@ func (server *VMLifecycleServer) launch(
 		sendErr = launching.state.networkNamespace.networkless.SendToJailer(ctx, target)
 	}
 	if err := errors.Join(sendErr, target.Release(context.WithoutCancel(ctx))); err != nil {
+		return VMLaunchResult{}, err
+	}
+	if err := launching.commitChildJailTree(ctx, session); err != nil {
 		return VMLaunchResult{}, err
 	}
 	if err := launching.awaitCopiedLaunchExecutable(ctx); err != nil {

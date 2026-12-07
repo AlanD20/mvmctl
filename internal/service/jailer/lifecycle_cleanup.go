@@ -38,7 +38,8 @@ func (lease *cleanupLease) removeLifecycleJailTree(ctx context.Context) error {
 			prepared.status == preparedJailDestinationTransferred
 		prepared.mu.Unlock()
 	}
-	if removeTree {
+	// New launches verify their durable reservation even if the child never reached the handoff.
+	if state.record.launch.jailTree != nil || removeTree {
 		if err := removeStoppedJailTree(ctx, state.record); err != nil {
 			return err
 		}

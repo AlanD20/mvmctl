@@ -54,6 +54,10 @@ func Decode(raw []byte) (Record, error) {
 	if wire.Launch != nil {
 		receipt = wire.Launch.SnapshotRestoreReceipt
 	}
+	if wire.Launch != nil && wire.Launch.JailTree != nil &&
+		(!wire.Launch.JailTree.Valid() || (wire.Active != nil && wire.Launch.JailTree.Directory == nil)) {
+		return Record{}, fmt.Errorf("invalid instance jail tree receipt")
+	}
 	if len(raw) > SizeLimit(receipt) {
 		return Record{}, fmt.Errorf("instance authority record exceeds size limit")
 	}
@@ -151,6 +155,15 @@ func instanceJSONObjectFields(
 		}
 		if wire.Launch != nil && wire.Launch.SnapshotRestoreReceipt != "" {
 			fields["snapshot_restore_receipt"] = instanceJSONField{kind: instanceJSONScalar}
+		}
+		if wire.Launch != nil && wire.Launch.JailTree != nil {
+			fields["jail_tree"] = instanceJSONField{kind: instanceJSONObject, child: "jail_tree"}
+		}
+		return fields, nil
+	case "jail_tree":
+		fields := instanceObjectJSONFields([]string{"token"}, map[string]string{"parent": "object_identity"})
+		if wire.Launch != nil && wire.Launch.JailTree != nil && wire.Launch.JailTree.Directory != nil {
+			fields["directory"] = instanceJSONField{kind: instanceJSONObject, child: "object_identity"}
 		}
 		return fields, nil
 	case "output_identity":

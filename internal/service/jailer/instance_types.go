@@ -106,6 +106,7 @@ type instanceLaunchRecord struct {
 	executionIdentity vmExecutionIdentity
 	snapshotID        string
 	outputIdentity    *instanceOutputIdentities
+	jailTree          *instancerecord.JailTree
 	hostBootID        string
 	process           instanceProcessLocator
 	relay             instanceLaunchRelay
@@ -511,6 +512,10 @@ func validateInstanceRecord(record instanceRecord) error {
 		if record.launch.snapshotRestoreReceipt != "" &&
 			(record.launch.snapshotID == "" || record.lifecycle == instanceLifecycleLaunching) {
 			return instanceAtomicError("unexpected snapshot restore completion evidence", nil)
+		}
+		if tree := record.launch.jailTree; tree != nil &&
+			(!tree.Valid() || (record.active != nil && tree.Directory == nil)) {
+			return instanceAtomicError("instance jail tree receipt is invalid", nil)
 		}
 		if err := validateInstanceLaunchRecord(*record.launch); err != nil {
 			return instanceAtomicError(err.Error(), nil)

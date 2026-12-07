@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+
+	"mvmctl/internal/lib/instancerecord"
 )
 
 func TestStoppedJailDirectoryRetryRequiresDurableUnlink(t *testing.T) {
@@ -79,6 +81,54 @@ func TestPriorBootJailRecoveryRequiresDurableAbsence(t *testing.T) {
 	contents, err := os.ReadFile(filepath.Join(path, "marker"))
 	require.NoError(t, err)
 	assert.Equal(t, marker, string(contents))
+}
+
+func TestRecordedJailTreeCleanupPreservesAmbiguousPublication(t *testing.T) {
+	t.Parallel()
+	for name, stagePresent := range map[string]bool{
+		"canonical tree has no descriptor receipt":       false,
+		"both names exist after interrupted publication": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			parent, err := unix.Open(dir, instanceDirectoryFlags, 0)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, unix.Close(parent)) })
+			var stat unix.Stat_t
+			require.NoError(t, unix.Fstat(parent, &stat))
+			record := testLaunchingInstanceRecord()
+			record.launch.jailTree = &instancerecord.JailTree{
+				Token: testReleaseHash, Parent: instancerecord.ObjectIdentity{
+					Device: uint64(stat.Dev), Inode: stat.Ino,
+				},
+			}
+			canonical := filepath.Join(dir, record.vmID)
+			stage := filepath.Join(dir, jailTreeStagePrefix+record.launch.jailTree.Token)
+			require.NoError(t, os.Mkdir(canonical, 0700))
+			const marker = "unexpected canonical contents"
+			require.NoError(t, os.WriteFile(filepath.Join(canonical, "marker"), []byte(marker), 0600))
+			if stagePresent {
+				require.NoError(t, os.Mkdir(stage, 0700))
+				require.NoError(t, unix.Stat(stage, &stat))
+				// Even a sealed stage cannot authorize replacing or removing a second visible tree.
+				record.launch.jailTree.Directory = &instancerecord.ObjectIdentity{
+					Device: uint64(stat.Dev), Inode: stat.Ino,
+				}
+			}
+			require.Error(
+				t,
+				resolveRecordedLaunchJailTree(t.Context(), parent, record, realInstanceAuthorityDeps().fsync),
+			)
+			got, err := os.ReadFile(filepath.Join(canonical, "marker"))
+			require.NoError(t, err)
+			assert.Equal(t, marker, string(got))
+			if stagePresent {
+				entries, err := os.ReadDir(stage)
+				require.NoError(t, err)
+				assert.Empty(t, entries)
+			}
+		})
+	}
 }
 
 func TestStoppedJailDirectoryAdmitsOnlyExactJailerPrivateShape(t *testing.T) {

@@ -159,6 +159,37 @@ func TestInstanceTopologyCheckpointSurvivesRebootAndFailedRelaunch(t *testing.T)
 	}
 }
 
+func TestJailTreeCreationReceiptSurvivesPriorBootAdmission(t *testing.T) {
+	t.Parallel()
+	for name, directory := range map[string]*instancerecord.ObjectIdentity{
+		"reserved":            nil,
+		"descriptor admitted": {Device: 17, Inode: 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			launch := testLaunchingInstanceRecord()
+			want := instancerecord.JailTree{
+				Token: testReleaseHash, Parent: instancerecord.ObjectIdentity{Device: 17, Inode: 19},
+				Directory: directory,
+			}
+			launch.launch.jailTree = &want
+			cleaning, err := beginInstanceCleanup(testInstanceCaller(), launch)
+			require.NoError(t, err)
+			raw, err := encodeInstanceRecord(cleaning)
+			require.NoError(t, err)
+
+			priorBoot, err := instancerecord.DecodeCleaning(raw, launch.ownerUID, launch.vmID)
+			require.NoError(t, err)
+			require.Equal(t, launch.launchGeneration, priorBoot.LaunchGeneration)
+			require.NotNil(t, priorBoot.Launch.JailTree)
+			assert.Equal(t, want, *priorBoot.Launch.JailTree)
+			reopened, err := decodeInstanceRecord(raw)
+			require.NoError(t, err)
+			require.NotNil(t, reopened.launch.jailTree)
+			assert.Equal(t, want, *reopened.launch.jailTree)
+		})
+	}
+}
+
 func TestInstanceRecordCodecOmitsWrongLifecycleObjects(t *testing.T) {
 	t.Parallel()
 

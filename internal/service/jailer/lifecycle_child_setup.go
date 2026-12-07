@@ -103,6 +103,9 @@ func (lease *launchLease) sendChildSetup(
 	if err != nil {
 		return err
 	}
+	if state.record.launch.jailTree == nil || state.record.launch.jailTree.Directory != nil {
+		return instanceStateError(state.record.vmID, "launch child tree reservation is unavailable")
+	}
 	plan := launchChildPlan{
 		FirecrackerSHA256: state.record.launch.release.firecrackerSHA256,
 		JailerSHA256:      state.record.launch.release.jailerSHA256,
@@ -112,6 +115,7 @@ func (lease *launchLease) sendChildSetup(
 		NetworkPlacement:  state.record.launch.networkPlacement,
 		HostBootID:        state.record.launch.hostBootID,
 		LaunchGeneration:  state.record.launchGeneration,
+		JailTreeToken:     state.record.launch.jailTree.Token,
 		PCIEnabled:        resources.pciEnabled,
 		NestedVirt:        resources.nestedVirt,
 		Schema:            1,
