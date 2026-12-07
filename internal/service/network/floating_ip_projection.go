@@ -7,30 +7,32 @@ import (
 	"mvmctl/internal/service/firewall"
 )
 
-// projectFloatingIPReservations bootstraps only stable ownerless root reservations after the network
-// exists in the sealed graph. Current owned metadata is observed, never fenced or reactivated.
-func (tx *managedNetworkTransaction) projectFloatingIPReservations(ctx context.Context) (returnErr error) {
+// projectNetworkAndFloatingIPReservations drains retired bindings before applying the network and
+// projecting stable ownerless reservations. Current owned metadata is observed without reactivating it.
+func (tx *managedNetworkTransaction) projectNetworkAndFloatingIPReservations(ctx context.Context) (returnErr error) {
 	store, err := openFloatingIPStore(ctx, tx.store, false)
 	if err != nil {
 		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.release(context.WithoutCancel(ctx))) }()
-	if store == nil {
-		return nil
-	}
 	records, err := store.list(ctx)
 	if err != nil {
 		return err
 	}
+	if err := tx.reconcileRetiredFloatingIPs(ctx, store, records); err != nil {
+		return err
+	}
+	if err := tx.firewall.ApplyNetwork(ctx, tx.firewallIntent()); err != nil {
+		return err
+	}
 	for _, record := range records {
-		if record.NetworkID != string(tx.key.networkID) {
+		if record.NetworkID != string(tx.key.networkID) || record.Retired {
 			continue
 		}
 		if record.OwnerUID != uint32(tx.key.ownerUID) {
 			return networkAuthorityCorruptError("floating-IP projection owner differs", nil)
 		}
-		if record.Phase != floatingIPUnassociated && !record.Retired &&
-			record.Owner.BootID != tx.record.bootID {
+		if record.Phase != floatingIPUnassociated && record.Owner.BootID != tx.record.bootID {
 			history, fenced, err := priorBootFloatingIPBindings(record, tx.record.bootID)
 			if err != nil {
 				return err
@@ -45,9 +47,6 @@ func (tx *managedNetworkTransaction) projectFloatingIPReservations(ctx context.C
 		)
 		if err != nil {
 			return err
-		}
-		if record.Retired {
-			continue
 		}
 		if project {
 			if err := tx.firewall.FenceFloatingIP(ctx, binding); err != nil {
@@ -64,6 +63,35 @@ func (tx *managedNetworkTransaction) projectFloatingIPReservations(ctx context.C
 		}
 	}
 	return nil
+}
+
+func (tx *managedNetworkTransaction) reconcileRetiredFloatingIPs(
+	ctx context.Context, store *floatingIPStore, records []floatingIPRecord,
+) error {
+	var bindings []firewall.FloatingIPBinding
+	for _, record := range records {
+		if !record.Retired || record.NetworkID != string(tx.key.networkID) {
+			continue
+		}
+		if record.OwnerUID != uint32(tx.key.ownerUID) || record.Generation <= 1 {
+			return networkAuthorityCorruptError("floating-IP retirement predecessor differs", nil)
+		}
+		bindings = append(bindings, retiredFloatingIPPredecessor(record))
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	// A visible tombstone can precede a failed directory sync. Seal it before removing its predecessor.
+	if err := store.owner.deps.fsync(ctx, store.owner.stateFD); err != nil {
+		return networkAuthorityEffectError("sync floating-IP retirement history", err)
+	}
+	return tx.firewall.ReconcileRetiredFloatingIPs(ctx, bindings)
+}
+
+func retiredFloatingIPPredecessor(record floatingIPRecord) firewall.FloatingIPBinding {
+	binding := floatingIPFirewallBinding(record, floatingIPOwner{})
+	binding.Generation--
+	return binding
 }
 
 func floatingIPReservationProjection(

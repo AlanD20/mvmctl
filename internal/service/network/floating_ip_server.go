@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 
+	"mvmctl/internal/service/firewall"
 	"mvmctl/pkg/errs"
 )
 
@@ -165,8 +166,14 @@ func retireFloatingIP(
 	if err != nil {
 		return FloatingIPResult{}, err
 	}
-	if err := admitFloatingIPRetirement(ctx, tx); err != nil {
+	if err := admitFloatingIPRetirement(ctx, tx, record); err != nil {
 		return FloatingIPResult{}, err
+	}
+	if tx.priorBoot != nil {
+		binding := floatingIPFirewallBinding(record, floatingIPOwner{})
+		if err := tx.firewall.RetireUnassociatedFloatingIPAfterReboot(ctx, binding); err != nil {
+			return FloatingIPResult{}, err
+		}
 	}
 	if err := retireAdmittedFloatingIP(ctx, tx, store, record, next); err != nil {
 		return FloatingIPResult{}, err
@@ -191,15 +198,28 @@ func retireAdmittedFloatingIP(
 	return store.persist(ctx, next, &record)
 }
 
-func admitFloatingIPRetirement(ctx context.Context, tx *managedNetworkTransaction) error {
+func admitFloatingIPRetirement(ctx context.Context, tx *managedNetworkTransaction, record floatingIPRecord) error {
 	if tx.retirement != nil {
 		return pendingManagedNetworkRetirement(tx.key.networkID)
 	}
 	if tx.found && tx.priorBoot != nil && !tx.removed && !tx.cancelled {
-		// The per-record retirement guard permits only stable unassociated reservations.
-		// The retained index/network locks suffice for logical retirement after reboot. Recreating
-		// a bridge or firewall solely to remove this reservation would obstruct clean teardown.
-		return nil
+		// Inspect the dormant journal before admitting any rebind. Retirement needs no bridge.
+		if err := tx.requireAbsentBridge(ctx); err != nil {
+			return err
+		}
+		_, host, err := tx.host.descriptor()
+		if err != nil {
+			return err
+		}
+		boot, err := readCurrentBootID(ctx)
+		if err != nil {
+			return err
+		}
+		tx.firewall, err = firewall.BeginHistoricalNetworkRemoval(ctx, tx.mutation, firewall.PolicyBinding{
+			OwnerUID: record.OwnerUID, NetworkID: record.NetworkID, BootID: boot,
+			HostNamespace: firewall.NamespaceIdentity{Device: host.device, Inode: host.inode},
+		}, true)
+		return err
 	}
 	return admitFloatingIPNetwork(ctx, tx)
 }

@@ -75,6 +75,11 @@ func (lease *MutationLease) ActivateNetworkRemoval(ctx context.Context) error {
 	if state.pendingRemoval != nil {
 		return state.replayPendingNetworkRemoval(ctx)
 	}
+	return state.retirePendingPriorBoot(ctx)
+}
+
+// CALLER MUST HOLD: state.mu and admit the exact retirement before publishing the reset.
+func (state *mutationLeaseState) retirePendingPriorBoot(ctx context.Context) error {
 	if !state.pendingPriorBoot {
 		return nil
 	}

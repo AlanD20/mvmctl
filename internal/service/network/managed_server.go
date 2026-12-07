@@ -248,10 +248,7 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 	if err := tx.beginFirewall(ctx); err != nil {
 		return ManagedNetworkResult{}, err
 	}
-	if err := tx.firewall.ApplyNetwork(ctx, tx.firewallIntent()); err != nil {
-		return ManagedNetworkResult{}, err
-	}
-	if err := tx.projectFloatingIPReservations(ctx); err != nil {
+	if err := tx.projectNetworkAndFloatingIPReservations(ctx); err != nil {
 		return ManagedNetworkResult{}, err
 	}
 	if tx.uplink != nil {

@@ -164,10 +164,10 @@ func (tx *managedNetworkTransaction) removalCascadeBindings(
 				continue
 			}
 			// Standalone historical retirement may leave its previous ownerless firewall projection.
-			record.Generation--
-		} else {
-			live = true
+			bindings = append(bindings, retiredFloatingIPPredecessor(record))
+			continue
 		}
+		live = true
 		bindings = append(bindings, floatingIPFirewallBinding(record, floatingIPOwner{}))
 	}
 	return bindings, live
