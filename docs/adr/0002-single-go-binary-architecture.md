@@ -31,8 +31,9 @@ The `mvm` project is distributed as a single compiled Go binary. It contains the
 
 `run` selects the private launch-console and launch-child routes, the reserved versioned privileged protocol,
 the exact administrator `host install-system` bootstrap, and administrator `host init`/`host reset` before ordinary
-initialization. These reserved routes fail closed and cannot fall through to the public CLI. All ordinary
-commands then enter `runCLI`, which establishes signals, calls `app.Initialize()`, and executes Cobra. Ordinary-user
+initialization. These reserved routes fail closed and cannot fall through to the public CLI. Ordinary commands enter
+`runCLI`, which establishes signals and uses Cobra to resolve help and version without opening application state.
+Other commands initialize the application through `app.Initialize()` before execution. Ordinary-user
 background services remain Cobra subcommands registered in `internal/cli/service.go`; root-requiring LoopMount and
 Jailer operations use the typed privileged actions of ADR-0016.
 

@@ -159,20 +159,27 @@ func registerStructuredOutputFlag(cmd *cobra.Command) {
 	cmd.PersistentFlags().Bool("json", false, "Emit one structured JSON response")
 }
 
-// RequestsStructuredOutput reads the actual command flags without initializing services or running a command.
-func RequestsStructuredOutput(args []string) bool {
+// PrepareInvocation detects the output mode and builds help or version commands without opening application state.
+func PrepareInvocation(args []string) (*cobra.Command, bool) {
 	previousOp := opRef
 	defer func() { opRef = previousOp }()
 	root := NewRootCmd(&api.Operation{})
+	root.InitDefaultHelpCmd()
 	cmd, flags, err := root.Find(args)
 	if err != nil || cmd == nil {
-		return false
+		return nil, false
 	}
 	cmd.InitDefaultHelpFlag()
 	// Flags parsed before an invalid argument still describe the requested error format.
-	_ = cmd.ParseFlags(flags)
+	parseErr := cmd.ParseFlags(flags)
 	enabled, _ := cmd.Flags().GetBool("json")
-	return enabled
+	help, _ := cmd.Flags().GetBool("help")
+	topLevelMetadata := cmd.Parent() == root && (cmd.Name() == "help" || cmd.Name() == "version")
+	if cmd == root || topLevelMetadata || (parseErr == nil && help) {
+		// Execute with fresh flags so repeated values are parsed only once.
+		return NewRootCmd(&api.Operation{}), enabled
+	}
+	return nil, enabled
 }
 
 func configureStructuredCommands(cmd *cobra.Command) {

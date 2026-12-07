@@ -206,6 +206,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep a network available for exact removal retry after an interrupted cleanup and block stale readiness updates.
 - Recover interrupted first backing imports and record the exact jail tree and console relay before publication.
 - Bind protected cache cleanup to the originally selected directory and preserve a replacement at that path.
+- Show help and version information without opening or creating the managed cache.
 - Bind automatic launch readiness and cleanup to the exact VM launch, and recover interrupted workflow state and
   managed SSH key publication using retained ownership records.
 - Validate cgroup limits and guest agent ports before provisioning. Foreground and daemon NoCloud server modes

@@ -8,20 +8,27 @@ import (
 	"mvmctl/internal/cli"
 )
 
-func TestRequestsStructuredOutputUsesCommandFlagGrammar(t *testing.T) {
+func TestPrepareInvocationUsesCommandFlagGrammar(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		args []string
-		want bool
+		name       string
+		args       []string
+		structured bool
+		metadata   bool
 	}{
-		{name: "global flag", args: []string{"--json", "vm", "ls"}, want: true},
-		{name: "command flag", args: []string{"network", "floating-ip", "ls", "--json"}, want: true},
+		{name: "global flag", args: []string{"--json", "vm", "ls"}, structured: true},
+		{name: "command flag", args: []string{"network", "floating-ip", "ls", "--json"}, structured: true},
 		{name: "explicit false", args: []string{"--json", "vm", "ls", "--json=false"}},
 		{name: "string flag value", args: []string{"vm", "create", "test", "--image", "--json"}},
 		{name: "guest command flag", args: []string{"exec", "test", "--", "tool", "--json"}},
+		{name: "guest help flag", args: []string{"exec", "test", "--", "tool", "--help"}},
+		{name: "domain help", args: []string{"network", "floating-ip", "--help", "--json"}, metadata: true, structured: true},
+		{name: "root version", args: []string{"--json", "--version"}, metadata: true, structured: true},
+		{name: "domain version option", args: []string{"image", "pull", "alpine", "--version", "3.23"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, cli.RequestsStructuredOutput(test.args))
+			root, structured := cli.PrepareInvocation(test.args)
+			assert.Equal(t, test.structured, structured)
+			assert.Equal(t, test.metadata, root != nil)
 		})
 	}
 }
