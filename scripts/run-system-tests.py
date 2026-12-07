@@ -2476,7 +2476,8 @@ def _build_base_image(
                 f"expected candidate and system sizes {[expected, expected]}, "
                 f"got {installed_sizes}"
             )
-        mvm("cp", "tests/system", f"{BASE_VM_NAME}:/tests/", timeout=60)
+        # Keep pytest's conftest import identical to tests.system.conftest imports.
+        mvm("cp", "tests/system", "tests/__init__.py", f"{BASE_VM_NAME}:/tests/", timeout=60)
 
         log(f"  Installing test dependencies in '{BASE_VM_NAME}'...")
         mvm(
@@ -3764,7 +3765,7 @@ def run_tier1_domain(
         )
         if push:
             log(f"  Pushing test files into '{vm_name}'...")
-            mvm("cp", "-f", "tests/system", f"{vm_name}:/tests/", timeout=60)
+            mvm("cp", "-f", "tests/system", "tests/__init__.py", f"{vm_name}:/tests/", timeout=60)
             # Clear Python bytecode cache so updated .py files are used
             mvm(
                 "exec",
@@ -3844,7 +3845,7 @@ def run_tier2_domain(
         )
         if push:
             log(f"  Pushing test files into '{vm_name}'...")
-            mvm("cp", "-f", "tests/system", f"{vm_name}:/tests/", timeout=60)
+            mvm("cp", "-f", "tests/system", "tests/__init__.py", f"{vm_name}:/tests/", timeout=60)
             # Clear Python bytecode cache so updated .py files are used
             mvm(
                 "exec",
