@@ -2413,6 +2413,9 @@ def _build_base_image(
     as a custom image, then destroys the builder VM.
     Returns the image version tag used.
     """
+    memory_mib = os.environ.get("MVM_QA_BUILDER_MEMORY_MIB", "3072")
+    if not re.fullmatch(r"[1-9][0-9]*", memory_mib):
+        raise ValueError("MVM_QA_BUILDER_MEMORY_MIB must be a positive integer in MiB")
     img_tag = mvm_version
     image_key = _runner_image_key(img_tag, binding)
     if binding is not None:
@@ -2427,7 +2430,7 @@ def _build_base_image(
             log(f"  Base image '{image_key}' already exists, skipping")
             return img_tag
 
-    log(f"  Creating builder VM '{BASE_VM_NAME}'...")
+    log(f"  Creating builder VM '{BASE_VM_NAME}' with {memory_mib} MiB RAM...")
     kernel_args = []
     if binding is not None:
         _validate_imported_runner_kernel(binding)
@@ -2443,7 +2446,7 @@ def _build_base_image(
         "--vcpu",
         "4",
         "--mem",
-        "3G",
+        memory_mib,
         "--disk-size",
         BASE_VM_DISK,
         "--nested-virt",

@@ -87,6 +87,10 @@ provisioning: logical sizes and sparse files do not establish available storage.
 selects `official:7.0.11`; changing a default does not bind a separately imported producer artifact. Use the
 explicit imported-kernel binding below when that artifact is required.
 
+Set `MVM_QA_BUILDER_MEMORY_MIB` to change the reusable-base builder's guest RAM on a smaller QA host.
+The default is 3072 MiB. This setting leaves the T1 and T2 test and smoke allocations at their usual sizes.
+Use `--image` to build the image without running the provisioning smoke tests.
+
 Tier 3 exists for cases that cannot be qualified reliably under nesting. Those tests run directly on the outer
 host and require a dedicated clean qualification host or disposable outer VM and explicit authorization.
 

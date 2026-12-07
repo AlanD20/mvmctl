@@ -4024,11 +4024,18 @@ def test_builder_asset_pull_stops_after_first_nonzero_result(
     assert "ubuntu-minimal download failed" in output
 
 
+@pytest.mark.parametrize(("memory_override", "expected_memory"), [(None, "3072"), ("1792", "1792")])
 def test_build_base_image_cleans_builder_when_asset_pull_fails(
     orchestrator: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    memory_override: str | None,
+    expected_memory: str,
 ) -> None:
+    if memory_override is None:
+        monkeypatch.delenv("MVM_QA_BUILDER_MEMORY_MIB", raising=False)
+    else:
+        monkeypatch.setenv("MVM_QA_BUILDER_MEMORY_MIB", memory_override)
     candidate = tmp_path / "mvm-candidate"
     candidate.write_bytes(b"candidate")
     monkeypatch.setattr(orchestrator, "MVM_CANDIDATE_BINARY", str(candidate))
@@ -4082,6 +4089,8 @@ def test_build_base_image_cleans_builder_when_asset_pull_fails(
         orchestrator._build_base_image("0.3.0-test", rebuild=True)
 
     assert captured.value is original_failure
+    builder_create, = [args for args in calls if args[:2] == ("vm", "create")]
+    assert builder_create[builder_create.index("--mem") + 1] == expected_memory
     assert dependency_timeouts == [1800]
     assert initialization_order == [
         "host-init",
