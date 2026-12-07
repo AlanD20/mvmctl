@@ -2644,6 +2644,113 @@ test "$count" -gt 0
 # Test Execution per Domain
 # ============================================================================
 
+_WORKER_STALL_DOMAIN = "floating_ip_worker_fault"
+_WORKER_STALL_TOOL = "scripts/qualification/worker_observer_fixture.py"
+_WORKER_STALL_SOURCE = "tests/system/network/floating_ip_worker_fault.py"
+
+
+@dataclass(frozen=True)
+class _RunnerWorkerObserver:
+    vm_id: str
+    runner_name: str
+    boot_id: str
+    uid: int
+    gid: int
+    source_sha: str
+    tool_sha: str
+
+    @property
+    def stage(self) -> str:
+        return f"{RUNNER_SYSTEM_CANDIDATE_DIR}/worker-stall-admin-{self.boot_id}"
+
+    @property
+    def tool(self) -> str:
+        return self.stage + "/worker_observer_fixture.py"
+
+    def run(self, command: str) -> subprocess.CompletedProcess[str]:
+        checks = (
+            f'test "$(/usr/bin/hostname)" = {shlex.quote(self.runner_name)} && '
+            f'test "$(/usr/bin/cat /proc/sys/kernel/random/boot_id)" = {shlex.quote(self.boot_id)}'
+        )
+        return mvm("exec", self.vm_id, "--user", "root", "--timeout", "10", "--",
+                   f"{checks} && {command}", timeout=60)
+
+    def apply(self, action: str) -> None:
+        tool = shlex.quote(self.tool)
+        stage = shlex.quote(self.stage)
+        expected = shlex.quote(self.tool_sha + "  " + self.tool)
+        # Check the upload before executing it as root. The private root
+        # directory prevents operator substitution between digest and execution.
+        checks = (
+            f'test ! -L {stage} && test "$(/usr/bin/stat -c %u:%g:%a {stage})" = 0:0:700 && '
+            f'test -f {tool} && test ! -L {tool} && '
+            f'test "$(/usr/bin/sha256sum -- {tool})" = {expected}'
+        )
+        source = ["--source", "/" + _WORKER_STALL_SOURCE] if action == "install" else []
+        command = shlex.join([
+            "/usr/bin/python3", "-I", self.tool, action,
+            "--disposable-runner", self.runner_name, "--boot-id", self.boot_id,
+            "--operator-user", "runner", "--operator-uid", str(self.uid),
+            "--operator-gid", str(self.gid), "--operator-home", "/home/runner",
+            "--source-sha256", self.source_sha, "--tool-sha256", self.tool_sha,
+            *source,
+        ])
+        self.run(f"{checks} && {command}")
+
+
+def _prepare_runner_worker_observer(
+    runner: _DisposableRunner, evidence: DomainEvidence | None,
+) -> _RunnerWorkerObserver:
+    """Stage reviewed QA code inside the exact owned runner, with its current boot pinned."""
+    if re.fullmatch(r"t2-floating-ip-worker-fault-[0-9a-f]{8}", runner.name) is None:
+        raise RuntimeError("worker-stall observer requires the named disposable Tier 2 runner")
+    vm_id = runner.require_owner()
+    tool_path = _REPO_ROOT / _WORKER_STALL_TOOL
+    tool_sha = _sha256_runner_input(tool_path)
+    source_sha = _sha256_runner_input(_REPO_ROOT / _WORKER_STALL_SOURCE)
+    if evidence is not None and (
+        evidence.source_payload.get(_WORKER_STALL_TOOL) != tool_sha
+        or evidence.source_payload.get(_WORKER_STALL_SOURCE) != source_sha
+    ):
+        raise RuntimeError("worker-stall observer differs from the qualified source")
+
+    probe = """
+import json
+from pathlib import Path
+import pwd
+import socket
+
+account = pwd.getpwnam("runner")
+print(json.dumps(dict(hostname=socket.gethostname(),
+                      boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                      uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir)))
+"""
+    observed = mvm("exec", vm_id, "--user", "root", "--timeout", "10", "--",
+                   shlex.join(["/usr/bin/python3", "-I", "-c", probe]), timeout=30)
+    namespace = _runner_binding_json(observed.stdout)
+    if (
+        set(namespace) != {"hostname", "boot_id", "uid", "gid", "home"}
+        or namespace["hostname"] != runner.name
+        or namespace["home"] != "/home/runner"
+        or any(type(namespace[key]) is not int or namespace[key] <= 0 for key in ("uid", "gid"))
+        or not isinstance(namespace["boot_id"], str)
+        or re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", namespace["boot_id"]) is None
+    ):
+        raise RuntimeError("worker-stall observer runner, boot or operator identity differs")
+
+    fixture = _RunnerWorkerObserver(
+        vm_id, runner.name, namespace["boot_id"], namespace["uid"], namespace["gid"], source_sha, tool_sha,
+    )
+    # The candidate installer establishes this root-owned parent before any domain runs.
+    parent = shlex.quote(RUNNER_SYSTEM_CANDIDATE_DIR)
+    stage = shlex.quote(fixture.stage)
+    fixture.run(
+        f'test ! -L {parent} && test "$(/usr/bin/stat -c %u:%g:%a {parent})" = 0:0:755 && '
+        f'/usr/bin/mkdir -m 0700 -- {stage}'
+    )
+    mvm("cp", str(tool_path), f"{vm_id}:{fixture.tool}", timeout=30)
+    return fixture
+
 
 def _remote_pytest_report_path(vm_name: str) -> str:
     """Return one fixed report receiver derived from the unique runner VM."""
@@ -2690,8 +2797,10 @@ def _run_remote_pytest(
     *,
     timeout: int,
     evidence: DomainEvidence | None = None,
+    runner_id: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str | None]:
     """Run pytest in a runner VM and validate its bounded outcome report."""
+    target = runner_id if runner_id is not None else vm_name
     report_path = _remote_pytest_report_path(vm_name)
     node_directory = f"/home/runner/.cache/mvmctl-node-evidence-{vm_name}" if evidence is not None else None
     pytest_directory = node_directory or f"/home/runner/.cache/mvmctl-pytest-{vm_name}"
@@ -2699,15 +2808,15 @@ def _run_remote_pytest(
     validation_failures: list[str] = []
     execution_error: Exception | None = None
     try:
-        mvm("exec", vm_name, "--user", "runner", "--timeout", "10", "--",
+        mvm("exec", target, "--user", "runner", "--timeout", "10", "--",
             f"umask 077; mkdir -p -- /home/runner/.cache && mkdir -- {shlex.quote(pytest_directory)} && mkdir -- {shlex.quote(pytest_directory + '/tmp')}", timeout=30)
         if evidence is not None:
             for name in ("system_test_evidence.py", "system_test_outcomes.py"):
-                mvm("cp", str(_REPO_ROOT / "scripts" / name), f"{vm_name}:{node_directory}/{name}", timeout=30)
+                mvm("cp", str(_REPO_ROOT / "scripts" / name), f"{target}:{node_directory}/{name}", timeout=30)
             # The root guest agent applies source modes under its own umask.
             # Keep the directory private while making only these helpers readable by runner.
             mvm(
-                "exec", vm_name, "--user", "root", "--timeout", "10", "--",
+                "exec", target, "--user", "root", "--timeout", "10", "--",
                 shlex.join([
                     "chmod", "0644", "--",
                     node_directory + "/system_test_evidence.py",
@@ -2719,12 +2828,12 @@ def _run_remote_pytest(
                         if path.startswith("tests/system/") or path in ("scripts/system_test_evidence.py", "scripts/system_test_outcomes.py")}
             actual_paths = {path: (node_directory + "/" + Path(path).name if path.startswith("scripts/") else "/" + path) for path in expected}
             probe = "import hashlib,json;from pathlib import Path;print(json.dumps({p:hashlib.sha256(Path(actual).read_bytes()).hexdigest() for p,actual in " + repr(actual_paths) + ".items()},sort_keys=True))"
-            observed = mvm("exec", vm_name, "--user", "runner", "--timeout", "10", "--",
+            observed = mvm("exec", target, "--user", "runner", "--timeout", "10", "--",
                            shlex.join(["python3", "-c", probe]), timeout=30)
             evidence.record_runtime_source(observed.stdout.encode(), expected)
         pytest_result = mvm(
             "exec",
-            vm_name,
+            target,
             "--user",
             "runner",
             "--timeout",
@@ -2741,7 +2850,7 @@ def _run_remote_pytest(
             else:
                 path, limit = node_directory + "/" + name, MAX_OUTPUT_BYTES
             retrieved = mvm(
-                "exec", vm_name, "--user", "runner", "--timeout", "10", "--",
+                "exec", target, "--user", "runner", "--timeout", "10", "--",
                 f"head -c {limit + 1} -- {shlex.quote(path)}", check=False, timeout=30,
             )
             if retrieved.returncode != 0:
@@ -2763,7 +2872,7 @@ def _run_remote_pytest(
         try:
             mvm(
                 "exec",
-                vm_name,
+                target,
                 "--user",
                 "runner",
                 "--timeout",
@@ -3719,6 +3828,7 @@ def run_tier2_domain(
         "output": "",
     }
     runner = None
+    worker_fixture = None
     capture = evidence.domain(domain, 2, test_files) if evidence is not None else None
 
     def mark_created(owned: _DisposableRunner) -> None:
@@ -3748,11 +3858,15 @@ def run_tier2_domain(
                 check=False,
                 timeout=30,
             )
+        if domain == _WORKER_STALL_DOMAIN:
+            worker_fixture = _prepare_runner_worker_observer(runner, capture)
+            worker_fixture.apply("install")
         log(f"  Running {domain} tests...")
         pytest_result, validation_failure = _run_remote_pytest(
             vm_name,
             test_files,
             timeout=960,
+            **({"runner_id": worker_fixture.vm_id} if worker_fixture is not None else {}),
             **({"evidence": capture} if capture is not None else {}),
         )
         result["passed"] = validation_failure is None
@@ -3772,6 +3886,14 @@ def run_tier2_domain(
     except Exception as e:
         result["output"] = str(e)
     finally:
+        if worker_fixture is not None:
+            try:
+                if runner.require_owner() != worker_fixture.vm_id:
+                    raise RuntimeError("worker-stall observer runner ownership changed")
+                worker_fixture.apply("remove")
+            except Exception as exc:
+                result["passed"] = False
+                result["output"] += f"\nWorker-stall observer cleanup failed: {exc}"
         _finish_remote_domain(result, runner, capture)
 
     return result

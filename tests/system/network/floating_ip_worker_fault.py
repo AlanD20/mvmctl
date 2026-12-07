@@ -247,6 +247,7 @@ def _root_observer(vm_id, owner, group):
 _FIXTURE_EXECUTABLE = Path('/usr/local/libexec/mvmctl-qa-worker-stall')
 _FIXTURE_MANIFEST = Path('/var/lib/mvmctl-qa-worker-observer/manifest.json')
 _FIXTURE_PREFIX = b'#!/usr/bin/python3 -I\n'
+_DISPOSABLE_RUNNER = re.compile(r't2-floating-ip-worker-fault-[0-9a-f]{8}')
 
 
 def _fixture_read(path, mode):
@@ -278,8 +279,11 @@ def _validate_fixture_values(manifest, payload, source, owner, group, hostname, 
     assert set(manifest) == {'schema_version', 'hostname', 'boot_id', 'operator', 'source_sha256',
                              'payload_sha256', 'tool_sha256', 'enrollment_sha256', 'policy_sha256'}
     assert type(manifest['schema_version']) is int and manifest['schema_version'] == 1
-    assert hostname == manifest['hostname'] == 'mvmctl-030-test' and manifest['boot_id'] == boot
+    assert hostname == manifest['hostname'] and manifest['boot_id'] == boot
     assert set(manifest['operator']) == {'user', 'uid', 'gid', 'home'}
+    if hostname != 'mvmctl-030-test':
+        assert _DISPOSABLE_RUNNER.fullmatch(hostname)
+        assert (manifest['operator']['user'], manifest['operator']['home']) == ('runner', '/home/runner')
     assert type(owner) is int and type(group) is int and owner > 0 and group > 0
     assert type(manifest['operator']['uid']) is int and type(manifest['operator']['gid']) is int
     assert (manifest['operator']['uid'], manifest['operator']['gid']) == (owner, group)
@@ -291,7 +295,7 @@ def _validate_fixture_values(manifest, payload, source, owner, group, hostname, 
     return manifest
 
 
-def validate_worker_fixture(owner=None, group=None):
+def validate_worker_fixture(owner=None, group=None, *, runner=None):
     """Read-only ordinary-mode admission; no environment-selected executable path."""
     owner = os.getuid() if owner is None else owner
     group = os.getgid() if group is None else group
@@ -300,7 +304,9 @@ def validate_worker_fixture(owner=None, group=None):
     payload = _fixture_read(_FIXTURE_EXECUTABLE, 0o555)
     installed = Path(__file__).absolute() == _FIXTURE_EXECUTABLE
     source = payload[len(_FIXTURE_PREFIX):] if installed else Path(__file__).read_bytes()
-    _validate_fixture_values(manifest, payload, source, owner, group, socket.gethostname(),
+    hostname = socket.gethostname()
+    assert runner is None or hostname == runner
+    _validate_fixture_values(manifest, payload, source, owner, group, hostname,
                              Path('/proc/sys/kernel/random/boot_id').read_text().strip())
     account = pwd.getpwuid(owner)
     assert (account.pw_name, account.pw_gid, account.pw_dir) == (
@@ -310,13 +316,14 @@ def validate_worker_fixture(owner=None, group=None):
 
 @contextmanager
 def prepared_root_worker(runner, vm):
-    """Warm the explicit administrator channel before the ownership lease begins."""
-    if not os.environ.get('MVM_WORKER_STALL_ADMIN_TICKET'):
-        yield
-        return
+    """Admit the selected fault observer before the ownership lease begins."""
     assert os.getuid() > 0 and os.geteuid() == os.getuid()
     assert os.environ.get('MVM_TEST_QUALIFICATION_HOST') == os.environ.get('MVM_TEST_VM') == runner
     assert runner
+    if not os.environ.get('MVM_WORKER_STALL_ADMIN_TICKET'):
+        validate_worker_fixture(runner=runner)
+        yield
+        return
     with _administrator_preparation(vm['binding']['id']):
         yield
 
@@ -331,7 +338,7 @@ def stalled_root_worker(runner, vm):
         with _administrator_stall(vm_id) as receipt:
             yield receipt
         return
-    validate_worker_fixture()
+    fixture = validate_worker_fixture(runner=runner)
     command = ['/usr/bin/sudo', '-n', str(_FIXTURE_EXECUTABLE), vm_id, str(os.getuid()), str(os.getgid())]
     child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
@@ -339,6 +346,7 @@ def stalled_root_worker(runner, vm):
         line = child.stdout.readline(16385)
         receipt = json.loads(line)
         assert receipt['vm_id'] == vm_id and receipt['owner_uid'] == os.getuid()
+        assert receipt['boot_id'] == fixture['boot_id']
         assert receipt['all_threads_stopped'] is True
         yield receipt
     finally:

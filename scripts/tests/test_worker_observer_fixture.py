@@ -29,6 +29,20 @@ def test_exact_fixture_provenance_is_admitted(binding):
                                              manifest["hostname"], manifest["boot_id"]) is manifest
 
 
+def test_disposable_fixture_requires_exact_runner_and_boot(binding):
+    manifest, payload, source = binding
+    hostname = "t2-floating-ip-worker-fault-15af33c1"
+    boot_id = manifest["boot_id"]
+    manifest["hostname"] = hostname
+    assert observer._validate_fixture_values(manifest, payload, source, 1001, 1002, hostname, boot_id) == manifest
+    with pytest.raises(AssertionError):
+        observer._validate_fixture_values(manifest, payload, source, 1001, 1002,
+                                          "t2-floating-ip-worker-fault-15af33c2", boot_id)
+    with pytest.raises(AssertionError):
+        observer._validate_fixture_values(manifest, payload, source, 1001, 1002, hostname,
+                                          "11111111-1111-4111-8111-111111111112")
+
+
 @pytest.mark.parametrize("fault", ["unknown", "schema", "host", "boot", "uid", "gid", "boolean_uid", "operator_extra",
                                   "payload", "source", "unprefixed", "tool_hash", "policy_hash"])
 def test_fixture_refuses_rebound_scope_or_source(binding, fault):
@@ -97,16 +111,22 @@ def installation(monkeypatch, tmp_path):
     monkeypatch.setattr(tool, "visudo", lambda path=None: None)
     source = tmp_path / "source.py"
     source.write_bytes(b"# reviewed self-contained observer\n")
-    args = SimpleNamespace(source=source, source_sha256=tool.digest(source.read_bytes()), tool_sha256="a" * 64,
+    args = SimpleNamespace(hostname=tool.HOST, disposable_runner=None, source=source,
+                           source_sha256=tool.digest(source.read_bytes()), tool_sha256="a" * 64,
                            boot_id="11111111-1111-4111-8111-111111111111",
                            installed_boot_id=None, installed_tool_sha256=None)
     operator = dict(user="runner", uid=1001, gid=1002, home="/home/runner")
     return args, operator, enrollment.read_bytes()
 
 
-def test_install_and_remove_preserve_normal_enrollment(installation):
+@pytest.mark.parametrize("disposable", [False, True])
+def test_install_and_remove_preserve_normal_enrollment(installation, disposable):
     args, operator, enrollment = installation
+    if disposable:
+        args.disposable_runner = args.hostname = "t2-floating-ip-worker-fault-b1a043ce"
+        tool.EXECUTABLE.parent.rmdir()
     manifest = tool.install(args, operator, enrollment)
+    assert manifest["hostname"] == args.hostname
     assert tool.EXECUTABLE.read_bytes() == tool.PREFIX + args.source.read_bytes()
     assert tool.POLICY.read_bytes() == tool.policy_bytes(1001, 1002)
     assert json.loads(tool.MANIFEST.read_bytes()) == manifest
@@ -276,11 +296,13 @@ def test_remove_refuses_changed_fixture_and_keeps_admission_untouched(installati
 
 
 @pytest.mark.parametrize("fault", [None, "root", "host", "boot", "account", "reverse", "home", "group",
-                                  "enrollment", "tool_hash", "source_hash"])
+                                  "enrollment", "tool_hash", "source_hash", "disposable_name",
+                                  "disposable_operator"])
 def test_administrator_namespace_requires_current_enrolled_operator(monkeypatch, fault):
     enrollment = b"%mvm ALL=(root) NOPASSWD: /usr/local/bin/mvm __mvm_privileged_v1 *\n"
     tool_raw = b"reviewed administrator tool"
-    args = SimpleNamespace(boot_id="11111111-1111-4111-8111-111111111111", operator_user="runner",
+    args = SimpleNamespace(hostname=tool.HOST, disposable_runner=None,
+                           boot_id="11111111-1111-4111-8111-111111111111", operator_user="runner",
                            operator_uid=1001, operator_gid=1002, operator_home="/home/runner",
                            source_sha256="a" * 64, tool_sha256=tool.digest(tool_raw),
                            installed_boot_id="22222222-2222-4222-8222-222222222222",
@@ -289,9 +311,14 @@ def test_administrator_namespace_requires_current_enrolled_operator(monkeypatch,
     if fault == "account":account.pw_uid = 1003
     if fault == "tool_hash":args.tool_sha256 = "0" * 64
     if fault == "source_hash":args.source_sha256 = "not-a-hash"
+    if fault == "disposable_name":
+        args.disposable_runner = args.hostname = tool.HOST
+    if fault == "disposable_operator":
+        args.disposable_runner = args.hostname = "t2-floating-ip-worker-fault-b1a043ce"
+        args.operator_user = "another-user"
     monkeypatch.setattr(tool.os, "getuid", lambda: 1001 if fault == "root" else 0)
     monkeypatch.setattr(tool.os, "geteuid", lambda: 1001 if fault == "root" else 0)
-    monkeypatch.setattr(tool.socket, "gethostname", lambda: "workstation" if fault == "host" else tool.HOST)
+    monkeypatch.setattr(tool.socket, "gethostname", lambda: "workstation" if fault == "host" else args.hostname)
     monkeypatch.setattr(Path, "read_text", lambda self: "changed" if fault == "boot" else args.boot_id)
     monkeypatch.setattr(tool.pwd, "getpwnam", lambda user: account)
     monkeypatch.setattr(tool.pwd, "getpwuid", lambda uid: SimpleNamespace(

@@ -2880,6 +2880,73 @@ def test_tier3_domain_preserves_pytest_output_when_report_cleanup_fails(
         assert "Host retained for reconciliation" in result["output"]
 
 
+@pytest.mark.parametrize("failure", [None, "identity", "install", "remove"])
+def test_worker_stall_tier2_requires_bound_admission_and_cleanup(orchestrator, monkeypatch, failure):
+    name = "t2-floating-ip-worker-fault-b1a043ce"
+    vm_id = _runner_id(name)
+    boot = "11111111-1111-4111-8111-111111111111"
+    domain = "floating_ip_worker_fault"
+    files = orchestrator.TIER2_DOMAINS[domain]
+    events = []
+    worker = _stub_owned_runner(name, lambda _: events.append("destroy"))
+    worker.name = name
+    worker.require_owner = lambda: vm_id
+
+    monkeypatch.setattr(orchestrator, "_unique_name", lambda _: name)
+    monkeypatch.setattr(orchestrator, "provision_t2", lambda _, __, created: created(worker))
+
+    def transport(*args, **kwargs):
+        if args[0] == "cp":
+            assert args[-1] == f"{vm_id}:/opt/mvmctl-test/worker-stall-admin-{boot}/worker_observer_fixture.py"
+            events.append("stage tool")
+            return subprocess.CompletedProcess(args, 0)
+        assert args[:4] == ("exec", vm_id, "--user", "root")
+        command = shlex.split(args[-1])
+        if command[:3] == ["/usr/bin/python3", "-I", "-c"]:
+            events.append("observe identity")
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({
+                "hostname": "another-runner" if failure == "identity" else name,
+                "boot_id": boot, "uid": 1001, "gid": 1002, "home": "/home/runner",
+            }))
+        assert name in args[-1] and boot in args[-1]
+        if "/usr/bin/mkdir" in command:
+            events.append("create private staging")
+            return subprocess.CompletedProcess(args, 0)
+        action = command[command.index("/usr/bin/python3") + 3]
+        assert command[command.index("--disposable-runner") + 1] == name
+        assert command[command.index("--boot-id") + 1] == boot
+        assert command[command.index("--operator-uid") + 1] == "1001"
+        assert command[command.index("--operator-gid") + 1] == "1002"
+        assert ("--source" in command) is (action == "install")
+        events.append(action)
+        if failure == action:
+            raise RuntimeError(f"observer {action} failed")
+        return subprocess.CompletedProcess(args, 0)
+
+    def pytest_run(vm_name, requested_files, *, timeout, runner_id):
+        assert (vm_name, runner_id) == (name, vm_id)
+        assert requested_files == files
+        events.append("run real selector")
+        return subprocess.CompletedProcess([], 0, "pytest evidence", ""), None
+
+    monkeypatch.setattr(orchestrator, "mvm", transport)
+    monkeypatch.setattr(orchestrator, "_run_remote_pytest", pytest_run)
+    result = orchestrator.run_tier2_domain(domain, files, "0.3.0")
+
+    assert result["passed"] is (failure is None)
+    if failure == "identity":
+        assert "identity differs" in result["output"]
+        assert events == ["observe identity", "destroy"]
+    else:
+        expected = ["observe identity", "create private staging", "stage tool", "install"]
+        if failure != "install":
+            expected.append("run real selector")
+            assert "pytest evidence" in result["output"]
+        assert events == expected + ["remove", "destroy"]
+        if failure is not None:
+            assert f"observer {failure} failed" in result["output"]
+
+
 @pytest.mark.parametrize(
     ("runner_name", "provision_name", "tier", "domain", "pytest_timeout", "disk_size"),
     [

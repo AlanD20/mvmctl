@@ -707,6 +707,9 @@ python3 scripts/run-system-tests.py env \
   --record-evidence /absolute/path/to/empty-execution-task
 ```
 
+Standard Tier 2 provisioning installs the worker-stall observer inside the disposable runner and removes it
+before runner teardown. The named-runner workflow below uses separately admitted authority.
+
 The supported domains are `floating_ip`, `env` and `floating_ip_worker_fault`. The worker-fault domain uses either
 the fixed root-owned observer fixture, installed explicitly by the qualification administrator, or the explicit
 administrator transport below. Ordinary floating-IP and env tests need no additional root grant. Reboot remains

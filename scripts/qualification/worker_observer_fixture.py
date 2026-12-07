@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Explicit administrator install/remove for one named-QA worker-stall fixture.
+"""Explicit administrator install/remove for a named QA worker-stall fixture.
 
 This tool never runs tests or the observer and never changes the normal mvm policy.
 Run a reviewed root-owned copy with Python -I and explicit expected hashes.
@@ -20,6 +20,7 @@ import subprocess
 import uuid
 
 HOST = "mvmctl-030-test"
+DISPOSABLE_RUNNER = re.compile(r"t2-floating-ip-worker-fault-[0-9a-f]{8}")
 EXECUTABLE = Path("/usr/local/libexec/mvmctl-qa-worker-stall")
 STATE = Path("/var/lib/mvmctl-qa-worker-observer")
 MANIFEST = STATE / "manifest.json"
@@ -104,7 +105,11 @@ def removal_record():
 
 def validate_namespace(args):
     require(os.getuid() == os.geteuid() == 0, "explicit root administrator invocation required")
-    require(socket.gethostname() == HOST, "fixture is restricted to the named QA VM")
+    if args.disposable_runner is not None:
+        require(DISPOSABLE_RUNNER.fullmatch(args.disposable_runner), "invalid disposable QA runner name")
+        require((args.operator_user, args.operator_home) == ("runner", "/home/runner"),
+                "disposable QA runner requires its fixed operator account")
+    require(socket.gethostname() == args.hostname, "fixture is restricted to the named QA VM")
     require(str(uuid.UUID(args.boot_id)) == args.boot_id, "canonical expected boot UUID required")
     require(Path("/proc/sys/kernel/random/boot_id").read_text().strip() == args.boot_id, "QA boot changed")
     account = pwd.getpwnam(args.operator_user)
@@ -165,6 +170,15 @@ def remove_exact(path, expected, mode, *, links=(1,), identity=None):
 
 
 def install(args, operator, enrollment):
+    if args.disposable_runner is not None:
+        # The minimal disposable image may not have a libexec directory yet.
+        directory(EXECUTABLE.parent.parent)
+        try:
+            EXECUTABLE.parent.mkdir(mode=0o755)
+        except FileExistsError:
+            pass
+        else:
+            EXECUTABLE.parent.chmod(0o755)
     for parent in (EXECUTABLE.parent, STATE.parent, POLICY.parent):
         directory(parent)
     require(not any(os.path.lexists(path) for path in (EXECUTABLE, STATE, POLICY, removal_record())),
@@ -174,7 +188,7 @@ def install(args, operator, enrollment):
     require(not source.startswith(b"#!"), "observer source must be the exact repository Python module")
     payload = PREFIX + source
     policy = policy_bytes(operator["uid"], operator["gid"])
-    manifest = dict(schema_version=1, hostname=HOST, boot_id=args.boot_id, operator=operator,
+    manifest = dict(schema_version=1, hostname=args.hostname, boot_id=args.boot_id, operator=operator,
                     source_sha256=args.source_sha256, payload_sha256=digest(payload), tool_sha256=args.tool_sha256,
                     enrollment_sha256=digest(enrollment), policy_sha256=digest(policy))
     raw_manifest = (json.dumps(manifest, sort_keys=True) + "\n").encode()
@@ -240,7 +254,7 @@ def validate_manifest(manifest, args, operator, enrollment):
             "fixture manifest schema differs")
     require(all(type(manifest[key]) is str and SHA256.fullmatch(manifest[key]) for key in hashes),
             "fixture manifest hashes differ")
-    require(manifest["hostname"] == HOST and manifest["boot_id"] == (args.installed_boot_id or args.boot_id) and
+    require(manifest["hostname"] == args.hostname and manifest["boot_id"] == (args.installed_boot_id or args.boot_id) and
             manifest["operator"] == operator and all(type(manifest["operator"][key]) is int for key in ("uid", "gid")),
             "fixture namespace differs")
     require(manifest["source_sha256"] == args.source_sha256 and
@@ -336,6 +350,7 @@ def uninstall(args, operator, enrollment):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "remove"))
+    parser.add_argument("--disposable-runner", help="exact owned Tier 2 worker-stall runner name")
     parser.add_argument("--boot-id", required=True, help="current named runner boot UUID")
     parser.add_argument("--installed-boot-id", help="removal only: recorded fixture boot UUID, if different")
     parser.add_argument("--operator-user", required=True)
@@ -347,6 +362,7 @@ def main():
     parser.add_argument("--tool-sha256", required=True, help="hash of this reviewed administrator tool")
     parser.add_argument("--installed-tool-sha256", help="removal only: recorded installer hash, if different")
     args = parser.parse_args()
+    args.hostname = args.disposable_runner if args.disposable_runner is not None else HOST
     require(args.action != "install" or args.source is not None, "install requires exact observer source path")
     require(args.action != "remove" or args.source is None, "remove uses installed provenance, not caller source")
     require(args.action == "remove" or (args.installed_boot_id is None and args.installed_tool_sha256 is None),
