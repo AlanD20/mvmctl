@@ -300,7 +300,7 @@ def scan_instances():
                         assert info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
                         raw = read_file(fd, 65536)
                         record = json.loads(raw, object_pairs_hook=unique_object)
-                        assert type(record["schema_version"]) is int and record["schema_version"] == 6
+                        assert type(record["schema_version"]) is int and record["schema_version"] == 7
                         assert type(record["owner_uid"]) is int and record["owner_uid"] == int(owner)
                         assert record["vm_id"] + ".json" == name and record["lifecycle"] == "cleaned", name
                         expected = identity(info)
