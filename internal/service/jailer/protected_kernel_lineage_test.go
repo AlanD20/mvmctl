@@ -184,14 +184,16 @@ func TestProtectedKernelSuccessorAcrossRetiredCachePreservesAuthority(t *testing
 	f.assertCurrent(t, 1, 2)
 	// VM grant inventory must follow the new current cache, not the immutable origin anchor.
 	owner := openProtectedBranchTestFD(t, f.owner)
-	kind := openProtectedBranchTestFD(t, filepath.Dir(f.logicalPath()))
-	entry, present, err := readProtectedInventoryEntry(t.Context(), owner, kind, 1000,
+	logical := openProtectedBranchTestFD(t, f.logicalPath())
+	lock, err := acquireProtectedLockMode(t.Context(), logical, false)
+	require.NoError(t, err)
+	entry, present, err := readProtectedInventoryEntry(t.Context(), owner, logical, 1000,
 		protectedBackingKernel, lineageTestKernelID)
 	require.NoError(t, err)
 	require.True(t, present)
 	assertKernelLineageDiff(t, f.caches[1].identity, entry.binding.cacheIdentity)
 	assert.Equal(t, uint64(2), entry.binding.generation)
-	require.NoError(t, closeProtectedFDs([]int{owner, kind}))
+	require.NoError(t, closeProtectedFDs([]int{owner, logical, lock}))
 	assertKernelLineageTree(t, old, f.anchors[0])
 	var receipt protectedKernelReceipt
 	data, err := os.ReadFile(filepath.Join(f.logicalPath(), "kernel-generation-00000000000000000001.json"))
