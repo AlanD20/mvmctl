@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"slices"
 	"strings"
 
 	"mvmctl/internal/lib/model"
@@ -82,6 +84,24 @@ func (op *Operation) LabelTrafficPolicyRemove(ctx context.Context, input inputs.
 		return err
 	}
 	client := network.NewTrafficPolicyClient()
+	id := input.Identifiers[0]
+	// A full digest identifies one policy without consulting the committed inventory.
+	if len(id) == 2*sha256.Size && !slices.ContainsFunc(input.Identifiers, func(value string) bool {
+		return value != id
+	}) {
+		return removePolicyTargets(ctx, []string{id}, func(id string) string { return id },
+			func(ctx context.Context, id string) (results.MutationEffect, error) {
+				if _, err := client.RemoveLabelTrafficPolicyByID(ctx, network.LabelTrafficPolicyRemoveRequest{
+					PolicyID: id,
+				}); err != nil {
+					if domain := errs.AsDomainError(err); domain != nil && domain.Code == errs.CodePolicyNotFound {
+						return results.MutationUnattempted, err
+					}
+					return remoteMutationFailure(err), err
+				}
+				return results.MutationAcknowledged, nil
+			})
+	}
 	policies, err := client.ListLabelTrafficPolicies(ctx)
 	if err != nil {
 		return err

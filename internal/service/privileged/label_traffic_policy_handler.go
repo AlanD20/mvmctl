@@ -51,3 +51,23 @@ func handleListLabelTrafficPolicies(
 	}
 	return deliverOperationSuccess(ctx, endpoint, action, result, deps)
 }
+
+func handleRemoveLabelTrafficPolicyByID(
+	ctx context.Context, endpoint controlEndpoint, caller callerIdentity, deps controlDeps,
+) error {
+	const action = network.LabelTrafficPolicyRemoveByIDAction
+	deadline := boundedReadDeadline(ctx, deps.now(), requestHeaderReadTimeout)
+	reader := newRequestReader(ctx, int(endpoint.Fd()), deadline, deps)
+	request, err := privilegedwire.DecodeRequest[network.LabelTrafficPolicyRemoveRequest](ctx, reader, action, 0)
+	if err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	if err := requireRequestEOF(ctx, reader); err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	result, err := network.NewTrafficPolicyServer().RemoveLabelTrafficPolicyByID(ctx, caller.uid, request.Body)
+	if err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	return deliverOperationSuccess(ctx, endpoint, action, result, deps)
+}

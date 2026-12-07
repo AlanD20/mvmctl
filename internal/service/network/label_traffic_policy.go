@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	LabelTrafficPolicyApplyAction  = "traffic-policy-label-apply"
-	LabelTrafficPolicyRemoveAction = "traffic-policy-label-remove"
-	LabelTrafficPolicyListAction   = "traffic-policy-label-list"
+	LabelTrafficPolicyApplyAction      = "traffic-policy-label-apply"
+	LabelTrafficPolicyRemoveAction     = "traffic-policy-label-remove"
+	LabelTrafficPolicyRemoveByIDAction = "traffic-policy-label-remove-by-id"
+	LabelTrafficPolicyListAction       = "traffic-policy-label-list"
 )
 
 // LabelTrafficPolicyRequest accepts selectors and immutable VM identities.
@@ -113,6 +114,40 @@ func (server *TrafficPolicyServer) RemoveLabelTrafficPolicy(
 		return TrafficPolicyMutationResult{}, err
 	}
 	return TrafficPolicyMutationResult{PolicyID: id}, nil
+}
+
+// LabelTrafficPolicyRemoveRequest identifies an operator-selected exact policy.
+type LabelTrafficPolicyRemoveRequest struct {
+	PolicyID string `json:"policy_id"`
+}
+
+func (request LabelTrafficPolicyRemoveRequest) Validate() error {
+	id := request.PolicyID
+	if len(id) != 64 || !vmIDPattern.MatchString(id[:32]) || !vmIDPattern.MatchString(id[32:]) {
+		return networkAuthorityValidationError("label traffic policy removal requires an exact policy ID")
+	}
+	return nil
+}
+
+func (client *TrafficPolicyClient) RemoveLabelTrafficPolicyByID(
+	ctx context.Context, request LabelTrafficPolicyRemoveRequest,
+) (TrafficPolicyMutationResult, error) {
+	if err := request.Validate(); err != nil {
+		return TrafficPolicyMutationResult{}, err
+	}
+	return exchangeTrafficPolicy(ctx, client, LabelTrafficPolicyRemoveByIDAction, request, request.PolicyID)
+}
+
+func (server *TrafficPolicyServer) RemoveLabelTrafficPolicyByID(
+	ctx context.Context, ownerUID uint32, request LabelTrafficPolicyRemoveRequest,
+) (TrafficPolicyMutationResult, error) {
+	if err := request.Validate(); err != nil {
+		return TrafficPolicyMutationResult{}, err
+	}
+	if err := firewall.RemoveLabelTrafficPolicyByID(ctx, ownerUID, request.PolicyID); err != nil {
+		return TrafficPolicyMutationResult{}, err
+	}
+	return TrafficPolicyMutationResult{PolicyID: request.PolicyID}, nil
 }
 
 type LabelTrafficPolicyListRequest struct{}

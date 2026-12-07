@@ -17,6 +17,7 @@ type logicalPolicyMutation struct {
 	lease    *persistentGenerationLease
 	binding  generationRecordBinding
 	before   Intent
+	previous *Intent
 	compiled compiledGeneration
 	raw      []byte
 	evidence generationRecordFileEvidence
@@ -124,6 +125,8 @@ func loadLogicalPolicyMutation(
 	if err != nil {
 		return nil, err
 	}
+	beforeIdentity := generationRecordIdentityFromCompiled(before)
+	targetIdentity := generationRecordIdentityFromCompiled(target)
 	current, compiled := journal.Target, target
 	switch record.lifecycle {
 	case generationRecordApplying:
@@ -138,24 +141,29 @@ func loadLogicalPolicyMutation(
 			return nil, err
 		}
 	case generationRecordCommitted:
-		if record.committed == generationRecordIdentityFromCompiled(target) {
+		if record.committed == targetIdentity {
 			// With the same projection on both sides, the journal is the commit boundary for logical intent.
-			if record.committed == generationRecordIdentityFromCompiled(before) {
+			if record.committed == beforeIdentity {
 				if err := store.sealIntent(ctx, raw, evidence); err != nil {
 					return nil, err
 				}
 			}
 			break
 		}
-		if record.committed != generationRecordIdentityFromCompiled(before) {
+		if record.committed != beforeIdentity {
 			return nil, invalidGeneration("logical firewall intent differs from committed generation")
 		}
 		current, compiled = journal.Before, before
 	default:
 		return nil, invalidGeneration("logical firewall generation lifecycle is invalid")
 	}
+	var previous *Intent
+	if journal.PriorBoot == nil && beforeIdentity != targetIdentity &&
+		generationRecordIdentityFromCompiled(compiled) == targetIdentity {
+		previous = &journal.Before
+	}
 	return &logicalPolicyMutation{
-		store: store, kernel: kernel, lease: lease, binding: binding, before: current,
+		store: store, kernel: kernel, lease: lease, binding: binding, before: current, previous: previous,
 		compiled: compiled, raw: raw, evidence: evidence,
 	}, nil
 }

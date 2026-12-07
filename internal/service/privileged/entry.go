@@ -431,6 +431,8 @@ func dispatch(
 		return dispatchHandled, handleApplyNetworkHostTrafficPolicy(ctx, endpoint, caller, deps.control)
 	case network.NetworkHostTrafficPolicyRemoveAction:
 		return dispatchHandled, handleRemoveNetworkHostTrafficPolicy(ctx, endpoint, caller, deps.control)
+	case network.LabelTrafficPolicyRemoveByIDAction:
+		return dispatchHandled, handleRemoveLabelTrafficPolicyByID(ctx, endpoint, caller, deps.control)
 	case network.LabelTrafficPolicyListAction:
 		return dispatchHandled, handleListLabelTrafficPolicies(ctx, endpoint, caller, deps.control)
 	case network.LabelTrafficPolicyApplyAction, network.LabelTrafficPolicyRemoveAction:
