@@ -42,6 +42,11 @@ func (lease *cleanupLease) removeLifecycleJailTree(ctx context.Context) error {
 		if err := removeStoppedJailTree(ctx, state.record); err != nil {
 			return err
 		}
+	} else if state.priorBootAbsence != nil {
+		// Boot mismatch proves no old process can be signaled. It grants no tree deletion authority.
+		if err := requireStoppedJailTreeAbsent(ctx, state.record); err != nil {
+			return err
+		}
 	}
 	if state.topology != nil {
 		if err := state.topology.Cleanup(ctx); err != nil {

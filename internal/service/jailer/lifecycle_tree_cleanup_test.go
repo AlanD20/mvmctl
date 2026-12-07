@@ -45,6 +45,42 @@ func TestStoppedJailDirectoryRetryRequiresDurableUnlink(t *testing.T) {
 	assert.NoDirExists(t, path)
 }
 
+func TestPriorBootJailRecoveryRequiresDurableAbsence(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	path := filepath.Join(directory, testVMID)
+	parent, err := unix.Open(directory, instanceDirectoryFlags, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, unix.Close(parent)) })
+
+	syncErr := errors.New("jail parent sync interrupted")
+	require.ErrorIs(t, requireAbsentStoppedJailEntry(
+		t.Context(), parent, testVMID, testVMID, func(_ context.Context, fd int) error {
+			require.Equal(t, parent, fd)
+			return syncErr
+		},
+	), syncErr)
+
+	syncDirectory := func(_ context.Context, fd int) error {
+		require.Equal(t, parent, fd)
+		return unix.Fsync(fd)
+	}
+	require.NoError(t, requireAbsentStoppedJailEntry(t.Context(), parent, testVMID, testVMID, syncDirectory))
+
+	const marker = "unexpected tree contents"
+	require.Error(t, requireAbsentStoppedJailEntry(
+		t.Context(), parent, testVMID, testVMID, func(ctx context.Context, fd int) error {
+			require.NoError(t, os.Mkdir(path, 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(path, "marker"), []byte(marker), 0600))
+			return syncDirectory(ctx, fd)
+		},
+	))
+	require.Error(t, requireAbsentStoppedJailEntry(t.Context(), parent, testVMID, testVMID, syncDirectory))
+	contents, err := os.ReadFile(filepath.Join(path, "marker"))
+	require.NoError(t, err)
+	assert.Equal(t, marker, string(contents))
+}
+
 func TestStoppedJailDirectoryAdmitsOnlyExactJailerPrivateShape(t *testing.T) {
 	isolated := vmExecutionIdentity{uid: 12345, gid: 12346}
 	preSeal := instanceRecord{launch: &instanceLaunchRecord{executionIdentity: isolated}}

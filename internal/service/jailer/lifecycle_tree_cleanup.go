@@ -29,9 +29,18 @@ const (
 
 // removeStoppedJailTree runs only after the retained process authorities have proved exit.
 // It opens only receiver-derived names and never traverses an unexpected directory or mount.
-func removeStoppedJailTree(ctx context.Context, record instanceRecord) (returnErr error) {
+func removeStoppedJailTree(ctx context.Context, record instanceRecord) error {
+	return resolveStoppedJailTree(ctx, record, true)
+}
+
+// A pre-activation record from an earlier boot cannot establish who created a visible tree.
+func requireStoppedJailTreeAbsent(ctx context.Context, record instanceRecord) error {
+	return resolveStoppedJailTree(ctx, record, false)
+}
+
+func resolveStoppedJailTree(ctx context.Context, record instanceRecord, remove bool) (returnErr error) {
 	if record.lifecycle != instanceLifecycleCleaning || record.launch == nil || !vmIDPattern.MatchString(record.vmID) {
-		return instanceStateError(record.vmID, "cleaning authority is required to remove the stopped jail tree")
+		return instanceStateError(record.vmID, "cleaning authority is required to reconcile the stopped jail tree")
 	}
 	deps := realJailDestinationDeps()
 	syncParent := realInstanceAuthorityDeps().fsync
@@ -47,11 +56,18 @@ func removeStoppedJailTree(ctx context.Context, record instanceRecord) (returnEr
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		resolve := uint64(unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS)
+		if !remove && (name == "jailer" || name == "firecracker") {
+			resolve |= unix.RESOLVE_NO_XDEV
+		}
 		next, err := unix.Openat2(fd, name, &unix.OpenHow{
 			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
-			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+			Resolve: resolve,
 		})
 		if errors.Is(err, unix.ENOENT) {
+			if !remove {
+				return requireAbsentStoppedJailEntry(ctx, fd, name, record.vmID, syncParent)
+			}
 			return syncParent(ctx, fd)
 		}
 		if err != nil {
@@ -74,7 +90,40 @@ func removeStoppedJailTree(ctx context.Context, record instanceRecord) (returnEr
 			return closeErr
 		}
 	}
+	if !remove {
+		return requireAbsentStoppedJailEntry(ctx, fd, record.vmID, record.vmID, syncParent)
+	}
 	return removeJailDirectory(ctx, fd, record.vmID, jailCleanupVM, record, syncParent)
+}
+
+func requireAbsentStoppedJailEntry(
+	ctx context.Context,
+	parent int,
+	name string,
+	vmID string,
+	syncParent func(context.Context, int) error,
+) error {
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var stat unix.Stat_t
+		err := unix.Fstatat(parent, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		if err != nil {
+			return processAuthorityError(vmID, "inspect prior-boot jail absence", err)
+		}
+		return processAuthorityError(vmID, "prior-boot jail tree needs exact creation evidence before recovery", nil)
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := syncParent(ctx, parent); err != nil {
+		return err
+	}
+	return check()
 }
 
 func removeJailDirectory(
