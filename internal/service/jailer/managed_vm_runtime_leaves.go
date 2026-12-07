@@ -24,7 +24,7 @@ func (lease *managedVMRuntimeLease) RemoveFixedLeaves(ctx context.Context) error
 	if state.released {
 		return instanceStateError(state.vmID, "managed VM runtime lease is released")
 	}
-	if state.removed {
+	if state.removed || (state.preparation != nil && !state.leafCreated) {
 		return nil
 	}
 	if !state.leafCreated || state.vmDirectoryFD < 0 || state.identity == (managedVMRuntimeIdentity{}) {

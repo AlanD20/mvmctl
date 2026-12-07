@@ -64,7 +64,7 @@ func TestLaunchLeaseRetainsPartialRuntimeAuthorityForAbort(t *testing.T) {
 	vmFD := -1
 	deps.openAt2 = func(ctx context.Context, parentFD int, name string, how *unix.OpenHow) (int, error) {
 		fd, openErr := realOpenAt2(ctx, parentFD, name, how)
-		if openErr == nil && name == testVMID {
+		if openErr == nil && name == managedVMRuntimeStagedLeaf {
 			vmFD = fd
 		}
 		return fd, openErr
