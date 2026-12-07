@@ -12,7 +12,7 @@ const (
 	LabelTrafficPolicyApplyAction      = "traffic-policy-label-apply"
 	LabelTrafficPolicyRemoveAction     = "traffic-policy-label-remove"
 	LabelTrafficPolicyRemoveByIDAction = "traffic-policy-label-remove-by-id"
-	LabelTrafficPolicyListAction       = "traffic-policy-label-list"
+	LabelTrafficPolicyListAction       = firewall.LabelTrafficPolicyListAction
 )
 
 // LabelTrafficPolicyRequest accepts selectors and immutable VM identities.
@@ -150,41 +150,21 @@ func (server *TrafficPolicyServer) RemoveLabelTrafficPolicyByID(
 	return TrafficPolicyMutationResult{PolicyID: request.PolicyID}, nil
 }
 
-type LabelTrafficPolicyListRequest struct{}
+type LabelTrafficPolicyListRequest = firewall.PolicyInventoryRequest
 
-type LabelTrafficPolicyListResult struct {
-	Policies []firewall.LabelTrafficPolicy `json:"policies"`
-}
+type LabelTrafficPolicyListResult = firewall.PolicyInventoryPage[firewall.LabelTrafficPolicy]
 
 func (client *TrafficPolicyClient) ListLabelTrafficPolicies(
 	ctx context.Context,
 ) ([]firewall.LabelTrafficPolicy, error) {
-	result, err := exchangeTrafficPolicyFrame[LabelTrafficPolicyListResult](
-		ctx, client, LabelTrafficPolicyListAction, LabelTrafficPolicyListRequest{},
-	)
-	if err != nil {
-		return nil, err
-	}
-	ownerUID := uint32(os.Getuid())
-	for _, policy := range result.Policies {
-		id, err := firewall.LabelTrafficPolicyID(policy.OwnerUID, policy.Source, policy.Destination,
-			policy.Protocol, policy.Ports)
-		if err != nil {
-			return nil, trafficPolicyResponseError(true, err)
-		}
-		if policy.OwnerUID != ownerUID || policy.ID != id {
-			return nil, trafficPolicyResponseError(
-				true,
-				networkAuthorityValidationError("invalid label policy listing"),
-			)
-		}
-	}
-	return result.Policies, nil
+	return firewall.ReadPolicyInventory(ctx, uint32(os.Getuid()),
+		func(ctx context.Context, request LabelTrafficPolicyListRequest) (LabelTrafficPolicyListResult, error) {
+			return exchangeTrafficPolicyFrame[LabelTrafficPolicyListResult](ctx, client, LabelTrafficPolicyListAction, request)
+		})
 }
 
 func (server *TrafficPolicyServer) ListLabelTrafficPolicies(
-	ctx context.Context, ownerUID uint32,
+	ctx context.Context, ownerUID uint32, request LabelTrafficPolicyListRequest,
 ) (LabelTrafficPolicyListResult, error) {
-	policies, err := firewall.ListLabelTrafficPolicies(ctx, ownerUID)
-	return LabelTrafficPolicyListResult{Policies: policies}, err
+	return firewall.ListLabelTrafficPolicies(ctx, ownerUID, request)
 }

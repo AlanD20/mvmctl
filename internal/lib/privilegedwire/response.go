@@ -11,6 +11,9 @@ import (
 
 const responsePrefixBytes = len(responseMagic) + 4
 
+// MaxResponseFrameBytes is the largest response including the framing prefix.
+const MaxResponseFrameBytes = responsePrefixBytes + maxJSONFrameBytes
+
 const (
 	responseStatusSuccess = "success"
 	responseStatusError   = "error"

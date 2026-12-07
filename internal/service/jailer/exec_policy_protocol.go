@@ -12,7 +12,7 @@ import (
 const (
 	VMExecPolicyApplyAction  = "exec-policy-apply"
 	VMExecPolicyRemoveAction = "exec-policy-remove"
-	VMExecPolicyListAction   = "exec-policy-list"
+	VMExecPolicyListAction   = firewall.VMExecPolicyListAction
 )
 
 type VMExecPolicyApplyRequest struct {
@@ -102,25 +102,17 @@ func RemoveVMExecPolicy(ctx context.Context, request VMExecPolicyRemoveRequest) 
 	return err
 }
 
-type VMExecPolicyListRequest struct{}
+type VMExecPolicyListRequest = firewall.PolicyInventoryRequest
 
-type VMExecPolicyListResult struct {
-	Policies []firewall.ExecPolicyIntent `json:"policies"`
-}
+type VMExecPolicyListResult = firewall.PolicyInventoryPage[firewall.ExecPolicyIntent]
 
 func ListVMExecPolicies(ctx context.Context) ([]firewall.ExecPolicyIntent, error) {
-	result, err := exchangeTrustedRelease(
-		ctx, NewTrustedReleaseClient(), VMExecPolicyListAction, VMExecPolicyListRequest{}, nil, 0,
-		func(result VMExecPolicyListResult) error {
-			for _, policy := range result.Policies {
-				if policy.OwnerUID != uint32(os.Getuid()) || !validateExecPolicyID(policy.ID) {
-					return instanceValidationError("execution policy listing differs from its owner")
-				}
-			}
-			return nil
-		},
-	)
-	return result.Policies, err
+	client := NewTrustedReleaseClient()
+	return firewall.ReadPolicyInventory(ctx, uint32(os.Getuid()),
+		func(ctx context.Context, request VMExecPolicyListRequest) (VMExecPolicyListResult, error) {
+			return exchangeTrustedRelease(ctx, client, VMExecPolicyListAction, request, nil, 0,
+				func(VMExecPolicyListResult) error { return nil })
+		})
 }
 
 func validateExecPolicyID(id string) bool {

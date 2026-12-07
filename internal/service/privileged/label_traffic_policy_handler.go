@@ -39,13 +39,14 @@ func handleListLabelTrafficPolicies(
 	const action = network.LabelTrafficPolicyListAction
 	deadline := boundedReadDeadline(ctx, deps.now(), requestHeaderReadTimeout)
 	reader := newRequestReader(ctx, int(endpoint.Fd()), deadline, deps)
-	if _, err := privilegedwire.DecodeRequest[network.LabelTrafficPolicyListRequest](ctx, reader, action, 0); err != nil {
+	request, err := privilegedwire.DecodeRequest[network.LabelTrafficPolicyListRequest](ctx, reader, action, 0)
+	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	result, err := network.NewTrafficPolicyServer().ListLabelTrafficPolicies(ctx, caller.uid)
+	result, err := network.NewTrafficPolicyServer().ListLabelTrafficPolicies(ctx, caller.uid, request.Body)
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
