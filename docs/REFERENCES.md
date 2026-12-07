@@ -632,8 +632,10 @@ Association and renewal require a positive whole-second duration, such as `10s`;
 There is no implicit guest lease. Host assignments are persistent and require no renewal grant. Optional host
 `--generation` binds an earlier observation; omission performs a fresh root observation before compare-and-swap.
 If release stops during fencing, retry with the full floating IP ID and the original `--generation`.
-Association/transfer wait for exact guest alias acknowledgement. Errors after kernel commit do not imply rollback;
-inspect before retrying. A persistent lifetime with zero remaining lease is not expired.
+Association and transfer wait for alias acknowledgement from the current authenticated guest session.
+If association reports an error, inspect the address. If the same VM launch still holds active persistent
+ownership, repeat the association with the full floating IP ID and the original or current generation to
+finish guest synchronization. A persistent lifetime has no lease expiry.
 If a grant commits and worker reconciliation fails, the command reports the grant ID and revision.
 Repeat the same grant to retry the worker for that VM launch.
 

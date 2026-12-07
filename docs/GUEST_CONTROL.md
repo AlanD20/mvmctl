@@ -49,10 +49,11 @@ For current, stable ownership, inspection observes kernel authority. Unassociate
 report `authority_state: unobserved`; this is not a kernel-absence claim. A successful release reports `absent`
 after completing its fencing checks.
 
-Association and transfer complete only after the exact target guest acknowledges its alias. An agent or bounded
-wait failure can occur after kernel ownership commits; it does not promise rollback. Inspect fresh ownership
-before deciding whether to retry. Inspection reports alias synchronization as `unobserved`; it does not contact
-the guest or establish its current readiness.
+Association and transfer complete after the target guest acknowledges its alias in the current authenticated
+session. Kernel ownership can commit before the acknowledgement arrives. Inspect the address after an error.
+If the same VM launch still holds active persistent ownership, repeat the association using the full floating
+IP ID and the original or current generation to finish guest synchronization. Inspection reports alias
+synchronization as `unobserved`. A successful association confirms current guest readiness.
 
 The agent announces newly installed ownership on the local network to refresh peers' cached MAC addresses.
 Announcements do not grant access or replace host fencing. A failed announcement prevents a success
