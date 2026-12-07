@@ -3,8 +3,6 @@ package network
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/netip"
 
@@ -125,19 +123,15 @@ func (lease *VMTopologyLease) recover(
 		return nil
 	}
 	admittedRaw := append([]byte(nil), journal.raw...)
+	admittedEvidence := journal.evidence
 	network, err := (managedNetworkLocker{cleanup: true}).LockNetwork(ctx, lease.key.Network())
 	if err != nil {
 		return err
 	}
 	lease.network = network.(*managedNetworkLease)
 	lease.networkRecord = lease.network.record
-	rawNetwork, err := encodeNetworkAuthorityRecord(lease.network.record)
-	if err != nil {
+	if err := verifyTopologyNetworkBinding(record, lease.network.record); err != nil {
 		return err
-	}
-	digest := sha256.Sum256(rawNetwork)
-	if hex.EncodeToString(digest[:]) != record.NetworkDigest {
-		return networkAuthorityCorruptError("topology managed-network record binding changed", nil)
 	}
 	guest, err := netip.ParseAddr(record.GuestIPv4)
 	if err != nil {
@@ -148,6 +142,14 @@ func (lease *VMTopologyLease) recover(
 	if err != nil {
 		return err
 	}
+	current, found, err := journal.read(ctx)
+	if err != nil || !found || !bytes.Equal(journal.raw, admittedRaw) ||
+		!sameNetworkAuthorityRecordStat(journal.evidence, admittedEvidence) {
+		return networkAuthorityCorruptError("topology journal changed before recovery admission", err)
+	}
+	if !current.Progress.Namespace {
+		return lease.recoverAbsentNamespace(ctx, current, admittedRaw)
+	}
 	topology, err := recoverTopologyValue(lease.key, record.Topology, record.Progress)
 	if err != nil {
 		return err
@@ -155,13 +157,6 @@ func (lease *VMTopologyLease) recover(
 	lease.preparation = &topologyPreparation{effects: lease.effects, lock: lease.network, topology: topology,
 		state: topologyPreparationCleaning, journal: journal, keepNetworkLock: true}
 	lease.binding = lease.endpointBinding()
-	current, found, err := journal.read(ctx)
-	if err != nil || !found || !bytes.Equal(journal.raw, admittedRaw) {
-		return networkAuthorityCorruptError("topology journal changed before recovery admission", err)
-	}
-	if !current.Progress.Namespace {
-		return networkAuthorityCorruptError("incomplete namespace creation has no exact recovery identity", nil)
-	}
 	namespaceKey, err := newNamespaceKey(uint32(lease.key.ownerUID), string(lease.key.vmID))
 	if err != nil {
 		return err

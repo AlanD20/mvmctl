@@ -89,7 +89,7 @@ func ForgetVMEndpoint(ctx context.Context, hold *authorityfs.TopologyHold, launc
 	if err != nil {
 		return err
 	}
-	if err := requireFinalEndpointAbsent(ctx, hold, network, key); err != nil {
+	if err := requireVMTopologyAbsent(ctx, hold, network, key); err != nil {
 		return err
 	}
 	_, namespace, err := network.host.descriptor()
@@ -116,7 +116,7 @@ func ForgetVMEndpoint(ctx context.Context, hold *authorityfs.TopologyHold, launc
 	}); err != nil {
 		return err
 	}
-	if err := requireFinalEndpointAbsent(ctx, hold, network, key); err != nil {
+	if err := requireVMTopologyAbsent(ctx, hold, network, key); err != nil {
 		return err
 	}
 	_, found, err = journal.read(ctx)
@@ -139,12 +139,12 @@ func ForgetVMEndpoint(ctx context.Context, hold *authorityfs.TopologyHold, launc
 	return mutation.RemoveVMPolicies(ctx, record.VMID)
 }
 
-func requireFinalEndpointAbsent(
+func requireVMTopologyAbsent(
 	ctx context.Context, hold *authorityfs.TopologyHold, network *managedNetworkLease, key topologyKey,
 ) error {
 	owner, ok := network.owner.(*systemNetworkLockUID)
 	if !ok || owner.value == nil {
-		return networkAuthorityCorruptError("final endpoint invalidation lacks concrete network owner", nil)
+		return networkAuthorityCorruptError("VM topology absence requires concrete network owner", nil)
 	}
 	if err := owner.value.RequireNamespaceAbsent(ctx, hold); err != nil {
 		return err
@@ -158,10 +158,10 @@ func requireFinalEndpointAbsent(
 	for _, name := range []linkName{names.hostVeth, names.namespaceVeth, names.localBridge, names.tap} {
 		link, err := route.inspectLink(ctx, fd, name)
 		if err != nil {
-			return networkAuthorityEffectError("inspect final VM endpoint link absence", err)
+			return networkAuthorityEffectError("inspect VM topology link absence", err)
 		}
 		if link != nil {
-			return networkAuthorityCorruptError("final endpoint invalidation found an occupied VM link name", nil)
+			return networkAuthorityCorruptError("VM topology absence check found an occupied link name", nil)
 		}
 	}
 	return nil

@@ -24,6 +24,13 @@ func BeginPolicyChange(
 	return beginPolicyChange(ctx, mutation, binding, generationAdmission{})
 }
 
+// BeginEndpointAbsenceCheck retains committed, current firewall authority without replaying kernel mutations.
+func BeginEndpointAbsenceCheck(
+	ctx context.Context, mutation *authorityfs.NetworkMutation, binding PolicyBinding,
+) (*MutationLease, error) {
+	return beginPolicyChange(ctx, mutation, binding, generationAdmission{committedOnly: true})
+}
+
 // BeginNetworkRemoval retains exact committed or proved pristine firewall authority without
 // bootstrapping, rebinding or replaying a generation during removal admission.
 func BeginNetworkRemoval(
