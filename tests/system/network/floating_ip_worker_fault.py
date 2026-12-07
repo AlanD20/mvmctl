@@ -38,24 +38,38 @@ def _unique(pairs):
 
 def _bind_records(worker, instance, owner, group, vm_id, boot):
     assert set(worker) == {"schema", "resource_owner_uid", "resource_owner_gid", "vm_id", "boot_id",
-                           "launch_generation", "execution_uid", "generation", "revision", "phase", "process"}
+                           "launch_generation", "execution_uid", "generation", "revision", "phase",
+                           "session_id", "process"}, "unexpected current worker record fields"
     assert type(worker["schema"]) is int and worker["schema"] == 1
     for key in ("resource_owner_uid", "resource_owner_gid", "launch_generation", "execution_uid", "generation", "revision"):
         assert type(worker[key]) is int and 0 < worker[key] < 2**64
     assert worker["resource_owner_uid"] == owner > 0 and worker["resource_owner_gid"] == group > 0
     assert re.fullmatch(r"[0-9a-f]{32}", vm_id) and worker["vm_id"] == vm_id
     assert worker["phase"] == "ready" and worker["boot_id"] == boot
+    assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                        worker["session_id"]), "worker has no current session binding"
     assert type(worker["generation"]) is int and worker["revision"] >= worker["generation"] > 0
-    assert set(instance) == {"schema_version", "owner_uid", "vm_id", "network_placement", "lifecycle",
-                             "launch_generation", "cleanup_generation", "launch", "active"}
+    required = {"schema_version", "owner_uid", "vm_id", "network_placement", "lifecycle", "retirement",
+                "launch_generation", "cleanup_generation", "launch", "active"}
+    assert required <= set(instance) <= required | {"topology_checkpoint"}, "unexpected active instance record fields"
     for key in ("schema_version", "owner_uid", "launch_generation", "cleanup_generation"):
         assert type(instance[key]) is int and 0 <= instance[key] < 2**64
-    assert instance["schema_version"] == 6 and instance["owner_uid"] == owner
+    assert instance["schema_version"] == 7 and instance["owner_uid"] == owner
     assert instance["vm_id"] == vm_id and instance["lifecycle"] == "active"
+    assert instance["retirement"] == "none"
     assert instance["network_placement"] == "managed" and instance["active"] is not None
     assert instance["launch_generation"] == worker["launch_generation"] > instance["cleanup_generation"] >= 0
-    assert instance["launch"]["host_boot_id"] == boot
-    assert instance["launch"]["execution_identity"]["uid"] == worker["execution_uid"] not in (0, owner)
+    if "topology_checkpoint" in instance:
+        checkpoint = instance["topology_checkpoint"]
+        assert set(checkpoint) == {"generation", "sha256"}
+        generation, digest = checkpoint["generation"], checkpoint["sha256"]
+        assert type(generation) is int and 0 <= generation < instance["launch_generation"]
+        assert digest == "" if generation == 0 else re.fullmatch(r"[0-9a-f]{64}", digest)
+    launch = instance["launch"]
+    assert launch["host_boot_id"] == boot
+    assert type(launch["owner_gid"]) is int and launch["owner_gid"] == group
+    assert launch["network_placement"] == "managed"
+    assert launch["execution_identity"]["uid"] == worker["execution_uid"] not in (0, owner)
     process = worker["process"]
     assert set(process) == {"pid", "start_time_ticks", "expected_uid", "expected_gid", "executable",
                             "mount_device", "mount_inode", "network_device", "network_inode", "root_device", "root_inode"}
