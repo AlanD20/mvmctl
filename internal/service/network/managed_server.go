@@ -108,6 +108,9 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 		}
 	}
 	if tx.priorBoot != nil {
+		if err := tx.storeRoot.sealRecord(ctx, tx.store, *tx.priorBoot); err != nil {
+			return ManagedNetworkResult{}, err
+		}
 		if err := verifyNamedRouting(ctx, fd, *tx.priorBoot, false); err != nil {
 			return ManagedNetworkResult{}, err
 		}
@@ -234,15 +237,7 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 			return ManagedNetworkResult{}, networkAuthorityEffectError("create down managed bridge", createErr)
 		}
 	}
-	if err := tx.configureBridge(ctx); err != nil {
-		return ManagedNetworkResult{}, err
-	}
-	if tx.uplink != nil {
-		if err := tx.uplink.revalidate(ctx); err != nil {
-			return ManagedNetworkResult{}, err
-		}
-	}
-	if err := tx.configureNamedRouting(ctx, fd); err != nil {
+	if err := tx.configureManagedNetworkRouting(ctx, fd); err != nil {
 		return ManagedNetworkResult{}, err
 	}
 	if err := tx.beginFirewall(ctx); err != nil {
@@ -585,6 +580,22 @@ func (tx *managedNetworkTransaction) inspectBridge(ctx context.Context, absentOK
 		return nil, networkAuthorityCorruptError("managed bridge was replaced", err)
 	}
 	return link, nil
+}
+
+func (tx *managedNetworkTransaction) configureManagedNetworkRouting(ctx context.Context, fd int) error {
+	// CRITICAL: A retry can see a record whose rename completed but whose directory sync failed.
+	if err := tx.storeRoot.sealRecord(ctx, tx.store, tx.record); err != nil {
+		return err
+	}
+	if err := tx.configureBridge(ctx); err != nil {
+		return err
+	}
+	if tx.uplink != nil {
+		if err := tx.uplink.revalidate(ctx); err != nil {
+			return err
+		}
+	}
+	return tx.configureNamedRouting(ctx, fd)
 }
 
 func (tx *managedNetworkTransaction) configureBridge(ctx context.Context) error {

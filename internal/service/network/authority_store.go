@@ -1,6 +1,7 @@
 package network
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -46,17 +47,31 @@ func (uid *networkStoreUID) readAuthorityFile(
 	ctx context.Context,
 	networkID NetworkID,
 ) (_ []byte, found bool, returnErr error) {
+	fd, found, err := uid.openAuthorityRecord(ctx, networkID)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	defer func() {
+		returnErr = appendNetworkAuthorityError(
+			returnErr, "close network authority record", uid.deps.close(context.WithoutCancel(ctx), fd),
+		)
+	}()
+	raw, _, err := uid.readAuthorityRecordFD(ctx, fd)
+	return raw, err == nil, err
+}
+
+func (uid *networkStoreUID) openAuthorityRecord(ctx context.Context, networkID NetworkID) (int, bool, error) {
 	if uid == nil || uid.stateFD < 0 {
-		return nil, false, networkAuthorityCorruptError(
+		return -1, false, networkAuthorityCorruptError(
 			"network authority owner directory is released",
 			nil,
 		)
 	}
 	if !networkIDPattern.MatchString(string(networkID)) {
-		return nil, false, networkAuthorityValidationError("network ID is invalid")
+		return -1, false, networkAuthorityValidationError("network ID is invalid")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, networkAuthorityEffectError("open network authority record", err)
+		return -1, false, networkAuthorityEffectError("open network authority record", err)
 	}
 	name := string(networkID) + ".json"
 	fd, err := uid.deps.openAt2(ctx, uid.stateFD, name, &unix.OpenHow{
@@ -65,40 +80,39 @@ func (uid *networkStoreUID) readAuthorityFile(
 	})
 	if errors.Is(err, unix.ENOENT) {
 		if contextErr := ctx.Err(); contextErr != nil {
-			return nil, false, networkAuthorityEffectError(
+			return -1, false, networkAuthorityEffectError(
 				"open network authority record",
 				contextErr,
 			)
 		}
-		return nil, false, nil
+		return -1, false, nil
 	}
 	if err != nil {
-		return nil, false, networkAuthorityEffectError("open network authority record", err)
+		return -1, false, networkAuthorityEffectError("open network authority record", err)
 	}
-	defer func() {
-		if err := uid.deps.close(context.WithoutCancel(ctx), fd); err != nil {
-			returnErr = appendNetworkAuthorityError(returnErr, "close network authority record", err)
-		}
-	}()
+	return fd, true, nil
+}
+
+func (uid *networkStoreUID) readAuthorityRecordFD(ctx context.Context, fd int) ([]byte, unix.Stat_t, error) {
 	before, err := inspectNetworkAuthorityRecordFile(ctx, uid.deps, fd, uid.policy)
 	if err != nil {
-		return nil, false, err
+		return nil, unix.Stat_t{}, err
 	}
 	raw, err := readAllNetworkAuthorityRecord(ctx, uid.deps, fd)
 	if err != nil {
-		return nil, false, networkAuthorityEffectError("read network authority record", err)
+		return nil, unix.Stat_t{}, networkAuthorityEffectError("read network authority record", err)
 	}
 	after, err := inspectNetworkAuthorityRecordFile(ctx, uid.deps, fd, uid.policy)
 	if err != nil {
-		return nil, false, err
+		return nil, unix.Stat_t{}, err
 	}
 	if !sameNetworkAuthorityRecordStat(before, after) || after.Size != int64(len(raw)) {
-		return nil, false, networkAuthorityCorruptError(
+		return nil, unix.Stat_t{}, networkAuthorityCorruptError(
 			"network authority record changed while being read",
 			nil,
 		)
 	}
-	return raw, true, nil
+	return raw, after, nil
 }
 
 func inspectNetworkAuthorityRecordFile(
@@ -140,6 +154,90 @@ func sameNetworkAuthorityRecordStat(first, second unix.Stat_t) bool {
 		first.Size == second.Size &&
 		first.Mtim == second.Mtim &&
 		first.Ctim == second.Ctim
+}
+
+// sealRecord confirms the exact live record and its directory entries before dependent host effects.
+// CALLER MUST HOLD: network ownership index and exact network mutation lock.
+func (root *networkStoreRoot) sealRecord(
+	ctx context.Context, uid *networkStoreUID, expected networkAuthorityRecord,
+) (returnErr error) {
+	want, err := encodeNetworkAuthorityRecord(expected)
+	if err != nil {
+		return err
+	}
+	fd, found, err := uid.openAuthorityRecord(ctx, expected.networkID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return networkAuthorityCorruptError("managed network record unavailable before durability confirmation", nil)
+	}
+	defer func() {
+		returnErr = appendNetworkAuthorityError(
+			returnErr, "close network authority record", uid.deps.close(context.WithoutCancel(ctx), fd),
+		)
+	}()
+	raw, before, err := uid.readAuthorityRecordFD(ctx, fd)
+	if err != nil {
+		return err
+	}
+	current, err := decodeNetworkAuthorityRecord(raw)
+	if err != nil {
+		return err
+	}
+	canonical, err := encodeNetworkAuthorityRecord(current)
+	if err != nil || current.ownerUID != uid.uid || !bytes.Equal(canonical, want) {
+		return networkAuthorityCorruptError("managed network record changed before durability confirmation", err)
+	}
+	if err := uid.deps.fsync(ctx, fd); err != nil {
+		return networkAuthorityEffectError("sync managed network record", err)
+	}
+	if err := uid.deps.fsync(ctx, uid.stateFD); err != nil {
+		return networkAuthorityEffectError("sync managed network owner directory", err)
+	}
+	// Directory creation can itself have failed after mkdir. Sync through the parent of the state base.
+	for index := len(root.retained) - 1; index >= 2; index-- {
+		if err := ctx.Err(); err != nil {
+			return networkAuthorityEffectError("sync managed network authority directory", err)
+		}
+		if err := root.deps.fsync(ctx, root.retained[index]); err != nil {
+			return networkAuthorityEffectError("sync managed network authority directory", err)
+		}
+	}
+	named, err := root.openUID(ctx, uid.uid, false)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		returnErr = appendNetworkAuthorityError(returnErr, "close readmitted network owner", named.Release(ctx))
+	}()
+	var owner, namedOwner unix.Stat_t
+	if err := uid.deps.fstat(ctx, uid.stateFD, &owner); err != nil {
+		return networkAuthorityEffectError("inspect retained network owner directory", err)
+	}
+	if err := named.deps.fstat(ctx, named.stateFD, &namedOwner); err != nil {
+		return networkAuthorityEffectError("inspect named network owner directory", err)
+	}
+	if owner.Dev != namedOwner.Dev || owner.Ino != namedOwner.Ino {
+		return networkAuthorityCorruptError("managed network owner directory changed during durability confirmation", nil)
+	}
+	checkFD, found, err := named.openAuthorityRecord(ctx, expected.networkID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return networkAuthorityCorruptError("managed network record unavailable after durability confirmation", nil)
+	}
+	defer func() {
+		returnErr = appendNetworkAuthorityError(
+			returnErr, "close readmitted network record", named.deps.close(context.WithoutCancel(ctx), checkFD),
+		)
+	}()
+	readback, after, err := named.readAuthorityRecordFD(ctx, checkFD)
+	if err != nil || !sameNetworkAuthorityRecordStat(before, after) || !bytes.Equal(raw, readback) {
+		return networkAuthorityCorruptError("managed network record changed during durability confirmation", err)
+	}
+	return nil
 }
 
 func (uid *networkStoreUID) writeRecord(ctx context.Context, record networkAuthorityRecord) error {
