@@ -57,7 +57,11 @@ func TestExecInventoryTraversesWireBoundary(t *testing.T) {
 func inventoryTestSelector(index int) VMPolicyEndpoint {
 	labels := make(model.VMLabelSelector, 32)
 	for key := range 32 {
-		labels[fmt.Sprintf("%03d%s", key, strings.Repeat("k", 60))] = fmt.Sprintf("%03d%s", index, strings.Repeat("v", 60))
+		labels[fmt.Sprintf("%03d%s", key, strings.Repeat("k", 60))] = fmt.Sprintf(
+			"%03d%s",
+			index,
+			strings.Repeat("v", 60),
+		)
 	}
 	return VMPolicyEndpoint{Labels: labels}
 }
@@ -113,7 +117,9 @@ func TestExecInventoryRejectsChangedOrIncompletePages(t *testing.T) {
 	for _, name := range []string{"revision change", "early terminal page", "non-advancing page"} {
 		t.Run(name, func(t *testing.T) {
 			var first PolicyInventoryPage[ExecPolicyIntent]
-			policies, err := ReadPolicyInventory(t.Context(), 1000,
+			policies, err := ReadPolicyInventory(
+				t.Context(),
+				1000,
 				func(ctx context.Context, request PolicyInventoryRequest) (PolicyInventoryPage[ExecPolicyIntent], error) {
 					if request.AfterID == "" {
 						page, err := newPolicyInventoryPage(ctx, VMExecPolicyListAction, request, snapshot)
@@ -129,7 +135,8 @@ func TestExecInventoryRejectsChangedOrIncompletePages(t *testing.T) {
 					current := append([]ExecPolicyIntent{}, snapshot...)
 					current[len(current)-1].Incarnation = "88888888-8888-4888-8888-888888888888"
 					return newPolicyInventoryPage(ctx, VMExecPolicyListAction, request, current)
-				})
+				},
+			)
 			require.Nil(t, policies)
 			var domain *errs.DomainError
 			require.ErrorAs(t, err, &domain)

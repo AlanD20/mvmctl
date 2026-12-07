@@ -86,7 +86,12 @@ func decodeRouteLinkMessage(message netlink.Message) (routeLinkObservation, erro
 	for decoder.Next() {
 		typeID := decoder.Type()
 		switch typeID {
-		case unix.IFLA_IFNAME, unix.IFLA_IFALIAS, unix.IFLA_MASTER, unix.IFLA_LINK, unix.IFLA_LINKINFO, unix.IFLA_ADDRESS:
+		case unix.IFLA_IFNAME,
+			unix.IFLA_IFALIAS,
+			unix.IFLA_MASTER,
+			unix.IFLA_LINK,
+			unix.IFLA_LINKINFO,
+			unix.IFLA_ADDRESS:
 			if _, exists := seen[typeID]; exists {
 				return routeLinkObservation{}, fmt.Errorf("duplicate route-link attribute %d", typeID)
 			}

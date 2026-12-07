@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"mvmctl/internal/lib/guestcontrolwire"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestGuestControlSessionDemuxesAliasAckWhileGuestRequestIsOutstanding(t *testing.T) {

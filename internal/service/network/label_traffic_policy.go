@@ -143,7 +143,12 @@ func (client *TrafficPolicyClient) ListLabelTrafficPolicies(
 ) ([]firewall.LabelTrafficPolicy, error) {
 	return firewall.ReadPolicyInventory(ctx, uint32(os.Getuid()),
 		func(ctx context.Context, request LabelTrafficPolicyListRequest) (LabelTrafficPolicyListResult, error) {
-			return exchangeTrafficPolicyFrame[LabelTrafficPolicyListResult](ctx, client, LabelTrafficPolicyListAction, request)
+			return exchangeTrafficPolicyFrame[LabelTrafficPolicyListResult](
+				ctx,
+				client,
+				LabelTrafficPolicyListAction,
+				request,
+			)
 		})
 }
 

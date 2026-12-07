@@ -68,8 +68,13 @@ func selectOrRemovePolicy[T inventoryPolicy](
 }
 
 func applySelectedPolicyRemoval[T inventoryPolicy](
-	ctx context.Context, mutation *logicalPolicyMutation, ownerUID uint32, request PolicyRemovalRequest, execOwner uint32,
-	inventory func(Intent) []T, remove func(Intent, int) Intent,
+	ctx context.Context,
+	mutation *logicalPolicyMutation,
+	ownerUID uint32,
+	request PolicyRemovalRequest,
+	execOwner uint32,
+	inventory func(Intent) []T,
+	remove func(Intent, int) Intent,
 ) (PolicyRemovalResult, error) {
 	policies := inventory(mutation.before)
 	index, err := selectPolicyRemoval(policies, ownerUID, request)

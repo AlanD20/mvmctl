@@ -11,9 +11,10 @@ import (
 	"sort"
 	"strings"
 
+	"mvmctl/internal/lib/guestcontrolwire"
+
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
-	"mvmctl/internal/lib/guestcontrolwire"
 )
 
 const guestControlAliasRecordLimit = 4096

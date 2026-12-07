@@ -56,7 +56,11 @@ func TestManagedBridgeCreationRequiresSealedPreparation(t *testing.T) {
 	store.uid.deps.fsync = sync
 	record, err := tx.prepareManagedBridge(t.Context(), links.hostFD, intent)
 	require.NoError(t, err)
-	require.Equal(t, links.route.mustLink(t, links.hostFD, intent.managedBridge.name).ifIndex, record.managedBridge.ifIndex)
+	require.Equal(
+		t,
+		links.route.mustLink(t, links.hostFD, intent.managedBridge.name).ifIndex,
+		record.managedBridge.ifIndex,
+	)
 }
 
 func TestManagedBridgeCreationRecoversFromMissingAcknowledgement(t *testing.T) {

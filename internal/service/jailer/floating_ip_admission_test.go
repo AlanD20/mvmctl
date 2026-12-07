@@ -16,8 +16,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"golang.org/x/sys/unix"
 	"mvmctl/pkg/errs"
+
+	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/lib/authorityfs"
 )

@@ -160,7 +160,10 @@ func (tx *managedNetworkTransaction) inspectPreparedBridge(
 		return nil, nil
 	}
 	if tx.preparation == nil || !tx.preparation.matches(intent) || link.address != tx.preparation.address {
-		return nil, networkAuthorityCorruptError("managed bridge name is occupied without matching creation authority", nil)
+		return nil, networkAuthorityCorruptError(
+			"managed bridge name is occupied without matching creation authority",
+			nil,
+		)
 	}
 	identity := intent.managedBridge
 	identity.ifIndex = link.ifIndex
@@ -222,7 +225,10 @@ func (tx *managedNetworkTransaction) prepareManagedBridge(
 		}
 		link, err = tx.inspectPreparedBridge(ctx, fd, intent)
 		if err != nil || link == nil {
-			return networkAuthorityRecord{}, networkAuthorityCorruptError("verify prepared managed bridge creation", err)
+			return networkAuthorityRecord{}, networkAuthorityCorruptError(
+				"verify prepared managed bridge creation",
+				err,
+			)
 		}
 	}
 	if link.alias == "" {

@@ -244,7 +244,10 @@ func admitFloatingIPNetwork(ctx context.Context, tx *managedNetworkTransaction) 
 		return staleNetworkAuthorityError(tx.key.networkID)
 	}
 	if tx.preparation != nil {
-		return networkAuthorityCorruptError("managed bridge preparation requires completion before floating-IP effects", nil)
+		return networkAuthorityCorruptError(
+			"managed bridge preparation requires completion before floating-IP effects",
+			nil,
+		)
 	}
 	if _, err := tx.inspectBridge(ctx, false); err != nil {
 		return err

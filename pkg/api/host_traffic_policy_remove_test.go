@@ -279,7 +279,11 @@ func TestWorkflowHostPolicyProjectionSerializesOperatorRemoveAndRecreate(t *test
 			// Root acknowledged the old grant. Removal must wait through its delayed SQLite write.
 			waitCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 			defer cancel()
-			require.ErrorIs(t, operator.NetworkToHostTrafficPolicyRemove(waitCtx, removeInput), context.DeadlineExceeded)
+			require.ErrorIs(
+				t,
+				operator.NetworkToHostTrafficPolicyRemove(waitCtx, removeInput),
+				context.DeadlineExceeded,
+			)
 			require.Empty(t, revokedIncarnations)
 		},
 	}

@@ -171,7 +171,11 @@ func (mutation *logicalPolicyMutation) publish(ctx context.Context, target Inten
 	return mutation.publishIntent(ctx, target, execOwner, false)
 }
 
-func (mutation *logicalPolicyMutation) publishPolicyRemoval(ctx context.Context, target Intent, execOwner uint32) error {
+func (mutation *logicalPolicyMutation) publishPolicyRemoval(
+	ctx context.Context,
+	target Intent,
+	execOwner uint32,
+) error {
 	return mutation.publishIntent(ctx, target, execOwner, true)
 }
 

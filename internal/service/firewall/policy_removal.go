@@ -57,7 +57,11 @@ func selectPolicyRemoval[T inventoryPolicy](
 			continue
 		}
 		if index != -1 {
-			return -1, errs.New(errs.CodePolicyAmbiguous, "ambiguous policy identifier", errs.WithEntity(request.PolicyID))
+			return -1, errs.New(
+				errs.CodePolicyAmbiguous,
+				"ambiguous policy identifier",
+				errs.WithEntity(request.PolicyID),
+			)
 		}
 		index = candidate
 	}

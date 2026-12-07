@@ -1364,7 +1364,15 @@ func (locked *lockedInstance) Release(ctx context.Context) error {
 	if locked == nil {
 		return nil
 	}
-	err := releaseInstanceOperationResources(ctx, nil, locked.vmLock, locked.indexLock, nil, locked.directories, locked.roots)
+	err := releaseInstanceOperationResources(
+		ctx,
+		nil,
+		locked.vmLock,
+		locked.indexLock,
+		nil,
+		locked.directories,
+		locked.roots,
+	)
 	locked.indexLock = nil
 	locked.vmLock = nil
 	locked.directories = nil

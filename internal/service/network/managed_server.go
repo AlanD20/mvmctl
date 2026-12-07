@@ -731,7 +731,8 @@ func (tx *managedNetworkTransaction) checkOwnerPrefixes(
 			continue
 		}
 		var record networkAuthorityRecord
-		if id, prepared := strings.CutSuffix(name, managedPreparationSuffix); prepared && networkIDPattern.MatchString(id) {
+		if id, prepared := strings.CutSuffix(name, managedPreparationSuffix); prepared &&
+			networkIDPattern.MatchString(id) {
 			preparation, err := store.readPreparation(ctx, NetworkID(id))
 			if err != nil || preparation == nil {
 				return networkAuthorityCorruptError("managed bridge preparation is unavailable", err)
