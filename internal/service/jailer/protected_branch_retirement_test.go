@@ -718,10 +718,14 @@ func TestProtectedBranchOldOrMissingAuthorityRefusesBeforeRetirement(t *testing.
 	}
 }
 
-func TestProtectedBranchFreshStorePublishesExactLockAuthority(t *testing.T) {
-	f := newProtectedCacheCleanupFixture(t)
-	cachePath := filepath.Join(f.root, "fresh-cache")
-	anchorPath := filepath.Join(f.root, "fresh-anchor")
+func openFreshProtectedBranchTestCache(t *testing.T) (string, *managedCacheLease, int) {
+	t.Helper()
+	if os.Geteuid() != 0 || os.Getegid() != 0 {
+		t.Skip("fresh protected store effects require the disposable root-test VM")
+	}
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "fresh-cache")
+	anchorPath := filepath.Join(root, "fresh-anchor")
 	require.NoError(t, os.Mkdir(cachePath, 0700))
 	require.NoError(t, os.Chown(cachePath, 1000, 1000))
 	require.NoError(t, os.Mkdir(anchorPath, 0700))
@@ -742,10 +746,18 @@ func TestProtectedBranchFreshStorePublishesExactLockAuthority(t *testing.T) {
 	lock, err := acquireProtectedLock(t.Context(), anchorFD)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, unix.Close(lock)) })
+	return root, cache, anchorFD
+}
+
+func TestProtectedBranchFreshStorePublishesExactLockAuthority(t *testing.T) {
+	root, cache, anchorFD := openFreshProtectedBranchTestCache(t)
+	cachePath := filepath.Join(root, "fresh-cache")
+	anchorPath := filepath.Join(root, "fresh-anchor")
 	store, err := pinProtectedStore(t.Context(), cache, anchorFD, true)
 	require.NoError(t, err)
 	require.NoError(t, unix.Close(store))
-	var storeStat, lockStat unix.Stat_t
+	var cacheStat, storeStat, lockStat unix.Stat_t
+	require.NoError(t, unix.Lstat(cachePath, &cacheStat))
 	require.NoError(t, unix.Lstat(filepath.Join(cachePath, protectedBackingDirectory), &storeStat))
 	require.NoError(t, unix.Lstat(filepath.Join(anchorPath, protectedSnapshotLockDirectory), &lockStat))
 	data, err := os.ReadFile(filepath.Join(anchorPath, "store.json"))
@@ -773,14 +785,40 @@ func TestProtectedBranchFreshStorePublishesExactLockAuthority(t *testing.T) {
 		t,
 		os.Rename(
 			filepath.Join(anchorPath, protectedSnapshotLockDirectory),
-			filepath.Join(f.root, "retained-authority"),
+			filepath.Join(root, "retained-authority"),
 		),
 	)
-	before := protectedCacheTestTree(t, f.root)
+	before := protectedCacheTestTree(t, root)
 	_, err = pinProtectedStore(t.Context(), cache, anchorFD, true)
 	require.Error(t, err)
-	if diff := cmp.Diff(before, protectedCacheTestTree(t, f.root)); diff != "" {
+	if diff := cmp.Diff(before, protectedCacheTestTree(t, root)); diff != "" {
 		t.Errorf("populated layout recreated missing authority (-want +got):\n%s", diff)
+	}
+}
+
+func TestProtectedBranchFreshStoreDoesNotPublishBeforeParentSync(t *testing.T) {
+	for _, parent := range []string{"cache", "anchor"} {
+		t.Run(parent, func(t *testing.T) {
+			root, cache, anchorFD := openFreshProtectedBranchTestCache(t)
+			failFD := cache.cacheFD
+			if parent == "anchor" {
+				failFD = anchorFD
+			}
+			failure := errors.New("parent sync failed")
+			syncDirectory := func(ctx context.Context, fd int) error {
+				if fd == failFD {
+					return failure
+				}
+				return syncProtectedCacheDirectory(ctx, fd)
+			}
+			store, err := createFreshProtectedStore(t.Context(), cache, anchorFD, syncDirectory)
+			require.ErrorIs(t, err, failure)
+			require.Equal(t, -1, store)
+			for _, name := range []string{"store.json", "store.json.next"} {
+				_, err := os.Lstat(filepath.Join(root, "fresh-anchor", name))
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
 	}
 }
 

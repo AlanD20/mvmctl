@@ -499,50 +499,7 @@ func pinProtectedStoreMode(
 	var anchor protectedBackingAnchor
 	err := readProtectedRecord(ctx, metadata, "store.json", &anchor)
 	if errors.Is(err, unix.ENOENT) && create {
-		if err := unix.Mkdirat(cache.cacheFD, protectedBackingDirectory, 0700); err != nil {
-			return -1, managedVMResourceAtomicError("create exclusive protected backing store", err)
-		}
-		store, err := openProtectedDirectory(ctx, cache.cacheFD, protectedBackingDirectory, false, true)
-		if err != nil {
-			return -1, err
-		}
-		identity, err := protectedIdentity(store)
-		if err == nil {
-			// Exclusive fresh creation refuses an unrecorded prior authority directory.
-			err = unix.Mkdirat(metadata, protectedSnapshotLockDirectory, 0700)
-		}
-		var locks protectedBackingIdentity
-		if err == nil {
-			var authority int
-			authority, err = openProtectedDirectory(ctx, metadata, protectedSnapshotLockDirectory, false, true)
-			if err == nil {
-				locks, err = protectedIdentity(authority)
-				err = errors.Join(err, unix.Close(authority))
-			}
-		}
-		if err == nil {
-			anchor = protectedBackingAnchor{
-				Version: protectedStoreLayoutVersion, Owner: cache.ownerUID, OwnerGID: cache.ownerGID,
-				Cache: protectedCacheIdentity(cache.identity), Locator: protectedLocator(cache), Store: identity,
-				SnapshotLocks: locks,
-			}
-			err = writeProtectedRecord(ctx, metadata, "store.json", anchor)
-		}
-		if err == nil {
-			// cacheFD is O_PATH; obtain a reader through the retained directory itself for fsync.
-			parent, openErr := unix.Openat2(cache.cacheFD, ".", &unix.OpenHow{
-				Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: protectedBackingResolve,
-			})
-			if openErr == nil {
-				err = errors.Join(unix.Fsync(parent), unix.Close(parent))
-			} else {
-				err = openErr
-			}
-		}
-		if err != nil {
-			return -1, errors.Join(err, unix.Close(store))
-		}
-		return store, nil
+		return createFreshProtectedStore(ctx, cache, metadata, syncProtectedCacheDirectory)
 	}
 	if err != nil {
 		return -1, err
@@ -581,6 +538,65 @@ func pinProtectedStoreMode(
 		return -1, errors.Join(err, unix.Close(store))
 	}
 	return store, nil
+}
+
+// The cache publication lock must remain held through the first anchor publication.
+func createFreshProtectedStore(ctx context.Context, cache *managedCacheLease, metadata int,
+	syncDirectory func(context.Context, int) error,
+) (_ int, returnErr error) {
+	if err := unix.Mkdirat(cache.cacheFD, protectedBackingDirectory, 0700); err != nil {
+		return -1, managedVMResourceAtomicError("create exclusive protected backing store", err)
+	}
+	store, err := openProtectedDirectory(ctx, cache.cacheFD, protectedBackingDirectory, false, true)
+	if err != nil {
+		return -1, err
+	}
+	defer func() {
+		if returnErr != nil {
+			returnErr = errors.Join(returnErr, unix.Close(store))
+		}
+	}()
+	identity, err := protectedIdentity(store)
+	if err != nil {
+		return -1, err
+	}
+	// Exclusive fresh creation refuses an unrecorded prior authority directory.
+	if err := unix.Mkdirat(metadata, protectedSnapshotLockDirectory, 0700); err != nil {
+		return -1, managedVMResourceAtomicError("create exclusive snapshot lock authority", err)
+	}
+	authority, err := openProtectedDirectory(ctx, metadata, protectedSnapshotLockDirectory, false, true)
+	if err != nil {
+		return -1, err
+	}
+	locks, err := sealFreshProtectedStoreDirectories(ctx, cache.cacheFD, store, metadata, authority, syncDirectory)
+	if err := errors.Join(err, unix.Close(authority)); err != nil {
+		return -1, err
+	}
+	anchor := protectedBackingAnchor{
+		Version: protectedStoreLayoutVersion, Owner: cache.ownerUID, OwnerGID: cache.ownerGID,
+		Cache: protectedCacheIdentity(cache.identity), Locator: protectedLocator(cache), Store: identity,
+		SnapshotLocks: locks,
+	}
+	if err := writeProtectedRecord(ctx, metadata, "store.json", anchor); err != nil {
+		return -1, err
+	}
+	return store, nil
+}
+
+func sealFreshProtectedStoreDirectories(ctx context.Context, cache, store, metadata, authority int,
+	syncDirectory func(context.Context, int) error,
+) (protectedBackingIdentity, error) {
+	locks, err := protectedIdentity(authority)
+	if err != nil {
+		return protectedBackingIdentity{}, err
+	}
+	// Both directory entries must be durable before store.json can become visible.
+	for _, fd := range []int{store, cache, authority, metadata} {
+		if err := syncDirectory(ctx, fd); err != nil {
+			return protectedBackingIdentity{}, managedVMResourceAtomicError("seal fresh protected store layout", err)
+		}
+	}
+	return locks, nil
 }
 
 func (lease *protectedBackingLease) admitDisk(ctx context.Context) error {
