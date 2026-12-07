@@ -3,6 +3,7 @@ package jailer
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -249,6 +250,8 @@ type protectedInitialVolumeFixture struct {
 	receipt initialVolumeRemovalReceipt
 }
 
+const protectedInitialVolumeBytes = "original managed raw volume bytes"
+
 func newProtectedInitialVolumeFixture(t *testing.T, protected bool) *protectedInitialVolumeFixture {
 	return newProtectedInitialVolumeFixtureOnFilesystem(t, protected, false)
 }
@@ -265,7 +268,7 @@ func newProtectedInitialVolumeFixtureOnFilesystem(
 	require.NoError(t, os.Mkdir(directory, 0700))
 	require.NoError(t, os.Chown(directory, 1000, 1000))
 	rawPath := filepath.Join(directory, input.ID+".raw")
-	require.NoError(t, os.WriteFile(rawPath, []byte("original managed raw volume bytes"), 0600))
+	require.NoError(t, os.WriteFile(rawPath, []byte(protectedInitialVolumeBytes), 0600))
 	require.NoError(t, os.Chown(rawPath, 1000, 1000))
 	var raw, parent unix.Stat_t
 	var rawMount, parentMount unix.Statx_t
@@ -281,6 +284,11 @@ func newProtectedInitialVolumeFixtureOnFilesystem(
 	if protected {
 		input.Source = protectedBackingIdentity{Device: uint64(raw.Dev), Inode: raw.Ino, Size: raw.Size}
 		input.SourceCTimeSec, input.SourceCTimeNsec = raw.Ctim.Sec, raw.Ctim.Nsec
+		// The fixture has one nonzero block at offset zero.
+		var sizeAndOffset [16]byte
+		binary.BigEndian.PutUint64(sizeAndOffset[:8], uint64(len(protectedInitialVolumeBytes)))
+		digest := sha256.Sum256(append(sizeAndOffset[:], protectedInitialVolumeBytes...))
+		receipt.SourceDigest = hex.EncodeToString(digest[:])
 	} else {
 		input.Phase, input.Directory = "absent", protectedBackingIdentity{}
 		data := filepath.Join(f.cachePath, protectedBackingDirectory, protectedBackingVolume)
@@ -546,6 +554,81 @@ func TestProtectedBranchVolumeRemovalRecordedInterruptionRecovery(t *testing.T) 
 			require.NoError(t, retireProtectedCache(t.Context(), f.cache.cache, f.cache.anchor, f.cache.owner))
 		})
 	}
+}
+
+func TestProtectedBranchVolumeRemovalRetainsChangedImportedBytes(t *testing.T) {
+	for _, phase := range []string{"prepared", "captured"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newProtectedInitialVolumeFixture(t, true)
+			writer, err := os.OpenFile(f.rawPath, os.O_WRONLY, 0)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, writer.Close()) })
+			require.NoError(t, f.storage.backing.BeginInitialVolumeRemoval(t.Context()))
+			quarantine, err := f.storage.backing.openInitialVolumeQuarantine(t.Context(), f.cache.cache, f.branch(t))
+			require.NoError(t, err)
+			progress := f.storage.backing.record.InitialRemoval
+			progress.Receipt, progress.Phase = &f.receipt, "prepared"
+			f.cache.writeObject(t, protectedBackingVolume, f.storage.backing.record)
+
+			source := openProtectedBranchTestFD(t, filepath.Dir(f.rawPath))
+			require.NoError(t, unix.Renameat2(source, f.input.ID+".raw", quarantine, "data.raw", unix.RENAME_NOREPLACE))
+			require.NoError(t, unix.Close(source))
+			if phase == "captured" {
+				progress.Phase = phase
+				f.cache.writeObject(t, protectedBackingVolume, f.storage.backing.record)
+			}
+			quarantinedPath := filepath.Join(
+				f.cache.cachePath, protectedBackingDirectory, "volume-removals", f.input.ID, "data.raw",
+			)
+			_, err = writer.WriteAt([]byte("O"), 0)
+			require.NoError(t, err)
+
+			before := f.read(t)
+			for range 2 {
+				f.storage.backing.record = f.read(t)
+				err := f.storage.removeInitialRawFromStore(t.Context(), f.input.ID, f.branch(t))
+				require.ErrorContains(t, err, "quarantined volume bytes changed")
+				got, err := os.ReadFile(quarantinedPath)
+				require.NoError(t, err)
+				assert.Equal(t, "O"+protectedInitialVolumeBytes[1:], string(got))
+				assert.Equal(t, before, f.read(t))
+			}
+		})
+	}
+}
+
+func TestInitialVolumeSourceDigestMatchesAcrossSparseAllocation(t *testing.T) {
+	root := t.TempDir()
+	sparse, err := os.Create(filepath.Join(root, "sparse.raw"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sparse.Close()) })
+	dense, err := os.Create(filepath.Join(root, "dense.raw"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dense.Close()) })
+
+	contents := make([]byte, (3<<20)+11)
+	contents[5], contents[len(contents)-1] = 'a', 'z'
+	require.NoError(t, sparse.Truncate(int64(len(contents))))
+	_, err = sparse.WriteAt([]byte{'a'}, 5)
+	require.NoError(t, err)
+	_, err = sparse.WriteAt([]byte{'z'}, int64(len(contents)-1))
+	require.NoError(t, err)
+	_, err = dense.Write(contents)
+	require.NoError(t, err)
+
+	digest := func(file *os.File) string {
+		fd, deps := int(file.Fd()), realManagedFirecrackerConfigDeps()
+		stat, err := stableManagedVMConfigStat(t.Context(), deps, fd)
+		require.NoError(t, err)
+		got, err := digestInitialVolumeSource(t.Context(), deps, fd, stat)
+		require.NoError(t, err)
+		return got
+	}
+	want := digest(dense)
+	require.Equal(t, want, digest(sparse))
+	_, err = sparse.WriteAt([]byte{'b'}, 1<<20)
+	require.NoError(t, err)
+	require.NotEqual(t, want, digest(sparse))
 }
 
 func TestProtectedBranchOldOrMissingAuthorityRefusesBeforeRetirement(t *testing.T) {
