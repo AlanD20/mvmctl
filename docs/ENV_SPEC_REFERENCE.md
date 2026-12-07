@@ -698,6 +698,7 @@ copy:
 ### Explicit removals (`removes`)
 
 The `removes` field requests removal after the whole pipeline succeeds. It does not free resources between steps.
+Selected resources are removed in reverse dependency order, including dependencies through retained steps.
 Kernels are always retained by environments: a kernel reference in `removes` is rejected before effects. Manage
 kernel retirement separately through the kernel CLI. For example, this fragment captures a builder image before
 requesting removal of the builder VM:

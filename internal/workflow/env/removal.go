@@ -49,6 +49,37 @@ func validateExplicitRemovalDependencies(
 	return nil
 }
 
+// removalDependencies projects the saved DAG onto the selected resources.
+// Retained steps still order cleanup when they connect two selected resources.
+func removalDependencies(resources []model.AppliedResource, targets map[string]bool) map[string][]string {
+	saved := make(map[string][]string, len(resources))
+	for _, resource := range resources {
+		saved[resource.Name] = resource.Dependencies
+	}
+	selected := make(map[string][]string, len(targets))
+	for _, resource := range resources {
+		if !targets[resource.Name] {
+			continue
+		}
+		seen := make(map[string]bool)
+		pending := slices.Clone(resource.Dependencies)
+		for i := 0; i < len(pending); i++ {
+			name := pending[i]
+			deps, exists := saved[name]
+			if !exists || seen[name] {
+				continue
+			}
+			seen[name] = true
+			if targets[name] {
+				selected[resource.Name] = append(selected[resource.Name], name)
+				continue
+			}
+			pending = append(pending, deps...)
+		}
+	}
+	return selected
+}
+
 // assetRemovalStep implements explicit removes for assets normally retained by Destroy.
 type assetRemovalStep struct {
 	workflow.Step

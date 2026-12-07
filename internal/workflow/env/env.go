@@ -213,8 +213,8 @@ func Apply(
 		if err := validateExplicitRemovalDependencies(resources, steps, targets); err != nil {
 			return err
 		}
+		dependencies := removalDependencies(resources, targets)
 		var removalSteps []workflow.Step
-		names := map[string]bool{}
 		for _, res := range resources {
 			if !targets[res.Name] {
 				continue
@@ -223,7 +223,13 @@ func Apply(
 			if !ok {
 				return fmt.Errorf("unknown removal type %q", res.Type)
 			}
-			step, err := factory.FromState(res.Type, BareStepName(res.Name, res.Type), res.State, res.Dependencies, op)
+			step, err := factory.FromState(
+				res.Type,
+				BareStepName(res.Name, res.Type),
+				res.State,
+				dependencies[res.Name],
+				op,
+			)
 			if err != nil {
 				return err
 			}
@@ -231,9 +237,8 @@ func Apply(
 				step = &assetRemovalStep{Step: step, op: op}
 			}
 			removalSteps = append(removalSteps, step)
-			names[res.Name] = true
 		}
-		cleanup, err := workflow.NewDestroyPipeline(removalSteps, names)
+		cleanup, err := workflow.NewPipeline(removalSteps)
 		if err != nil {
 			return err
 		}
