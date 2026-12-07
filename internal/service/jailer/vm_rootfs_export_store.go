@@ -17,6 +17,10 @@ import (
 // device/inode anchors reject replacement rather than forbidding /var mounts.
 const vmRootfsExportDirectoryResolveFlags = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
 
+// The staging name shares the final directory's filesystem and can only be
+// created under the never-unlinked ImageID lock.
+const vmRootfsExportStagingSuffix = ".allocating"
+
 type vmRootfsExportNode struct {
 	Device uint64 `json:"device"`
 	Inode  uint64 `json:"inode"`
@@ -158,6 +162,10 @@ func (entry *vmRootfsExportStoreEntry) validateRecord(record vmRootfsExportCopyR
 	}
 	switch record.Phase {
 	case "allocating", "allocated", "publishing", "ready", "releasing", "released":
+	case "staging":
+		if record.File.Inode != 0 || (record.Directory.Inode != 0 && record.Marker.Inode == 0) {
+			return instanceValidationError("VM export staging record has inconsistent identities")
+		}
 	default:
 		return instanceValidationError("VM export copy record phase is invalid")
 	}
@@ -208,6 +216,26 @@ func exportNode(fd int) (vmRootfsExportNode, error) {
 		return vmRootfsExportNode{}, err
 	}
 	return vmRootfsExportNode{Device: uint64(stat.Dev), Inode: stat.Ino}, nil
+}
+
+func (entry *vmRootfsExportStoreEntry) openStagingDirectory(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	fd, err := unix.Openat2(entry.uidDirectory, entry.imageID+vmRootfsExportStagingSuffix, &unix.OpenHow{
+		Flags: instanceDirectoryFlags, Resolve: managedVMResourceResolveFlags,
+	})
+	if err != nil {
+		return -1, err
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil || stat.Uid != 0 || stat.Gid != 0 || stat.Mode&^0700 != unix.S_IFDIR {
+		return -1, errors.Join(
+			instanceAtomicError("VM export staging directory is not root private", err),
+			unix.Close(fd),
+		)
+	}
+	return fd, nil
 }
 
 func openVMRootfsExportDataDirectory(ctx context.Context, parent int, name string, create bool) (int, error) {

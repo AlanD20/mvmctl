@@ -9,7 +9,7 @@ import (
 	"mvmctl/pkg/errs"
 )
 
-// Release removes only this caller's root-recorded independent output. It never
+// Release retires this caller's root-recorded copy or allocation. It never
 // needs a live source or changes a pending original-state recovery decision.
 func (server *VMRootfsExportServer) Release(
 	ctx context.Context,
@@ -99,6 +99,14 @@ func (entry *vmRootfsExportStoreEntry) releaseData(ctx context.Context) error {
 			return err
 		}
 	}
+	if entry.record != nil && entry.record.Phase == "staging" {
+		if err := unix.Fsync(entry.metadata); err != nil {
+			return err
+		}
+	}
+	if err := entry.releaseStagingDirectory(ctx); err != nil {
+		return err
+	}
 	var named unix.Stat_t
 	err := unix.Fstatat(entry.uidDirectory, entry.imageID, &named, unix.AT_SYMLINK_NOFOLLOW)
 	if entry.record == nil {
@@ -114,9 +122,13 @@ func (entry *vmRootfsExportStoreEntry) releaseData(ctx context.Context) error {
 		}
 		return instanceAtomicError("retired VM export data reappeared; retained for inspection", err)
 	}
-	entry.record.Phase = "releasing"
-	if err := entry.writeRecord(ctx); err != nil {
-		return err
+	// Keep staging authority until the parent is synced. A crash can restore
+	// an already-unlinked staging name before that sync has completed.
+	if entry.record.Phase != "staging" {
+		entry.record.Phase = "releasing"
+		if err := entry.writeRecord(ctx); err != nil {
+			return err
+		}
 	}
 	if errors.Is(err, unix.ENOENT) {
 		// The prior attempt may have removed the directory before parent sync.
@@ -132,8 +144,7 @@ func (entry *vmRootfsExportStoreEntry) releaseData(ctx context.Context) error {
 	if named.Uid != 0 || named.Gid != 0 || named.Mode&unix.S_IFMT != unix.S_IFDIR || named.Mode&07022 != 0 {
 		return instanceValidationError("VM export release directory is not root controlled")
 	}
-	// CRITICAL: A name or empty root-owned directory cannot replace the
-	// durable identity checkpoint, including the crash-before-identity window.
+	// Final names always require the exact durable directory receipt.
 	if entry.record.Directory.Inode == 0 ||
 		uint64(named.Dev) != entry.record.Directory.Device || named.Ino != entry.record.Directory.Inode {
 		return instanceValidationError("VM export release directory identity changed")
@@ -179,14 +190,49 @@ func (entry *vmRootfsExportStoreEntry) releaseData(ctx context.Context) error {
 	return entry.writeRecord(ctx)
 }
 
-// Called only after releaseData has durably retired the bytes. Keep hints from an
-// interrupted allocation whose full set of exact identities was never recorded.
+// A pre-receipt staging slot is reserved by the durable staging record, the
+// pinned root-write-only parent and the ImageID lock. Only its empty directory
+// is eligible for retirement. Anything at the final name requires a receipt.
+func (entry *vmRootfsExportStoreEntry) releaseStagingDirectory(ctx context.Context) (returnErr error) {
+	stage := entry.imageID + vmRootfsExportStagingSuffix
+	var staged, final unix.Stat_t
+	err := unix.Fstatat(entry.uidDirectory, stage, &staged, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if entry.record == nil || entry.record.Phase != "staging" || entry.record.Marker.Inode == 0 {
+		return instanceValidationError("VM export staging directory has no allocation authority")
+	}
+	err = unix.Fstatat(entry.uidDirectory, entry.imageID, &final, unix.AT_SYMLINK_NOFOLLOW)
+	if !errors.Is(err, unix.ENOENT) {
+		return instanceAtomicError("VM export allocation staging and final names conflict", err)
+	}
+	fd, err := entry.openStagingDirectory(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
+	identity, err := exportNode(fd)
+	if err != nil || identity != (vmRootfsExportNode{Device: uint64(staged.Dev), Inode: staged.Ino}) {
+		return instanceAtomicError("VM export staging directory was replaced", err)
+	}
+	if entry.record.Directory.Inode != 0 && identity != entry.record.Directory {
+		return instanceValidationError("VM export staging directory differs from recorded identity")
+	}
+	// AT_REMOVEDIR rejects unexpected contents without opening or deleting any leaf.
+	return unix.Unlinkat(entry.uidDirectory, stage, unix.AT_REMOVEDIR)
+}
+
+// Called only after releaseData has durably retired the copy or allocation.
 func (entry *vmRootfsExportStoreEntry) retirePresenceMarker(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	record := entry.record
-	if entry.uidDirectory < 0 || record.Directory.Inode == 0 || record.File.Inode == 0 || record.Marker.Inode == 0 {
+	if entry.uidDirectory < 0 || record.Marker.Inode == 0 {
 		return nil
 	}
 	name := entry.imageID + ".copy"

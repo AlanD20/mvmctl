@@ -47,6 +47,18 @@ func prepareVMRootfsExportOutput(
 	if err := unix.Flock(entry.dataRoot, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return nil, instanceLockContextError("VM export data", err)
 	}
+	// Under the ImageID lock, reserve only two proven-empty names in the
+	// caller's root-write-only namespace. An older or unexplained object stays untouched.
+	stage := entry.imageID + vmRootfsExportStagingSuffix
+	for _, name := range []string{entry.imageID, stage} {
+		var stat unix.Stat_t
+		if err := unix.Fstatat(entry.uidDirectory, name, &stat, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(
+			err,
+			unix.ENOENT,
+		) {
+			return nil, instanceAtomicError("VM export allocation name is not absent", err)
+		}
+	}
 	root, err := exportNode(entry.dataRoot)
 	if err != nil {
 		return nil, err
@@ -58,7 +70,7 @@ func prepareVMRootfsExportOutput(
 	entry.record = &vmRootfsExportCopyRecord{
 		Schema:       1,
 		Source:       progress,
-		Phase:        "allocating",
+		Phase:        "staging",
 		DataRoot:     root,
 		UIDDirectory: uid,
 	}
@@ -69,13 +81,10 @@ func prepareVMRootfsExportOutput(
 	if err := entry.createPresenceMarker(ctx); err != nil {
 		return nil, err
 	}
-	if err := unix.Mkdirat(entry.uidDirectory, progress.ImageID, 0700); err != nil {
+	if err := unix.Mkdirat(entry.uidDirectory, stage, 0700); err != nil {
 		return nil, err
 	}
-	if err := unix.Fsync(entry.uidDirectory); err != nil {
-		return nil, err
-	}
-	entry.directory, err = openVMRootfsExportDataDirectory(ctx, entry.uidDirectory, progress.ImageID, false)
+	entry.directory, err = entry.openStagingDirectory(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -83,9 +92,18 @@ func prepareVMRootfsExportOutput(
 	if err != nil {
 		return nil, err
 	}
-	// CRITICAL: A receiver dying before this checkpoint leaves an unknown
-	// directory, never inferred deletion authority for a later receiver.
+	// Seal the empty staging entry and its receipt before the final name can appear.
+	if err := errors.Join(unix.Fsync(entry.directory), unix.Fsync(entry.uidDirectory)); err != nil {
+		return nil, err
+	}
 	if err := entry.writeRecord(ctx); err != nil {
+		return nil, err
+	}
+	err = unix.Renameat2(entry.uidDirectory, stage, entry.uidDirectory, entry.imageID, unix.RENAME_NOREPLACE)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Fsync(entry.uidDirectory); err != nil {
 		return nil, err
 	}
 	output.fd, err = unix.Openat(entry.directory, ".", unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC, 0600)
