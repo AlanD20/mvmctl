@@ -5,12 +5,15 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"mvmctl/internal/lib/authorityfs"
 	"mvmctl/internal/lib/privilegedwire"
+	"mvmctl/pkg/errs"
 )
 
 func TestRuntimeOwnerInventoryLargeInactiveSet(t *testing.T) {
@@ -102,6 +105,54 @@ func TestRuntimeOwnerInventoryRunningPages(t *testing.T) {
 	page, err = observe(t.Context(), next)
 	require.ErrorContains(t, err, "open runtime status pidfd")
 	assert.Nil(t, page.VMIDs)
+}
+
+func TestRuntimeOwnerInventoryRejectsPublicationWhileWaiting(t *testing.T) {
+	t.Parallel()
+	f := newRuntimeStatusFixture(t, runtimeStatusCleanedRecord())
+	caller := testInstanceCaller()
+	held, err := f.authority.lockObservedInstance(t.Context(), caller, testVMID)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, held.Release(context.WithoutCancel(t.Context()))) })
+	key, err := authorityfs.NewVMKey(testVMID)
+	require.NoError(t, err)
+	waitObserved := f.tree.vmWaitObserved(t, caller.uid, key)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	type observation struct {
+		page RuntimeOwnerInventoryResult
+		err  error
+	}
+	observed := make(chan observation, 1)
+	go func() {
+		server := &RuntimeOwnerInventoryServer{authority: f.authority}
+		page, err := server.observeWithDeps(ctx, RuntimeStatusCaller{UID: caller.uid, GID: caller.gid},
+			RuntimeOwnerInventoryRequest{}, f.recovery, f.identity)
+		observed <- observation{page: page, err: err}
+	}()
+	select {
+	case <-waitObserved:
+	case <-ctx.Done():
+		t.Fatal("inventory never reached the contended VM lock")
+	}
+
+	publisher, err := f.tree.openJailer(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, publisher.Release(context.WithoutCancel(t.Context()))) })
+	index, err := publisher.acquireIndex(ctx)
+	require.NoError(t, err, "inventory must not retain the index while waiting")
+	t.Cleanup(func() { assert.NoError(t, index.Release(context.WithoutCancel(t.Context()))) })
+	published := testLaunchingInstanceRecord()
+	published.vmID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	f.writeRecord(t, published)
+	require.NoError(t, index.Release(ctx))
+	require.NoError(t, held.Release(ctx))
+
+	got := <-observed
+	require.ErrorContains(t, got.err, "VM inventory changed")
+	assert.Equal(t, errs.ClassRetryable, errs.AsDomainError(got.err).Class)
+	assert.Empty(t, got.page.Digest)
+	assert.Nil(t, got.page.VMIDs)
 }
 
 func TestRuntimeOwnerInventoryClientDiscardsPartialResults(t *testing.T) {

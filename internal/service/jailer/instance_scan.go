@@ -2,7 +2,6 @@ package jailer
 
 import (
 	"context"
-	"errors"
 	"sort"
 	"strings"
 )
@@ -12,8 +11,8 @@ type instanceLocation struct {
 	stateFD int
 }
 
-// findRuntimeStatusOwners resolves the requested global claims in one owner-directory scan. The caller holds the
-// index lock until all per-VM observations finish; the returned owners are never process or cleanup authority.
+// findRuntimeStatusOwners resolves the requested global claims in one owner-directory scan under the index lock.
+// A published claim persists through terminal retirement. Its result binds an owner, without admitting any generation.
 func (roots *instanceAuthorityRoots) findRuntimeStatusOwners(
 	ctx context.Context,
 	vmIDs []string,
@@ -157,6 +156,8 @@ func (roots *instanceAuthorityRoots) openAuthorityForLocation(
 	}, nil
 }
 
+// CALLER MUST HOLD: the selected release slot and global instance index. The slot excludes new references to this
+// release, while the index protects the ownership census against new instance names.
 func (roots *instanceAuthorityRoots) releaseIsReferenced(
 	ctx context.Context,
 	release releaseIdentity,
@@ -235,45 +236,21 @@ func (roots *instanceAuthorityRoots) releaseReferencedByOwner(
 			return false, instanceAtomicError("duplicate global VM authority claim", nil)
 		}
 		seenVMs[vmID] = struct{}{}
-		authority, err := roots.authority.openUID(ctx, uid)
+		// With the release slot held, no launch can add a reference to this release. The record is atomically
+		// replaced, and its only transition that clears the release claim is permanent terminal retirement.
+		// Seal that publication before treating a visible terminal record as proof of absence.
+		directories := &instanceUIDDirectories{deps: roots.deps, policy: roots.policy, uid: uid, stateFD: stateFD}
+		record, found, err := directories.readRecord(ctx, vmID)
 		if err != nil {
 			return false, err
 		}
-		directories := &instanceUIDDirectories{
-			deps: roots.deps, policy: roots.policy, uid: uid, stateFD: stateFD, authority: authority,
-		}
-		vmLock, err := directories.acquireVMLock(ctx, vmID)
-		if err != nil {
-			return false, appendInstanceOperationError(
-				err,
-				"close rejected VM authority directory",
-				authority.Release(context.WithoutCancel(ctx)),
-			)
-		}
-		record, found, readErr := directories.readRecord(ctx, vmID)
-		if sealRetirements && readErr == nil && found && record.retirement == instanceRetirementComplete {
-			// A terminal rename is visible even if the writer's directory sync failed.
-			if err := roots.deps.fsync(ctx, stateFD); err != nil {
-				readErr = instanceAtomicError("seal completed VM retirement", err)
-			}
-		}
-		releaseErr := vmLock.Release(context.WithoutCancel(ctx))
-		closeErr := authority.Release(context.WithoutCancel(ctx))
-		if readErr != nil {
-			return false, appendInstanceOperationError(
-				appendInstanceOperationError(readErr, "release scanned VM lock", releaseErr),
-				"close scanned VM authority directory",
-				closeErr,
-			)
-		}
-		if releaseErr != nil || closeErr != nil {
-			return false, instanceAtomicError(
-				"release scanned instance authority resources",
-				errors.Join(releaseErr, closeErr),
-			)
-		}
 		if !found {
-			return false, instanceAtomicError("instance authority record disappeared while locked", nil)
+			return false, instanceAtomicError("instance authority record disappeared during release scan", nil)
+		}
+		if sealRetirements && record.retirement == instanceRetirementComplete {
+			if err := roots.deps.fsync(ctx, stateFD); err != nil {
+				return false, instanceAtomicError("seal completed VM retirement", err)
+			}
 		}
 		if record.releaseIdentity() == release {
 			return true, nil

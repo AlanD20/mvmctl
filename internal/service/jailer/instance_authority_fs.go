@@ -21,7 +21,7 @@ type instanceJailerAuthority interface {
 }
 
 type instanceJailerUID interface {
-	acquireVM(context.Context, authorityfs.VMKey) (instanceVMAuthority, error)
+	acquireVM(context.Context, authorityfs.VMKey, bool) (instanceVMAuthority, error)
 	Release(context.Context) error
 }
 
@@ -177,15 +177,25 @@ func (authority *systemJailerAuthority) Release(ctx context.Context) error {
 func (uid *systemJailerUID) acquireVM(
 	ctx context.Context,
 	key authorityfs.VMKey,
+	wait bool,
 ) (instanceVMAuthority, error) {
 	uid.mu.Lock()
 	defer uid.mu.Unlock()
 	if uid.released || uid.value == nil {
 		return nil, instanceLockError("acquire VM lock", errors.New("Jailer UID authority is released"))
 	}
-	value, err := uid.value.AcquireVM(ctx, key)
+	var value *authorityfs.JailerVM
+	var err error
+	if wait {
+		value, err = uid.value.AcquireVM(ctx, key)
+	} else {
+		value, err = uid.value.TryAcquireVM(ctx, key)
+	}
 	if err != nil {
 		return nil, mapAuthorityFSLockError("VM", err)
+	}
+	if value == nil {
+		return nil, nil
 	}
 	return &systemVMAuthority{value: value}, nil
 }

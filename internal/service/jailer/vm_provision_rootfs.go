@@ -58,41 +58,14 @@ func AcquireVMProvisionRootfs(
 	if err != nil {
 		return nil, err
 	}
-	lease.indexLock, err = lease.roots.acquireIndexLock(ctx)
+	candidate := &instanceAdmission{vmID: vmID}
+	lease.indexLock, err = lease.roots.lockInstanceAdmissions(ctx, caller, candidate)
 	if err != nil {
 		return nil, err
 	}
-	location, err := lease.roots.findInstance(ctx, vmID)
-	if err != nil {
-		return nil, err
-	}
-	if location != nil && location.uid != uid {
-		return nil, appendInstanceOperationError(unauthorizedInstanceError(vmID), "close foreign instance directory",
-			lease.roots.deps.close(context.WithoutCancel(ctx), location.stateFD))
-	}
-	if location == nil {
-		lease.directories, err = lease.roots.openUIDDirectories(ctx, uid)
-	} else {
-		lease.directories, err = lease.roots.openAuthorityForLocation(ctx, location)
-	}
-	if err != nil {
-		return nil, err
-	}
-	lease.vmLock, err = lease.directories.acquireVMLock(ctx, vmID)
-	if err != nil {
-		return nil, err
-	}
-	record, found, err := lease.directories.readRecord(ctx, vmID)
-	if err != nil {
-		return nil, err
-	}
-	if location != nil && !found {
-		return nil, instanceAtomicError("provisioning instance record disappeared", nil)
-	}
-	if found {
-		if err := authorizeInstanceRecord(caller, record); err != nil {
-			return nil, err
-		}
+	lease.directories, lease.vmLock = candidate.directories, candidate.vmLock
+	if candidate.found {
+		record := candidate.record
 		if err := record.requireNotRetiring(); err != nil {
 			return nil, err
 		}

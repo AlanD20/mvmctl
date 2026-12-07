@@ -19,8 +19,8 @@ func NewRuntimeOwnerInventoryServer() *RuntimeOwnerInventoryServer {
 	return &RuntimeOwnerInventoryServer{authority: newInstanceAuthority()}
 }
 
-// Observe holds the root index across a complete owner-scoped scan for each page. The running ID digest
-// detects a changed projection between pages. Per-VM status observations are live even while the index is held.
+// Observe validates the complete owner census before and after the live per-VM observations on each page.
+// The running ID digest detects a changed projection between pages.
 func (server *RuntimeOwnerInventoryServer) Observe(
 	ctx context.Context,
 	caller RuntimeStatusCaller,
@@ -85,8 +85,10 @@ func (server *RuntimeOwnerInventoryServer) observeWithDeps(
 		return result, err
 	}
 	defer func() {
-		returnErr = appendInstanceOperationError(returnErr, "release runtime inventory index",
-			index.Release(context.WithoutCancel(ctx)))
+		if index != nil {
+			returnErr = appendInstanceOperationError(returnErr, "release runtime inventory index",
+				index.Release(context.WithoutCancel(ctx)))
+		}
 	}()
 	roots, found, err := openRuntimeStatusState(ctx, authority.deps, authority.policy, tree)
 	if err != nil {
@@ -127,31 +129,23 @@ func (server *RuntimeOwnerInventoryServer) observeWithDeps(
 		returnErr = appendInstanceOperationError(returnErr, "release runtime inventory owner",
 			directories.Release(context.WithoutCancel(ctx)))
 	}()
-	names, err := roots.deps.readDirNames(ctx, directories.stateFD)
+	ids, err := runtimeOwnerInventoryIDs(ctx, directories)
 	if err != nil {
-		return result, instanceAtomicError("enumerate runtime owner inventory records", err)
+		return result, err
 	}
-	sort.Strings(names)
-	ids := make([]string, 0, len(names))
-	for _, name := range names {
-		if isInstanceTempName(name) {
-			continue
-		}
-		id, valid := strings.CutSuffix(name, ".json")
-		if !valid || !vmIDPattern.MatchString(id) {
-			return result, instanceAtomicError("unexpected runtime owner inventory entry", nil)
-		}
-		ids = append(ids, id)
+	if len(ids) == 0 {
+		return newRuntimeOwnerInventoryPage(request, ids)
 	}
-	owners, err := roots.findRuntimeStatusOwners(ctx, ids)
+	if err := roots.requireRuntimeOwnerClaims(ctx, caller.UID, ids); err != nil {
+		return result, err
+	}
+	err = index.Release(context.WithoutCancel(ctx))
+	index = nil
 	if err != nil {
 		return result, err
 	}
 	running := make([]string, 0)
 	for _, id := range ids {
-		if owner, exists := owners[id]; !exists || owner != caller.UID {
-			return result, instanceAtomicError("runtime inventory ownership changed while locked", nil)
-		}
 		if err := ctx.Err(); err != nil {
 			return result, runtimeStatusUnavailableError(id, "runtime owner inventory context ended", err)
 		}
@@ -167,7 +161,54 @@ func (server *RuntimeOwnerInventoryServer) observeWithDeps(
 			return result, runtimeStatusUnavailableError(id, "runtime owner inventory observation is unavailable", nil)
 		}
 	}
+	index, err = tree.acquireIndex(ctx)
+	if err != nil {
+		return result, err
+	}
+	currentIDs, err := runtimeOwnerInventoryIDs(ctx, directories)
+	if err != nil {
+		return result, err
+	}
+	if !slices.Equal(ids, currentIDs) {
+		return result, runtimeCensusChangedError("", "VM inventory changed during runtime owner observation; retry")
+	}
+	if err := roots.requireRuntimeOwnerClaims(ctx, caller.UID, currentIDs); err != nil {
+		return result, err
+	}
 	return newRuntimeOwnerInventoryPage(request, running)
+}
+
+func runtimeOwnerInventoryIDs(ctx context.Context, directories *instanceUIDDirectories) ([]string, error) {
+	names, err := directories.deps.readDirNames(ctx, directories.stateFD)
+	if err != nil {
+		return nil, instanceAtomicError("enumerate runtime owner inventory records", err)
+	}
+	sort.Strings(names)
+	ids := make([]string, 0, len(names))
+	for _, name := range names {
+		if isInstanceTempName(name) {
+			continue
+		}
+		id, valid := strings.CutSuffix(name, ".json")
+		if !valid || !vmIDPattern.MatchString(id) {
+			return nil, instanceAtomicError("unexpected runtime owner inventory entry", nil)
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func (roots *instanceAuthorityRoots) requireRuntimeOwnerClaims(ctx context.Context, uid uint32, ids []string) error {
+	owners, err := roots.findRuntimeStatusOwners(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if owner, exists := owners[id]; !exists || owner != uid {
+			return instanceAtomicError("runtime inventory ownership changed while locked", nil)
+		}
+	}
+	return nil
 }
 
 func newRuntimeOwnerInventoryPage(

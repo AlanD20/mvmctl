@@ -496,9 +496,10 @@ Root status observation has four closed outcomes: `running`, `stopped`, `crashed
 record or boot mismatch is stopped; a same-boot missing/dead/mismatched active process is crashed; incomplete authority
 is unavailable and fails the complete read. Interrupted `launching` records are reconciled by boot/PID/start/final-copy
 identity: only the exact same task may be promoted or pidfd-terminated, and ambiguous state is neither killed nor
-deleted. Reconciliation and public projection remain target behavior. The private batch observer now accepts up to
-1,000 canonical unique VM IDs, scans ownership once under the index lock, and retains at most one VM lock and process
-set at a time. It compares the recorded active credentials, mount namespace, root, executable metadata, and derived
+deleted. The private batch observer accepts up to 1,000 canonical unique VM IDs and scans ownership under the global
+index. It releases the index before waiting for individual VMs, retaining at most one VM lock and process set at a
+time. Mixed batches recheck absent IDs after observation. Owner inventory validates its full census before and after
+the per-VM reads. The observer compares the recorded active credentials, mount namespace, root, executable metadata, and derived
 cgroup path through pidfd-bound observations without rehashing executables. Network namespace identity must remain
 stable between its two observations, but is not checked against persisted topology authority: schema 7 stores no
 network namespace identity. Same-boot `launching` or `cleaning` records are unavailable; the observer never signals,
@@ -924,10 +925,10 @@ evidence.
 Each reservation fixes its relay-stop deadline at creation plus `vmexecwire.MaxExecutionDuration`; setup and suspend
 consume that `CLOCK_BOOTTIME` budget. Its record expires only after a separate four-second terminal/cleanup grace.
 
-The active VM-exec pair authority is implemented and production-composed behind that same sidecar. It opens the
-instance authority once, takes the
-global index once, requires two distinct same-owner `active` records, opens each VM authority separately, and acquires
-the two VM locks in canonical lexical ID order. After releasing the index, it retains the shared roots separately from
+The active VM-exec pair authority is implemented and production-composed behind that same sidecar. It admits two
+distinct same-owner `active` records and acquires their exact VM locks in lexical ID order. A busy VM causes admission
+to release the global index and any acquired VM locks, wait for the busy VM, and retry from ownership lookup.
+After releasing the index, it retains the shared roots separately from
 both active leases, reopens both recorded process sets into pidfds, and proves both complete active identities plus
 final pidfd locator/liveness. It then reserves root-global capacity and rechecks the host boot ID, both complete
 identities, and both final pidfd locator/liveness proofs before exposing an immutable owner/source/destination

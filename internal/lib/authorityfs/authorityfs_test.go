@@ -113,6 +113,34 @@ func TestLockWaitIsCancellableAndLockFilePersists(t *testing.T) {
 	assert.FileExists(t, path)
 }
 
+func TestJailerTryAcquireVMReturnsWhileExactLockIsBusy(t *testing.T) {
+	t.Parallel()
+	root := prepareTestRoot(t)
+	jailer, err := openJailerWithPolicy(t.Context(), realDependencies(), testPolicy(root))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, jailer.Release(context.Background())) })
+	uid, err := jailer.OpenUID(t.Context(), testUID)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, uid.Release(context.Background())) })
+	key, err := NewVMKey(testVMID)
+	require.NoError(t, err)
+	held, err := uid.AcquireVM(t.Context(), key)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, held.Release(context.Background())) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	busy, err := uid.TryAcquireVM(ctx, key)
+	require.NoError(t, err)
+	assert.Nil(t, busy)
+	require.NoError(t, held.Release(t.Context()))
+
+	available, err := uid.TryAcquireVM(t.Context(), key)
+	require.NoError(t, err)
+	require.NotNil(t, available)
+	require.NoError(t, available.Release(t.Context()))
+}
+
 func TestJailerRejectsUnsafeManagedTreeWithoutRepair(t *testing.T) {
 	t.Parallel()
 
