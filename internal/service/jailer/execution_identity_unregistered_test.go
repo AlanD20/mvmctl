@@ -1,6 +1,7 @@
 package jailer
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -8,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"mvmctl/pkg/errs"
 )
 
 func TestVMRemoveRetiresConfirmedExecutionAccountWithoutInstance(t *testing.T) {
@@ -70,4 +73,52 @@ func TestVMRemoveRetiresConfirmedExecutionAccountWithoutInstance(t *testing.T) {
 	require.Equal(t, want, got)
 	_, err = authority.lockOwnedInstance(ctx, caller, testVMID)
 	require.Error(t, err, "allocation retirement must not synthesize a VM instance")
+}
+
+func TestVMRemoveLeavesAmbiguousUnregisteredExecutionAccountUntouched(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() != 0 || os.Getegid() != 0 {
+		t.Skip("unregistered VM account retirement requires root authority")
+	}
+	ctx := t.Context()
+	authority, root := newTestInstanceAuthority(t)
+	createAccount := authority.deps.accounts.create
+	ambiguous := errors.New("account tool was interrupted after creating the account")
+	authority.deps.accounts.create = func(
+		ctx context.Context, record executionIdentityRecord, caller instanceCaller,
+	) (vmExecutionIdentity, error) {
+		identity, err := createAccount(ctx, record, caller)
+		return identity, errors.Join(err, ambiguous)
+	}
+	caller := testInstanceCaller()
+	locked, err := authority.lockOwnedInstanceMode(ctx, caller, testVMID, true, nil)
+	require.NoError(t, err)
+	execution, err := locked.vmLock.prepareExecutionIdentity(ctx, caller, testVMID)
+	require.ErrorIs(t, err, ambiguous)
+	require.Nil(t, execution)
+	require.NoError(t, locked.Release(ctx))
+
+	path := filepath.Join(root, "var/lib/mvmctl/execution-identities", testVMID+".json")
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var pending executionIdentityRecord
+	require.NoError(t, json.Unmarshal(before, &pending))
+	require.Equal(t, executionIdentityPending, pending.Phase)
+	require.Nil(t, pending.UID)
+	require.Nil(t, pending.GID)
+	accountPath := filepath.Join(root, "fixture-accounts", pending.Name+".json")
+	accountBefore, err := os.ReadFile(accountPath)
+	require.NoError(t, err)
+
+	server := &VMLifecycleServer{instances: authority}
+	_, err = server.Remove(ctx, caller.uid, caller.gid, VMRemoveRequest{VMID: testVMID})
+	domain := errs.AsDomainError(err)
+	require.NotNil(t, domain)
+	require.Equal(t, errs.CodeVMStateInvalid, domain.Code)
+	accountAfter, err := os.ReadFile(accountPath)
+	require.NoError(t, err)
+	require.Equal(t, accountBefore, accountAfter)
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 }
