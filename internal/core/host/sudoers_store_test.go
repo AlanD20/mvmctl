@@ -561,6 +561,66 @@ func TestSudoersPublisherReportsPostCommitDurabilityFailure(t *testing.T) {
 	assertSudoersFiles(t, f, expectedMarkerOnlySudoers)
 }
 
+func TestExactSudoersReplaySealsVisiblePolicyBeforeSuccess(t *testing.T) {
+	ctx := context.Background()
+	fixture := newSudoersFixture(t)
+	fixture.policy.requireExact = true
+	directoryFailure := errors.New("directory sync interrupted")
+	fileFailure := errors.New("file sync interrupted")
+	originalSync := fixture.deps.fsync
+	fixture.deps.fsync = func(ctx context.Context, fd int) error {
+		var stat unix.Stat_t
+		if err := unix.Fstat(fd, &stat); err != nil {
+			return err
+		}
+		if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
+			return directoryFailure
+		}
+		return originalSync(ctx, fd)
+	}
+	changed, err := fixture.publish(ctx)
+	require.ErrorIs(t, err, directoryFailure)
+	assert.True(t, changed)
+	before, content := snapshotSudoersObject(t, fixture.target)
+	assert.Equal(t, expectedMarkerOnlySudoers, string(content))
+
+	changed, err = fixture.publish(ctx)
+	require.ErrorIs(t, err, directoryFailure)
+	assert.False(t, changed)
+	assertSudoersObjectUnchanged(t, fixture.target, before, content)
+
+	fixture.deps.fsync = func(ctx context.Context, fd int) error {
+		var stat unix.Stat_t
+		if err := unix.Fstat(fd, &stat); err != nil {
+			return err
+		}
+		if stat.Ino == before.Ino && stat.Dev == before.Dev {
+			return fileFailure
+		}
+		return originalSync(ctx, fd)
+	}
+	changed, err = fixture.publish(ctx)
+	require.ErrorIs(t, err, fileFailure)
+	assert.False(t, changed)
+
+	fixture.deps.fsync = originalSync
+	changed, err = fixture.publish(ctx)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	assertSudoersObjectUnchanged(t, fixture.target, before, content)
+}
+
+func TestExactSudoersReplayPreservesChangedMarkerPolicy(t *testing.T) {
+	fixture := newSudoersFixture(t)
+	fixture.policy.requireExact = true
+	fixture.seed(t, previousMarkerOnlySudoers)
+	before, content := snapshotSudoersObject(t, fixture.target)
+	changed, err := fixture.publish(context.Background())
+	require.Error(t, err)
+	assert.False(t, changed)
+	assertSudoersObjectUnchanged(t, fixture.target, before, content)
+}
+
 func TestSudoersPublisherCancellationCleansWithBoundedIndependentContext(t *testing.T) {
 	f := newSudoersFixture(t)
 	f.seed(t, previousMarkerOnlySudoers)

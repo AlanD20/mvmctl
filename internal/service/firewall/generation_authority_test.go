@@ -592,6 +592,12 @@ func (store *fakeGenerationAuthorityStore) read(
 	return store.record, store.evidence, store.found, store.readErr
 }
 
+func (*fakeGenerationAuthorityStore) sealGenerationRecord(
+	context.Context, generationRecord, generationRecordFileEvidence,
+) error {
+	return errors.New("unexpected firewall generation record seal")
+}
+
 func (store *fakeGenerationAuthorityStore) replace(
 	_ context.Context,
 	expected generationRecord,

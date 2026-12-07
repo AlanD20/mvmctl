@@ -3,24 +3,28 @@ package network
 import (
 	"context"
 	"errors"
+	"maps"
 
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/service/firewall"
+	"mvmctl/pkg/errs"
 )
 
 func (server *ManagedNetworkServer) removeManagedNetworkCascade(
 	ctx context.Context, tx *managedNetworkTransaction,
 ) (_ ManagedNetworkRemovalResult, returnErr error) {
-	if server.snapshots == nil {
-		return ManagedNetworkRemovalResult{}, networkAuthorityCorruptError(
-			"snapshot dependency census is unavailable",
-			nil,
-		)
-	}
+	attempted := false
+	defer func() {
+		if !attempted && returnErr != nil {
+			returnErr = managedNetworkRemovalUnattemptedError(returnErr)
+		}
+	}()
 	result := ManagedNetworkRemovalResult{NetworkID: string(tx.key.networkID), RetiredInventory: tx.found}
 	if !tx.found || tx.removed {
-		if err := tx.completeNetworkAbsence(ctx, true); err != nil {
+		attempted = true
+		result.AlreadyAbsent = true
+		if err := tx.completeNetworkAbsence(ctx); err != nil {
 			return ManagedNetworkRemovalResult{}, err
 		}
 		return result, tx.clearManagedNetworkRetirement(ctx)
@@ -41,18 +45,17 @@ func (server *ManagedNetworkServer) removeManagedNetworkCascade(
 	if tx.retirement != nil && *tx.retirement != plan {
 		return ManagedNetworkRemovalResult{}, networkAuthorityCorruptError("network removal inventory changed", nil)
 	}
-	bindings, err := tx.admitRemovalCascade(ctx, records)
-	if err != nil {
+	if err := tx.verifyRemovalCascadeDelegations(ctx, records); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
-	if err := server.snapshots.RequireNoNetworkSnapshotReferences(
-		ctx, uint32(tx.key.ownerUID), result.NetworkID,
-	); err != nil {
+	bindings, liveFloatingIPs := tx.removalCascadeBindings(records)
+	if err := server.admitLiveNetworkRemoval(ctx, tx, bindings, liveFloatingIPs, tx.retirement != nil); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
 	if err := tx.sealRemovalCascadeHistory(ctx, store); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
+	attempted = true
 	if err := publishManagedNetworkRetirement(ctx, tx.store, tx.record, plan); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
@@ -111,45 +114,50 @@ func (tx *managedNetworkTransaction) sealRemovalCascadeHistory(
 	)
 }
 
-func (tx *managedNetworkTransaction) admitRemovalCascade(
-	ctx context.Context, records []floatingIPRecord,
-) ([]firewall.FloatingIPBinding, error) {
+// CALLER MUST HOLD: the ownership index and exact network mutation lock through retirement.
+func (server *ManagedNetworkServer) admitLiveNetworkRemoval(
+	ctx context.Context, tx *managedNetworkTransaction, bindings []firewall.FloatingIPBinding,
+	liveFloatingIPs, inspectApplying bool,
+) error {
+	if server.snapshots == nil {
+		return networkAuthorityCorruptError("snapshot dependency census is unavailable", nil)
+	}
 	if err := tx.requireNoTopologyClaims(ctx, true); err != nil {
-		return nil, err
+		return err
 	}
-	bindings, live := tx.removalCascadeBindings(records)
-	if err := tx.observeRemovalCascadeLinks(ctx, live); err != nil {
-		return nil, err
-	}
-	if err := tx.verifyRemovalCascadeDelegations(ctx, records); err != nil {
-		return nil, err
+	bridgeAbsentOrDown, err := tx.observeNetworkRemovalLinks(ctx, liveFloatingIPs)
+	if err != nil {
+		return err
 	}
 	_, host, err := tx.host.descriptor()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	boot, err := readCurrentBootID(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	bind := firewall.PolicyBinding{
 		OwnerUID: uint32(tx.key.ownerUID), NetworkID: string(tx.key.networkID), BootID: boot,
 		HostNamespace: firewall.NamespaceIdentity{Device: host.device, Inode: host.inode},
 	}
-	if tx.retirement != nil {
-		tx.firewall, err = firewall.BeginNetworkRemovalRetry(ctx, tx.mutation, bind, tx.priorBoot != nil)
+	allowPristine := bridgeAbsentOrDown && len(bindings) == 0
+	if inspectApplying {
+		tx.firewall, err = firewall.BeginNetworkRemovalRetry(ctx, tx.mutation, bind, tx.priorBoot != nil, allowPristine)
 	} else if tx.priorBoot != nil {
-		tx.firewall, err = firewall.BeginHistoricalNetworkRemoval(ctx, tx.mutation, bind)
+		tx.firewall, err = firewall.BeginHistoricalNetworkRemoval(ctx, tx.mutation, bind, allowPristine)
 	} else {
-		tx.firewall, err = firewall.BeginNetworkRemoval(ctx, tx.mutation, bind)
+		tx.firewall, err = firewall.BeginNetworkRemoval(ctx, tx.mutation, bind, allowPristine)
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := tx.firewall.VerifyNetworkRemovalCascade(ctx, tx.firewallIntent(), bindings); err != nil {
-		return nil, err
+		return err
 	}
-	return bindings, nil
+	// Active sources require a retained topology. Stopped captures retain this same
+	// network lock through publication, so they cannot pass a census in progress.
+	return server.snapshots.RequireNoNetworkSnapshotReferences(ctx, bind.OwnerUID, bind.NetworkID)
 }
 
 func (tx *managedNetworkTransaction) removalCascadeBindings(
@@ -166,46 +174,52 @@ func (tx *managedNetworkTransaction) removalCascadeBindings(
 				continue
 			}
 			// Standalone historical retirement may leave its previous ownerless firewall projection.
-			record.Generation--
-		} else {
-			live = true
+			bindings = append(bindings, retiredFloatingIPPredecessor(record))
+			continue
 		}
+		live = true
 		bindings = append(bindings, floatingIPFirewallBinding(record, floatingIPOwner{}))
 	}
 	return bindings, live
 }
 
-func (tx *managedNetworkTransaction) observeRemovalCascadeLinks(ctx context.Context, liveFloatingIPs bool) error {
-	fd, _, err := tx.host.descriptor()
+func (tx *managedNetworkTransaction) observeNetworkRemovalLinks(
+	ctx context.Context, liveFloatingIPs bool,
+) (bridgeAbsentOrDown bool, err error) {
+	fd, host, err := tx.host.descriptor()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if tx.priorBoot != nil {
-		if err := tx.requireAbsentBridge(ctx); err != nil {
-			return err
+		boot, err := readCurrentBootID(ctx)
+		if err != nil {
+			return false, err
 		}
-		return verifyNamedRouting(ctx, fd, tx.record, false)
+		if err := tx.observePreparedRemoval(ctx, fd, host, boot); err != nil {
+			return false, err
+		}
+		return true, verifyNamedRouting(ctx, fd, tx.record, false)
 	}
 	bridge, err := tx.inspectBridge(ctx, !liveFloatingIPs)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if bridge != nil {
 		if err := tx.requireChildless(ctx, bridge.ifIndex); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if liveFloatingIPs {
 		if err := inspectManagedBridgeL3(ctx, tx.route, fd, tx.record); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if plan, named := namedRoutingFor(tx.record); named {
 		if _, err := plan.inspect(ctx, newDirectRouteNetlink(), fd); err != nil {
-			return networkAuthorityEffectError("admit named-uplink route removal", err)
+			return false, networkAuthorityEffectError("admit named-uplink route removal", err)
 		}
 	}
-	return nil
+	return bridge == nil || bridge.flags&unix.IFF_UP == 0, nil
 }
 
 func (tx *managedNetworkTransaction) verifyRemovalCascadeDelegations(
@@ -270,4 +284,22 @@ func (tx *managedNetworkTransaction) clearManagedNetworkRetirement(ctx context.C
 		}
 	}
 	return networkAuthorityEffectErrorIfPresent("sync completed network removal plan", tx.store.deps.fsync(ctx, fd))
+}
+
+const managedNetworkRemovalUnattemptedDetail = "managed_network_removal_unattempted"
+
+// Call only before the transaction can publish retirement or change network effects.
+func managedNetworkRemovalUnattemptedError(cause error) error {
+	domain := errs.AsDomainError(cause)
+	if domain == nil {
+		domain = errs.WrapMsg(errs.CodeNetworkRemoveFailed, "managed network removal preflight failed", cause)
+	}
+	result := *domain
+	result.Err = cause
+	result.Details = maps.Clone(domain.Details)
+	if result.Details == nil {
+		result.Details = make(map[string]any, 1)
+	}
+	result.Details[managedNetworkRemovalUnattemptedDetail] = true
+	return &result
 }

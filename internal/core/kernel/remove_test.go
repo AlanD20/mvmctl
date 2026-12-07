@@ -50,8 +50,9 @@ func TestRemoveKeepsSQLiteRowForRetryAfterCallerFileFailure(t *testing.T) {
 				t.Cleanup(func() { require.NoError(t, os.Chmod(kernelsDir, 0700)) })
 			}
 
-			_, err = service.Remove(t.Context(), item, false)
+			_, acknowledged, err := service.RemoveWithResult(t.Context(), item, false)
 			require.ErrorIs(t, err, fault.err)
+			assert.True(t, acknowledged, "protected retirement was acknowledged before caller cleanup failed")
 			retained, err := repo.Get(t.Context(), id)
 			require.NoError(t, err)
 			require.NotNil(t, retained)

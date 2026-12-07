@@ -156,6 +156,30 @@ func (r *ImageRepo) Delete(_ context.Context, id string) error {
 	return nil
 }
 
+func (r *ImageRepo) RetireForPrune(
+	ctx context.Context, selected *model.ImageItem, force bool,
+	retireFiles func(context.Context, *model.ImageItem) error,
+) (bool, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current, found := r.images[selected.ID]
+	if !found || current.CreatedAt != selected.CreatedAt || current.PulledAt != selected.PulledAt ||
+		(!force && current.IsDefault && current.DeletedAt == nil) {
+		return false, false, nil
+	}
+	if err := retireFiles(ctx, current); err != nil {
+		return false, false, err
+	}
+	if len(selected.VMs) > 0 {
+		now := time.Now().UTC().Format(time.RFC3339)
+		current.IsPresent = false
+		current.DeletedAt = &now
+		return false, true, nil
+	}
+	delete(r.images, current.ID)
+	return true, true, nil
+}
+
 // GetDefault returns the default image.
 func (r *ImageRepo) GetDefault(_ context.Context) (*model.ImageItem, error) {
 	r.mu.RLock()

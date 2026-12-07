@@ -3,7 +3,6 @@ package jailer
 import (
 	"context"
 	"errors"
-	"sort"
 	"sync"
 
 	"mvmctl/internal/lib/model"
@@ -130,6 +129,7 @@ type releaseSlotLease struct {
 }
 
 type lockedInstance struct {
+	indexLock   *authorityLock // retained only when an exact removal has no published instance
 	roots       *instanceAuthorityRoots
 	directories *instanceUIDDirectories
 	vmLock      *vmAuthorityLease
@@ -140,14 +140,6 @@ type lockedActivePair struct {
 	roots       *instanceAuthorityRoots
 	source      *activeLease
 	destination *activeLease
-}
-
-type instanceActivePairCandidate struct {
-	vmID        string
-	location    *instanceLocation
-	directories *instanceUIDDirectories
-	vmLock      *vmAuthorityLease
-	record      instanceRecord
 }
 
 func newInstanceAuthority() *instanceAuthority {
@@ -176,10 +168,26 @@ func (authority *instanceAuthority) lockReleaseSlot(
 	ctx context.Context,
 	slot releaseSlot,
 ) (_ *releaseSlotLease, returnErr error) {
+	return authority.lockReleaseSlotMode(ctx, slot, false)
+}
+
+func (authority *instanceAuthority) lockReleaseSlotMode(
+	ctx context.Context, slot releaseSlot, readOnly bool,
+) (_ *releaseSlotLease, returnErr error) {
 	if err := validateReleaseSlotValue(slot); err != nil {
 		return nil, instanceValidationError(err.Error())
 	}
-	roots, err := openInstanceAuthorityRoots(ctx, authority.deps, authority.policy, authority.authorityTree)
+	var roots *instanceAuthorityRoots
+	var err error
+	if readOnly {
+		tree, openErr := authority.authorityTree.openExistingJailer(ctx)
+		if openErr != nil {
+			return nil, openErr
+		}
+		roots = &instanceAuthorityRoots{deps: authority.deps, policy: authority.policy, authority: tree, stateFD: -1}
+	} else {
+		roots, err = openInstanceAuthorityRoots(ctx, authority.deps, authority.policy, authority.authorityTree)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -201,6 +209,13 @@ func (authority *instanceAuthority) lockReleaseSlot(
 	releaseLock, err = roots.acquireReleaseSlotLock(ctx, slot)
 	if err != nil {
 		return nil, err
+	}
+	if readOnly {
+		observedRoots, _, err := openRuntimeStatusState(ctx, authority.deps, authority.policy, roots.authority)
+		if err != nil {
+			return nil, err
+		}
+		roots = observedRoots
 	}
 	lease := &releaseSlotLease{
 		roots: roots, releaseLock: releaseLock, slot: slot, cgroupDeps: authority.cgroupDeps,
@@ -267,59 +282,28 @@ func (prepared *preparedRelease) registerLaunching(
 		)
 	}()
 
-	indexLock, err = preparedState.slotLease.roots.acquireIndexLock(ctx)
+	candidate := &instanceAdmission{vmID: intent.vmID}
+	if intent.coldBoot {
+		candidate.missingErr = instanceStateError(intent.vmID, "cold launch requires a previously registered VM")
+	}
+	indexLock, err = preparedState.slotLease.roots.lockInstanceAdmissions(ctx, caller, candidate)
 	if err != nil {
 		return nil, err
 	}
-	location, err := preparedState.slotLease.roots.findInstance(ctx, intent.vmID)
-	if err != nil {
-		return nil, err
-	}
-	if location != nil && location.uid != caller.uid {
-		if closeErr := preparedState.slotLease.roots.deps.close(
-			context.WithoutCancel(ctx),
-			location.stateFD,
-		); closeErr != nil {
-			return nil, appendInstanceOperationError(
-				unauthorizedInstanceError(intent.vmID),
-				"close foreign instance authority directory",
-				closeErr,
-			)
-		}
-		return nil, unauthorizedInstanceError(intent.vmID)
-	}
+	directories, vmLock = candidate.directories, candidate.vmLock
 	var existing *instanceRecord
-	if location == nil {
-		directories, err = preparedState.slotLease.roots.openUIDDirectories(ctx, caller.uid)
+	if candidate.found {
+		existing = &candidate.record
+		err = indexLock.Release(ctx)
+		indexLock = nil
 		if err != nil {
 			return nil, err
 		}
-	} else {
-		directories, err = preparedState.slotLease.roots.openAuthorityForLocation(ctx, location)
-		if err != nil {
-			return nil, err
+		if intent.snapshotID != "" {
+			return nil, instanceStateError(intent.vmID, "snapshot launch requires a new target identity")
 		}
-	}
-	vmLock, err = directories.acquireVMLock(ctx, intent.vmID)
-	if err != nil {
-		return nil, err
-	}
-	if location != nil {
-		record, found, readErr := directories.readRecord(ctx, intent.vmID)
-		if readErr != nil {
-			return nil, readErr
-		}
-		if !found {
-			return nil, instanceAtomicError("instance authority record disappeared while locked", nil)
-		}
-		existing = &record
-	}
-	if existing != nil {
 		if intent.coldLabels {
 			return nil, instanceValidationError("initial labels require a new VM identity")
-		}
-		if err := authorizeInstanceRecord(caller, *existing); err != nil {
-			return nil, err
 		}
 		if err := existing.requireRelaunchable(); err != nil {
 			return nil, err
@@ -352,6 +336,12 @@ func (prepared *preparedRelease) registerLaunching(
 	record, err := registerLaunchingInstanceRecord(caller, intent, locators, release, existing)
 	if err != nil {
 		return nil, err
+	}
+	if intent.captureTopology {
+		record.topologyCheckpoint, err = captureLaunchTopologyCheckpoint(ctx, vmLock, record, existing)
+		if err != nil {
+			return nil, err
+		}
 	}
 	writeErr := directories.writeRecord(ctx, record)
 	if writeErr != nil && !instanceRecordWasReplaced(writeErr) {
@@ -406,9 +396,14 @@ func instanceRecordWasReplaced(err error) bool {
 	return ok && replaced
 }
 
-func (lease *releaseSlotLease) requireUnreferenced(
+func (lease *releaseSlotLease) requireUnreferenced(ctx context.Context, release releaseIdentity) error {
+	return lease.checkReferences(ctx, release, true)
+}
+
+func (lease *releaseSlotLease) checkReferences(
 	ctx context.Context,
 	release releaseIdentity,
+	sealRetirements bool,
 ) (returnErr error) {
 	if lease == nil || lease.roots == nil || !lease.releaseLock.isActive() {
 		return instanceStateError("", "release slot lease is not active")
@@ -433,26 +428,19 @@ func (lease *releaseSlotLease) requireUnreferenced(
 	if err != nil {
 		return err
 	}
-	referenced, err := lease.roots.releaseIsReferenced(ctx, release)
+	referenced, err := lease.roots.releaseIsReferenced(ctx, release, sealRetirements)
 	if err != nil {
 		return err
 	}
 	if referenced {
-		return errs.New(
-			errs.CodeVMStateInvalid,
-			"release is referenced by privileged VM authority",
-			errs.WithClass(errs.ClassConflict),
-		)
+		return referencedReleaseError("release is referenced by privileged VM authority")
 	}
-	if err := requireReleaseSnapshotReferencesAbsent(ctx, lease.roots.policy, release); err != nil {
-		return err
-	}
-	if err := indexLock.Release(ctx); err != nil {
-		indexLock = nil
-		return err
-	}
+	err = indexLock.Release(ctx)
 	indexLock = nil
-	return nil
+	if err != nil {
+		return err
+	}
+	return checkReleaseSnapshotReferences(ctx, lease.roots.policy, release, sealRetirements)
 }
 
 func (authority *instanceAuthority) LockActive(
@@ -506,60 +494,26 @@ func (authority *instanceAuthority) LockActivePair(
 		return nil, err
 	}
 	var indexLock *authorityLock
-	candidates := []*instanceActivePairCandidate{{vmID: sourceVMID}, {vmID: destinationVMID}}
+	source := &instanceAdmission{vmID: sourceVMID, missingErr: missingInstanceError(sourceVMID)}
+	destination := &instanceAdmission{vmID: destinationVMID, missingErr: missingInstanceError(destinationVMID)}
+	candidates := []*instanceAdmission{source, destination}
 	defer func() {
-		if returnErr == nil {
-			return
+		if returnErr != nil {
+			returnErr = roots.releaseInstanceAdmissions(ctx, returnErr, indexLock, candidates)
+			returnErr = appendInstanceOperationError(returnErr, "release active-pair authority roots",
+				roots.Release(ctx))
 		}
-		returnErr = releaseInstanceActivePairCandidates(ctx, returnErr, candidates, indexLock, roots)
 	}()
-	indexLock, err = roots.acquireIndexLock(ctx)
+	indexLock, err = roots.lockInstanceAdmissions(ctx, caller, candidates...)
 	if err != nil {
 		return nil, err
 	}
-	for _, candidate := range candidates {
-		candidate.location, err = roots.findInstance(ctx, candidate.vmID)
-		if err != nil {
-			return nil, err
-		}
-		if candidate.location == nil {
-			return nil, errs.NotFound(
-				errs.CodeVMNotFound,
-				"vm has no privileged authority",
-				errs.WithEntity(candidate.vmID),
-			)
-		}
-		if candidate.location.uid != caller.uid {
-			return nil, unauthorizedInstanceError(candidate.vmID)
-		}
+	if err := indexLock.Release(ctx); err != nil {
+		indexLock = nil
+		return nil, err
 	}
-	for _, candidate := range candidates {
-		candidate.directories, err = roots.openAuthorityForLocation(ctx, candidate.location)
-		candidate.location = nil
-		if err != nil {
-			return nil, err
-		}
-	}
-	lexical := append([]*instanceActivePairCandidate{}, candidates...)
-	sort.Slice(lexical, func(left, right int) bool { return lexical[left].vmID < lexical[right].vmID })
-	for _, candidate := range lexical {
-		candidate.vmLock, err = candidate.directories.acquireVMLock(ctx, candidate.vmID)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, candidate := range candidates {
-		var found bool
-		candidate.record, found, err = candidate.directories.readRecord(ctx, candidate.vmID)
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			return nil, instanceAtomicError("instance authority record disappeared while locked", nil)
-		}
-		if err := authorizeInstanceRecord(caller, candidate.record); err != nil {
-			return nil, err
-		}
+	indexLock = nil
+	for _, candidate := range []*instanceAdmission{source, destination} {
 		if err := requireVMRootfsExportIdle(ctx, candidate.directories, candidate.record); err != nil {
 			return nil, err
 		}
@@ -571,28 +525,18 @@ func (authority *instanceAuthority) LockActivePair(
 			)
 		}
 	}
-	if err := indexLock.Release(ctx); err != nil {
-		indexLock = nil
-		return nil, err
-	}
-	indexLock = nil
 	pair := &lockedActivePair{
 		roots: roots,
 		source: &activeLease{state: &activeLeaseState{
-			directories: candidates[0].directories,
-			vmLock:      candidates[0].vmLock,
-			record:      candidates[0].record,
+			directories: source.directories,
+			vmLock:      source.vmLock,
+			record:      source.record,
 		}},
 		destination: &activeLease{state: &activeLeaseState{
-			directories: candidates[1].directories,
-			vmLock:      candidates[1].vmLock,
-			record:      candidates[1].record,
+			directories: destination.directories,
+			vmLock:      destination.vmLock,
+			record:      destination.record,
 		}},
-	}
-	roots = nil
-	for _, candidate := range candidates {
-		candidate.directories = nil
-		candidate.vmLock = nil
 	}
 	return pair, nil
 }
@@ -795,10 +739,15 @@ func (lease *cleanupLease) Complete(ctx context.Context) error {
 		state.networklessCleaned = true
 		state.networkNamespace = nil
 	}
+	checkpoint, err := finishLaunchTopologyCheckpoint(ctx, state.vmLock, state.record)
+	if err != nil {
+		return err
+	}
 	updated, err := completeInstanceCleanup(state.record)
 	if err != nil {
 		return err
 	}
+	updated.topologyCheckpoint = checkpoint
 	if err := state.directories.writeRecord(ctx, updated); err != nil {
 		if domainErr := errs.AsDomainError(err); domainErr != nil {
 			if replaced, _ := domainErr.Details["record_replaced"].(bool); replaced {
@@ -815,15 +764,8 @@ func releaseCleanupRuntimeResourcesLocked(ctx context.Context, state *cleanupLea
 	if state.topology != nil {
 		return instanceStateError(state.record.vmID, "retained network topology must complete lifecycle cleanup")
 	}
-	if state.processes != nil {
-		if err := state.processes.terminateAndReap(ctx); err != nil {
-			return err
-		}
-	}
-	if state.recoveredProcesses != nil {
-		if err := state.recoveredProcesses.terminateAndReap(ctx); err != nil {
-			return err
-		}
+	if err := reapLifecycleProcesses(ctx, state); err != nil {
+		return err
 	}
 	cleanupCtx := context.WithoutCancel(ctx)
 	if err := releaseCleanupManagedVMCgroupLocked(cleanupCtx, state); err != nil {
@@ -902,17 +844,17 @@ func (authority *instanceAuthority) lockOwnedInstance(
 	caller instanceCaller,
 	vmID string,
 ) (_ *lockedInstance, returnErr error) {
-	return authority.lockOwnedInstanceMode(ctx, caller, vmID, true)
+	return authority.lockOwnedInstanceMode(ctx, caller, vmID, true, missingInstanceError(vmID))
 }
 
 func (authority *instanceAuthority) lockObservedInstance(
 	ctx context.Context, caller instanceCaller, vmID string,
 ) (*lockedInstance, error) {
-	return authority.lockOwnedInstanceMode(ctx, caller, vmID, false)
+	return authority.lockOwnedInstanceMode(ctx, caller, vmID, false, missingInstanceError(vmID))
 }
 
 func (authority *instanceAuthority) lockOwnedInstanceMode(
-	ctx context.Context, caller instanceCaller, vmID string, create bool,
+	ctx context.Context, caller instanceCaller, vmID string, create bool, missingErr error,
 ) (_ *lockedInstance, returnErr error) {
 	if err := validateInstanceCaller(caller); err != nil {
 		return nil, err
@@ -941,55 +883,30 @@ func (authority *instanceAuthority) lockOwnedInstanceMode(
 			roots,
 		)
 	}()
-	indexLock, err = roots.acquireIndexLock(ctx)
+	candidate := &instanceAdmission{vmID: vmID, missingErr: missingErr}
+	indexLock, err = roots.lockInstanceAdmissions(ctx, caller, candidate)
 	if err != nil {
 		return nil, err
 	}
-	location, err := roots.findInstance(ctx, vmID)
-	if err != nil {
-		return nil, err
-	}
-	if location == nil {
-		return nil, errs.NotFound(errs.CodeVMNotFound, "vm has no privileged authority", errs.WithEntity(vmID))
-	}
-	if location.uid != caller.uid {
-		if closeErr := authority.deps.close(context.WithoutCancel(ctx), location.stateFD); closeErr != nil {
-			return nil, appendInstanceOperationError(
-				unauthorizedInstanceError(vmID),
-				"close foreign instance authority directory",
-				closeErr,
-			)
+	directories, vmLock = candidate.directories, candidate.vmLock
+	if candidate.found {
+		if err := indexLock.Release(ctx); err != nil {
+			indexLock = nil
+			return nil, err
 		}
-		return nil, unauthorizedInstanceError(vmID)
-	}
-	directories, err = roots.openAuthorityForLocation(ctx, location)
-	if err != nil {
-		return nil, err
-	}
-	vmLock, err = directories.acquireVMLock(ctx, vmID)
-	if err != nil {
-		return nil, err
-	}
-	record, found, err := directories.readRecord(ctx, vmID)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, instanceAtomicError("instance authority record disappeared while locked", nil)
-	}
-	if err := authorizeInstanceRecord(caller, record); err != nil {
-		return nil, err
-	}
-	if err := indexLock.Release(ctx); err != nil {
 		indexLock = nil
-		return nil, err
 	}
-	indexLock = nil
-	locked := &lockedInstance{roots: roots, directories: directories, vmLock: vmLock, record: record}
+	locked := &lockedInstance{
+		indexLock: indexLock, roots: roots, directories: directories, vmLock: vmLock, record: candidate.record,
+	}
 	roots = nil
 	directories = nil
 	vmLock = nil
 	return locked, nil
+}
+
+func missingInstanceError(vmID string) *errs.DomainError {
+	return errs.NotFound(errs.CodeVMNotFound, "vm has no privileged authority", errs.WithEntity(vmID))
 }
 
 func unauthorizedInstanceError(vmID string) *errs.DomainError {
@@ -1053,6 +970,11 @@ func (lease *launchLease) releaseToJailer(ctx context.Context) error {
 	processState := state.processes.state
 	processState.mu.Lock()
 	defer processState.mu.Unlock()
+	if state.record.launch.jailTree != nil && state.record.launch.relay.kind == instanceRelayPresent {
+		if err := state.recordStartupRelay(ctx, processState); err != nil {
+			return err
+		}
+	}
 	err = releaseRetainedLaunchProcessesToJailerLocked(
 		ctx,
 		processState,
@@ -1231,6 +1153,10 @@ func (lease *launchLease) snapshot() launchLeaseSnapshot {
 }
 
 func cloneInstanceRecord(record instanceRecord) instanceRecord {
+	if record.topologyCheckpoint != nil {
+		checkpoint := *record.topologyCheckpoint
+		record.topologyCheckpoint = &checkpoint
+	}
 	if record.launch != nil {
 		launch := *record.launch
 		launch.cacheLocator.components = append([]string(nil), launch.cacheLocator.components...)
@@ -1443,60 +1369,20 @@ func (locked *lockedInstance) Release(ctx context.Context) error {
 	if locked == nil {
 		return nil
 	}
-	err := releaseInstanceOperationResources(ctx, nil, locked.vmLock, nil, nil, locked.directories, locked.roots)
+	err := releaseInstanceOperationResources(
+		ctx,
+		nil,
+		locked.vmLock,
+		locked.indexLock,
+		nil,
+		locked.directories,
+		locked.roots,
+	)
+	locked.indexLock = nil
 	locked.vmLock = nil
 	locked.directories = nil
 	locked.roots = nil
 	return err
-}
-
-func releaseInstanceActivePairCandidates(
-	ctx context.Context,
-	primary error,
-	candidates []*instanceActivePairCandidate,
-	indexLock *authorityLock,
-	roots *instanceAuthorityRoots,
-) error {
-	cleanupCtx := context.WithoutCancel(ctx)
-	result := primary
-	lexical := append([]*instanceActivePairCandidate{}, candidates...)
-	sort.Slice(lexical, func(left, right int) bool { return lexical[left].vmID > lexical[right].vmID })
-	for _, candidate := range lexical {
-		if candidate.vmLock != nil {
-			result = appendInstanceOperationError(
-				result,
-				"release active-pair VM lock",
-				candidate.vmLock.Release(cleanupCtx),
-			)
-			candidate.vmLock = nil
-		}
-	}
-	if indexLock != nil {
-		result = appendInstanceOperationError(result, "release active-pair index lock", indexLock.Release(cleanupCtx))
-	}
-	for index := len(candidates) - 1; index >= 0; index-- {
-		candidate := candidates[index]
-		if candidate.location != nil {
-			result = appendInstanceOperationError(
-				result,
-				"close located active-pair instance directory",
-				roots.deps.close(cleanupCtx, candidate.location.stateFD),
-			)
-			candidate.location = nil
-		}
-		if candidate.directories != nil {
-			result = appendInstanceOperationError(
-				result,
-				"release active-pair instance directories",
-				candidate.directories.Release(cleanupCtx),
-			)
-			candidate.directories = nil
-		}
-	}
-	if roots != nil {
-		result = appendInstanceOperationError(result, "release active-pair authority roots", roots.Release(cleanupCtx))
-	}
-	return result
 }
 
 func releaseInstanceOperationResources(

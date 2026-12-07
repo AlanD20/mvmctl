@@ -33,7 +33,7 @@ func (lease *FloatingIPVMLease) HasActiveGuestControlDelegations(ctx context.Con
 	if grants == nil {
 		return false, nil
 	}
-	records, err := grants.list(ctx)
+	records, err := grants.listRecoveringStages(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -62,6 +62,9 @@ func (lease *FloatingIPVMLease) HasActiveGuestControlDelegations(ctx context.Con
 			continue
 		}
 		if err := admitFloatingIPDelegation(principal, resource, grant, grant.Method); err != nil {
+			return false, err
+		}
+		if err := grants.seal(ctx, grant); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -94,7 +97,7 @@ func (state *floatingIPVMLeaseState) operatorFloatingIPAliases(
 		return nil, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.release(context.WithoutCancel(ctx))) }()
-	records, err := store.list(ctx)
+	records, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return nil, err
 	}

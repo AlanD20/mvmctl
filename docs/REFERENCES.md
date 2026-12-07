@@ -2,8 +2,8 @@
 
 This document provides detailed reference for all `mvm` commands, configuration options, and environment variables.
 The [candidate-bound qualification checkpoint](../tests/system/COVERAGE_MATRIX.md#v030-release-security-qualification-overlay)
-records accepted runtime evidence and remaining fault-coverage limits. v0.3.0 remains unreleased; these results do
-not qualify every fault path, aarch64 runtime, remote CI or a different candidate.
+records the v0.3.0 runtime evidence for the tested candidate. Coverage is limited to the recorded x86_64
+configuration and exercised fault paths.
 
 ---
 
@@ -20,7 +20,7 @@ not qualify every fault path, aarch64 runtime, remote CI or a different candidat
 - [mvm snapshot](#mvm-snapshot-alias-ss)
 - [mvm console](#mvm-console)
 - [mvm network](#mvm-network)
-- [mvm network floating-ip](#mvm-floating-ip)
+- [mvm network floating-ip](#mvm-network-floating-ip)
 - [mvm policy](#mvm-policy)
 - [mvm key](#mvm-key)
 - [mvm config](#mvm-config)
@@ -199,7 +199,7 @@ The kernel resolver tries selectors in priority order:
 | `mvm kernel pull` | `TYPE[:VERSION]` or `--type TYPE [--version VERSION]`, `--default, -d`, `--jobs`, `--keep-build-dir`, `--clean-build`, `--config`, `--features` | Pull or build a kernel |
 | `mvm kernel import` | `NAME`, `PATH`, `--version`, `--default, -d` | Register a vmlinux file as a kernel in the database |
 | `mvm kernel default` | `SELECTOR` | Set a kernel as the default |
-| `mvm kernel rm` | `[SELECTORS]...`, `-f, --force` | Remove one or more kernels |
+| `mvm kernel rm` | `[SELECTORS]...`, `-f, --force`, `--exact-id`, `--generation` | Remove kernels or retire one exact protected generation |
 | `mvm kernel inspect` | `SELECTOR`, `--json` | Show detailed information about a kernel |
 
 **`pull` flags:**
@@ -315,16 +315,17 @@ qualification checkpoint. See
 
 Typed image optimization supports deblob and fstab repair, ext-family offline shrink, and durable Btrfs-to-ext4
 conversion as a separate transaction before shrink. XFS supports inspection, provisioning, deblob, and fstab repair
-at existing capacity; resize/shrink requests fail before mutation.
+at existing capacity. LoopMount VM creation keeps the image size by default. Any explicit disk size must match
+the exact root disk size. Resize and shrink requests fail before modifying the filesystem.
 
 Interrupted optimization can resume from exact retained staging intent and resource identities. A checked root result
 is required before publication, which requires atomic exchange and preserves the original until durable completion.
 Unknown or changed remnants remain for recovery rather than being adopted or recursively removed.
 For a local-file import, use `mvm image import NAME ORIGINAL_SOURCE --resume FULL_IMAGE_ID` with the original
-optimization options. Failed local imports include `image_id` in their JSON error details. Resume requires an
-unregistered ID and intact retained optimization state; it skips extraction and refuses changed resources or intent.
-It does not recover VM-source imports or failures after optimization state has already been removed. Preserve the
-original source and retained files; do not remove root-owned records manually.
+import options. Failed local imports include `image_id` in their JSON error details. Resume requires the original
+unchanged standalone file, an unregistered ID, and intact retained optimization state. QCOW2 imports with backing or
+external data files can run from scratch. Fresh standalone imports use a temporary input copy, which needs extra
+space when the filesystem cannot reflink it. Preserve the original source and retained files for recovery.
 Unprivileged archive construction remains separate; passing registered journeys does not establish every interruption
 or replacement-race outcome.
 
@@ -411,7 +412,7 @@ The VM resolver tries selectors in priority order:
 | `mvm vm reboot` | `[SELECTORS]...`, `-f, --force` | Reboot one or more VMs |
 | `mvm vm pause` | `[SELECTORS]...` | Pause one or more running VMs |
 | `mvm vm resume` | `[SELECTORS]...` | Resume one or more paused VMs |
-| `mvm vm rm` | `[SELECTORS]...`, `-f, --force` | Remove one or more VMs |
+| `mvm vm rm` | `SELECTOR...`, `-f, --force`, `--exact-id` | Remove one or more VMs. Exact mode accepts one full VM ID. |
 | `mvm vm ls` | `--json`, `--long` | List all VMs |
 | `mvm vm ps` | `--json` | List running VMs (active processes) |
 | `mvm vm inspect` | `SELECTOR`, `--json` | Show detailed information about a VM |
@@ -419,12 +420,14 @@ The VM resolver tries selectors in priority order:
 If Firecracker resumes but Guest Control reconciliation fails, the VM is recorded as running and the command
 reports the Guest Control error. Retry `mvm vm resume` to reconcile the worker.
 
-If creation was interrupted before the VM reached the caller database, `mvm vm rm --force <full-id>` can request
-cleanup through the retained root authority. This recovery form accepts exactly one full 32-character lowercase
-hexadecimal ID, not a name or ID prefix; existing registered selectors retain their usual behavior and name precedence.
-Root authorization and ownership checks still apply: a missing or inadmissible root record is not permission to
-delete files. On success, the result reports `caller_artifacts_retained: true`; caller-owned source files, the VM
-directory and staging artifacts are preserved. This is not a filesystem orphan sweep.
+Use `mvm vm rm <full-id> --exact-id` when you have already identified the VM to remove. The flag accepts one
+32-character lowercase hexadecimal ID and selects only that ID. Ordinary selectors keep their name precedence
+when the flag is omitted.
+
+If creation was interrupted before the VM reached the caller database, use `mvm vm rm <full-id> --exact-id --force`
+to request cleanup through the retained root authority. Root checks ownership and reports whether it can reconcile
+that identity. Successful unrecorded cleanup reports `caller_artifacts_retained: true` and preserves caller-owned
+source files, the VM directory, and staging artifacts.
 
 VM launch and process control use typed root lifecycle transactions and schema-7 instance records separating operator
 ownership from per-VM execution credentials. PID values in
@@ -451,7 +454,7 @@ independent protected disks. The qualification checkpoint records the bounded li
 | `--mem, --memory SIZE` | Memory (e.g. `512M`, `1G`, `4096`) | from config |
 | `--disk-size, -s SIZE` | Disk size (e.g. `512M`, `1G`) | from config |
 | `--ip ADDRESS` | Guest IP | auto-assigned |
-| `--mac ADDRESS` | Custom MAC address | auto-generated |
+| `--mac ADDRESS` | Custom unicast MAC address | derived from the operator UID and VM ID |
 | `--network, --net NAME` | Named network | from config |
 | `--no-network` | Explicitly create without a managed network, NIC, guest IP, or MAC; use vsock exec rather than SSH | `false` |
 | `--volume, -v TEXT` | Attach volume(s) to the VM | none |
@@ -469,12 +472,18 @@ independent protected disks. The qualification checkpoint records the bounded li
 | `--lsm-flags FLAGS` | Linux Security Module kernel cmdline flags | from config |
 | `--boot-args ARGS` | Kernel boot arguments | from config |
 | `--console` | Enable serial console relay | `false` |
-| `--vsock-port N` | Vsock port for the guest agent | `1024` |
+| `--vsock-port N` | Ordinary guest agent vsock port. Guest Control uses reserved port `10790`. | `1024` |
 | `--skip-cleanup` | Keep resources on failure for debugging | `false` |
 | `--force, -f` | Skip confirmation prompts | `false` |
 | `--count, -c N` | Create N VMs in batch | `1` |
-| `--atomic` | All-or-nothing batch: roll back all VMs if any creation fails | `false` |
+| `--atomic` | Attempt to roll back created VMs if any creation fails | `false` |
 | `--skip-deblob` | Skip debloat operations on rootfs | `false` |
+
+Managed VMs keep the selected MAC across relaunches. The default prefix is `02:fc`. A configured
+`defaults.vm.guest_mac_prefix` replaces that prefix while keeping the deterministic suffix.
+
+Failed atomic batches report each attempted rollback in `error.details.rollback_vms`. If cleanup needs follow-up,
+`error.details.retained_vm_ids` lists the exact IDs to check.
 
 **Examples:**
 
@@ -600,8 +609,9 @@ Reserve private IPv4 addresses and administer exact guest permissions. See the
 [Guest Control guide](GUEST_CONTROL.md) for ownership, fencing, guest commands and service access.
 
 All commands accept `--network, -n NETWORK`; omission selects the default network. Resource selectors accept a
-name, full ID, unambiguous ID prefix or IPv4 address in that network. Grant inspection and revocation require the
-complete lowercase 32-character grant ID.
+name, full ID, unambiguous ID prefix or IPv4 address in that network. The exact ID spelling, 32 lowercase hexadecimal
+characters, is reserved for IDs and cannot be used as a new reservation name. Grant inspection and revocation
+require the complete lowercase 32-character grant ID.
 
 | Command | Flags | Description |
 |---------|-------|-------------|
@@ -622,9 +632,12 @@ Association and renewal require a positive whole-second duration, such as `10s`;
 There is no implicit guest lease. Host assignments are persistent and require no renewal grant. Optional host
 `--generation` binds an earlier observation; omission performs a fresh root observation before compare-and-swap.
 If release stops during fencing, retry with the full floating IP ID and the original `--generation`.
-Association/transfer wait for exact guest alias acknowledgement. Errors after kernel commit do not imply rollback;
-inspect before retrying. A persistent lifetime with zero remaining lease is not expired.
-Stored permission does not prove session readiness.
+Association and transfer wait for alias acknowledgement from the current authenticated guest session.
+If association reports an error, inspect the address. If the same VM launch still holds active persistent
+ownership, repeat the association with the full floating IP ID and the original or current generation to
+finish guest synchronization. A persistent lifetime has no lease expiry.
+If a grant commits and worker reconciliation fails, the command reports the grant ID and revision.
+Repeat the same grant to retry the worker for that VM launch.
 
 ---
 
@@ -734,6 +747,9 @@ The key resolver tries selectors in priority order:
 Removal preserves imported originals and explicitly selected output files. It deletes verified cache copies and
 default-cache generated pairs. A changed managed file or VM reference blocks removal even with `--force`.
 
+VM creation verifies the selected public keys before provisioning and records their full fingerprints in
+`ssh_keys`. The built-in SSH command uses those fingerprints when choosing the VM's saved key.
+
 ---
 
 ### `mvm config`
@@ -773,6 +789,10 @@ Prune retains snapshots and data volumes. Complete clean retires them after VM r
 failed cleanup stage. A JSON preview sets `cache_dir_planned`. Completed removal sets `cache_dir_removed`.
 Mounted data and changed cache paths block complete clean.
 `mvm run provision` is removed.
+
+Ordinary VM prune rechecks that the selected VM is inactive before retirement. Image prune includes eligible
+retired image records. Binary prune consults root-owned VM and snapshot references, including owners outside
+the current cache.
 
 Omit `RESOURCE` to get an error unless `--all` is passed. Each per-resource prune subcommand (`vm`, `network`, `image`, `kernel`, `binary`, `misc`) prompts for confirmation unless `--force` is set.
 
@@ -817,10 +837,14 @@ mvm exec [VM_SELECTOR] [-- <command>...] [flags]
 | `VM_SELECTOR` | VM name, ID, MAC, or IP (positional, required) | — |
 | (args after `--`) | Command to execute (omit for interactive shell) | — |
 | `--user, -u TEXT` | User to run the command as | `root` |
-| `--timeout, -t N` | Vsock agent connect/probe timeout in seconds | `0` uses `defaults.vm.vsock_probe_timeout` (built-in: 5 seconds) |
+| `--timeout, -t N` | Vsock agent connection setup timeout in seconds | `0` uses `defaults.vm.vsock_probe_timeout` (built-in: 5 seconds) |
 | `--no-sync` | Skip final `sync()` after command | `false` |
 | `--allow-vm-exec` | Permit this non-interactive source command to request policy-authorized VM-to-VM execution | `false` |
 | `--port, -p N` | Vsock port for the guest agent | `1024` |
+
+The setup timeout covers opening the connection, negotiating the agent protocol, and sending the initial request.
+An interactive shell also waits for the terminal acknowledgement within that budget. The command or shell can run
+longer after setup completes.
 
 **Examples:**
 
@@ -831,7 +855,7 @@ mvm exec my-vm
 # Run a command
 mvm exec my-vm -- ls -la /etc
 
-# With timeout
+# Allow up to 30 seconds for connection setup
 mvm exec my-vm --timeout 30 -- apt-get update
 
 # As a different user
@@ -845,7 +869,9 @@ mvm policy exec create source-vm destination-vm app
 mvm exec source-vm --allow-vm-exec -- mvm-agent remote --user app destination-vm -- command arg
 ```
 
-The outer source command may run as root or a non-root account; the destination user must be non-root. The relay
+The outer source command may run as root or a non-root account. For a non-root source, the guest agent
+starts the account’s configured login shell directly, bypassing `su` and its PAM session hooks.
+The destination account must be non-root. The relay
 requires the exact directional grant and root-admitted active source/destination identities, applies bounded wire and
 capacity limits, and writes command-redacted audit records in the user cache. The opt-in outer command and its one
 remote request share an absolute five-minute lifetime; `--timeout` still controls connection/probe time. Ordinary
@@ -923,6 +949,9 @@ conversion remain supported through `mvm image`.
 Existing non-raw volume records remain available for inspection and removal, but cannot be attached, resized, or used
 by VM create, start, reboot, or restore. Every selected volume must resolve successfully. Persisted VM volume IDs must
 resolve exactly; a matching name or ID prefix cannot replace a missing referenced volume.
+
+Raw volume sizes must be a whole number of 512-byte sectors. If an existing volume has an unaligned size, stop its VM
+and detach the volume or grow it to an aligned size before starting the VM again.
 
 #### Selectors
 

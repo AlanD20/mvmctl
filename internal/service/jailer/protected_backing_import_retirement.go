@@ -134,10 +134,11 @@ func productionProtectedImportCancellationDeps() protectedImportCancellationDeps
 	}
 }
 
-// openProtectedImportCancellation opens existing authority only, including never-unlinked locks.
-// CRITICAL: It never opens the source, creates a store/object, or repairs a mode or ACL.
+// openProtectedImportCancellation opens the never-unlinked locks and existing store authority.
+// An exact preparation can reserve its empty data directory before normal cancellation.
+// The importer source and its caller-owned namespace are outside cancellation authority.
 func openProtectedImportCancellation(
-	ctx context.Context, cache *managedCacheLease, kind, vmID string,
+	ctx context.Context, policy managedCachePolicy, cache *managedCacheLease, kind, vmID string,
 ) (_ *protectedImportCancellation, returnErr error) {
 	if err := validateActiveManagedCacheLease(cache); err != nil {
 		return nil, err
@@ -146,7 +147,7 @@ func openProtectedImportCancellation(
 		!isCanonicalManagedResourceID(vmID, 32) {
 		return nil, managedVMResourceValidationError("protected import retirement selection is invalid")
 	}
-	anchor, retained, err := openProtectedAnchor(ctx, cache.ownerUID, cache.identity, false)
+	anchor, retained, err := openProtectedAnchorAt(ctx, policy, cache.ownerUID, cache.identity, false)
 	if err != nil {
 		return nil, err
 	}
@@ -199,6 +200,22 @@ func openProtectedImportCancellation(
 		return nil, err
 	}
 	retained = append(retained, lock)
+	selector, err := readProtectedMutableLogical(ctx, logicalFD, cache, kind, vmID)
+	if err != nil {
+		return nil, err
+	}
+	if selector.Mutable != nil {
+		var record protectedBackingRecord
+		readErr := readProtectedRecord(ctx, metadataFD, "record.json", &record)
+		if readErr != nil && !errors.Is(readErr, unix.ENOENT) {
+			return nil, readErr
+		}
+		if _, err := materializeMutableBacking(
+			ctx, store, logicalFD, metadataFD, selector, readErr == nil, record,
+		); err != nil {
+			return nil, err
+		}
+	}
 	parent = store
 	dataKindFD := -1
 	for _, component := range []string{kind, vmID} {
@@ -243,8 +260,10 @@ func (cancellation *protectedImportCancellation) readAuthority(
 	if err := readProtectedRecord(ctx, cancellation.logicalFD, "logical.json", &logical); err != nil {
 		return err
 	}
-	if logical.Version != 1 || logical.Owner != ownerUID || logical.Kind != kind || logical.ID != vmID ||
-		logical.Cache != protectedCacheIdentity(cache) || !logical.Initialized {
+	if err := validateProtectedLogical(logical, ownerUID, kind, vmID); err != nil {
+		return err
+	}
+	if logical.Cache != protectedCacheIdentity(cache) || !logical.Initialized {
 		return managedVMResourceValidationError("protected import retirement logical authority conflicts")
 	}
 	if err := readProtectedRecord(ctx, cancellation.metadataFD, "record.json", &cancellation.record); err != nil {
@@ -258,7 +277,11 @@ func (cancellation *protectedImportCancellation) readAuthority(
 		record.Cache != logical.Cache || len(record.References) != 0 || len(record.NextReferences) != 0 {
 		return managedVMResourceValidationError("protected import retirement record conflicts or retains grants")
 	}
-	return cancellation.requireDirectory(ctx)
+	if err := cancellation.requireDirectory(ctx); err != nil {
+		return err
+	}
+	// Re-establish the preparation's terminal marker before cancellation can retire data.
+	return syncProtectedCacheDirectory(ctx, cancellation.logicalFD)
 }
 
 func (cancellation *protectedImportCancellation) requireDirectory(ctx context.Context) error {

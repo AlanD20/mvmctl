@@ -138,6 +138,12 @@ func TestTrustedReleaseServerProjectsEveryInstallOutcome(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			request := request
+			request.AllowReplacement = tc.wantOutcome == TrustedReleaseReplaced
+			wantIntent := trustedReleaseInstallAbsentOnly
+			if request.AllowReplacement {
+				wantIntent = trustedReleaseInstallAllowReplacement
+			}
 			var gotPayload io.Reader
 			var gotLength uint64
 			server := newTrustedReleaseServerWithEffects(
@@ -148,7 +154,7 @@ func TestTrustedReleaseServerProjectsEveryInstallOutcome(t *testing.T) {
 					archive *trustedReleaseCallerArchive,
 				) (trustedReleaseInstallResult, error) {
 					assert.Equal(t, slot, gotSlot)
-					assert.Equal(t, trustedReleaseInstallAbsentOnly, intent)
+					assert.Equal(t, wantIntent, intent)
 					require.NotNil(t, archive)
 					gotPayload = archive.reader
 					gotLength = archive.sizeBytes

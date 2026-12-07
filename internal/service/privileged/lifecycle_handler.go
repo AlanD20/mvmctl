@@ -23,7 +23,13 @@ func handleVMLaunch(ctx context.Context, endpoint controlEndpoint, caller caller
 	}
 	result, err := jailer.NewVMLifecycleServer().Launch(ctx, caller.uid, caller.gid, request.Body)
 	if err != nil {
-		return deliverOperationError(ctx, endpoint, jailer.VMLaunchAction, err, deps)
+		return deliverOperationError(
+			ctx,
+			endpoint,
+			jailer.VMLaunchAction,
+			jailer.WithLaunchFailureReceipt(err, result),
+			deps,
+		)
 	}
 	if err := result.Validate(request.Body); err != nil {
 		return deliverOperationError(ctx, endpoint, jailer.VMLaunchAction, err, deps)
@@ -54,8 +60,7 @@ func handleVMStop(ctx context.Context, endpoint controlEndpoint, caller callerId
 	return deliverOperationSuccess(ctx, endpoint, jailer.VMStopAction, result, deps)
 }
 
-// handleVMCleanup decodes the shared identity body for the two closed cleanup actions.
-// The action is supplied only by the authenticated receiver's fixed dispatch switch.
+// handleVMCleanup accepts a launch receipt for abort and VM selection for owner cleanup.
 func handleVMCleanup(
 	ctx context.Context,
 	endpoint controlEndpoint,
@@ -71,6 +76,24 @@ func handleVMCleanup(
 	}
 	deadline := boundedReadDeadline(ctx, deps.now(), requestHeaderReadTimeout)
 	reader := newRequestReader(ctx, int(endpoint.Fd()), deadline, deps)
+	server := jailer.NewVMLifecycleServer()
+	if action == jailer.VMAbortAction {
+		request, err := privilegedwire.DecodeRequest[jailer.VMLaunchResult](ctx, reader, action, 0)
+		if err != nil {
+			return deliverOperationError(ctx, endpoint, action, err, deps)
+		}
+		if err := requireRequestEOF(ctx, reader); err != nil {
+			return deliverOperationError(ctx, endpoint, action, err, deps)
+		}
+		result, err := server.Abort(ctx, caller.uid, caller.gid, request.Body)
+		if err != nil {
+			return deliverOperationError(ctx, endpoint, action, err, deps)
+		}
+		if err := result.Validate(jailer.VMCleanupRequest{VMID: request.Body.VMID}); err != nil {
+			return deliverOperationError(ctx, endpoint, action, err, deps)
+		}
+		return deliverOperationSuccess(ctx, endpoint, action, result, deps)
+	}
 	request, err := privilegedwire.DecodeRequest[jailer.VMCleanupRequest](ctx, reader, action, 0)
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
@@ -81,14 +104,7 @@ func handleVMCleanup(
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	server := jailer.NewVMLifecycleServer()
-	var result jailer.VMCleanupResult
-	switch action {
-	case jailer.VMAbortAction:
-		result, err = server.Abort(ctx, caller.uid, caller.gid, request.Body)
-	case jailer.VMCleanupAction:
-		result, err = server.Cleanup(ctx, caller.uid, caller.gid, request.Body)
-	}
+	result, err := server.Cleanup(ctx, caller.uid, caller.gid, request.Body)
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}

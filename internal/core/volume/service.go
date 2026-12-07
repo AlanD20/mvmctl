@@ -79,6 +79,7 @@ func (s *Service) ResizeDisk(
 	ctx context.Context,
 	vol *model.VolumeItem,
 	newSizeBytes int64,
+	admit func(context.Context, []*model.VMItem) error,
 ) (*model.VolumeItem, error) {
 	if newSizeBytes <= 0 {
 		return nil, errs.New(errs.CodeVolumeResizeFailed, "volume growth requires a positive logical size")
@@ -88,17 +89,26 @@ func (s *Service) ResizeDisk(
 		return nil, err
 	}
 	var size int64
-	err = s.repo.GrowConfiguredVolume(ctx, vol.ID, func(ctx context.Context) (int64, error) {
-		result, err := jailer.NewProtectedVolumeClient().Grow(ctx, jailer.ProtectedVolumeGrowRequest{
-			CacheRoot: cacheRoot, VolumeID: vol.ID, TargetBytes: uint64(newSizeBytes),
-		})
-		if err != nil {
-			slog.Error("grow authoritative volume storage", "volume_id", vol.ID, "error", err)
-			return 0, err
-		}
-		size = int64(result.LogicalBytes)
-		return size, nil
-	})
+	err = s.repo.GrowConfiguredVolume(
+		ctx,
+		vol.ID,
+		func(ctx context.Context, references []*model.VMItem) (int64, error) {
+			if len(references) != 0 {
+				if err := admit(ctx, references); err != nil {
+					return 0, err
+				}
+			}
+			result, err := jailer.NewProtectedVolumeClient().Grow(ctx, jailer.ProtectedVolumeGrowRequest{
+				CacheRoot: cacheRoot, VolumeID: vol.ID, TargetBytes: uint64(newSizeBytes),
+			})
+			if err != nil {
+				slog.Error("grow authoritative volume storage", "volume_id", vol.ID, "error", err)
+				return 0, err
+			}
+			size = int64(result.LogicalBytes)
+			return size, nil
+		},
+	)
 	if err != nil {
 		if size != 0 {
 			slog.Error("update grown volume projection", "volume_id", vol.ID, "error", err)

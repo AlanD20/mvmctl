@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 
 	"golang.org/x/sys/unix"
 
@@ -46,74 +45,51 @@ func (receipt GuestControlAliasAcknowledgement) validate() error {
 	return (guestcontrolwire.FloatingIPAliasAck{SchemaVersion: 1, Feature: "floating_ip_alias_ack", SessionID: receipt.SessionID, SnapshotID: receipt.SnapshotID, Digest: receipt.Digest, Accepted: true}).Validate()
 }
 
-// RecordFloatingIPAliasAcknowledgement accepts only this session's private confirmed ACK and exact current worker.
-// All root locks are acquired after the network snapshot and transport exchange have completed.
+// RecordFloatingIPAliasAcknowledgement accepts only this stream's confirmed ACK and current worker.
+// The caller retains the VM parent from its post-ACK grant and alias observation. An idle worker
+// stops advertising readiness before that parent is released to a concurrent grant publisher.
 func (session *GuestControlSession) RecordFloatingIPAliasAcknowledgement(
 	ctx context.Context,
+	admission *FloatingIPAdmissionLease,
 	setup GuestControlWorkerSetup,
 	snapshot guestcontrolwire.FloatingIPAliasSnapshot,
-) (returnErr error) {
+	idle bool,
+) error {
 	if ctx == nil || session == nil || session.state == nil {
 		return instanceValidationError("operator alias ACK session is unavailable")
+	}
+	if idle && len(snapshot.Aliases) != 0 {
+		return instanceValidationError("cannot retire a worker with current operator aliases")
 	}
 	digest, err := snapshot.Digest()
 	if err != nil {
 		return err
 	}
-	session.state.mu.Lock()
-	confirmed := session.state.aliasConfirmed
-	valid := !session.state.closed && session.state.principal == setup.Principal && confirmed != nil &&
-		confirmed.SnapshotID == snapshot.ID &&
-		confirmed.Digest == digest
-	var ack guestcontrolwire.FloatingIPAliasAck
-	if valid {
-		ack = *confirmed
-	}
-	session.state.mu.Unlock()
-	if !valid {
-		return instanceValidationError("operator alias ACK is not confirmed on this session")
-	}
-	p := setup.Principal
-	admission, err := NewFloatingIPAdmissionServer().Open(ctx, p.OwnerUID, p.OwnerGID, FloatingIPAdmissionRequest{VMID: p.VMID})
-	if err != nil {
-		return err
-	}
-	defer func() { returnErr = errors.Join(returnErr, admission.Release(context.WithoutCancel(ctx))) }()
-	lease, err := NewGuestControlWorkerServer().Lock(ctx, admission)
-	if err != nil {
-		return err
-	}
-	defer func() { returnErr = errors.Join(returnErr, lease.Release(context.WithoutCancel(ctx))) }()
-	state := lease.state
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if err := state.ready(ctx); err != nil {
-		return err
-	}
-	record := state.store.record
-	if !state.store.found || state.principal != p || record.principal() != p || record.Generation != setup.Generation ||
-		record.Phase != "ready" ||
-		record.Process == nil ||
-		record.Process.PID != os.Getpid() {
-		return instanceValidationError("operator alias ACK worker is no longer current")
-	}
-	fd, absent, err := reopenGuestControlWorkerProcess(ctx, record)
-	if err != nil {
-		return err
-	}
-	if absent {
-		return instanceValidationError("operator alias ACK worker is absent")
-	}
-	defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
-	receipt := GuestControlAliasAcknowledgement{
-		Schema:           1,
-		Principal:        p,
-		WorkerGeneration: setup.Generation,
-		SessionID:        ack.SessionID,
-		SnapshotID:       ack.SnapshotID,
-		Digest:           ack.Digest,
-	}
-	return state.store.writeAliasAcknowledgement(ctx, receipt)
+	return admission.withGuestControlWorkerRecord(ctx, setup, "ready", func(state *guestControlWorkerLeaseState) error {
+		stream := session.state
+		stream.mu.Lock()
+		defer stream.mu.Unlock()
+		ack := stream.aliasConfirmed
+		if stream.closed || stream.principal != setup.Principal || ack == nil ||
+			ack.SessionID != state.store.record.SessionID || ack.SnapshotID != snapshot.ID || ack.Digest != digest {
+			return instanceValidationError("operator alias ACK is not confirmed on the current session")
+		}
+		receipt := GuestControlAliasAcknowledgement{
+			Schema:           1,
+			Principal:        setup.Principal,
+			WorkerGeneration: setup.Generation,
+			SessionID:        ack.SessionID,
+			SnapshotID:       ack.SnapshotID,
+			Digest:           ack.Digest,
+		}
+		if err := state.store.writeAliasAcknowledgement(ctx, receipt); err != nil {
+			return err
+		}
+		if !idle {
+			return nil
+		}
+		return state.store.markStopping(ctx)
+	})
 }
 
 func (lease *GuestControlWorkerLease) FloatingIPAliasAcknowledgement(
@@ -146,7 +122,7 @@ func (lease *GuestControlWorkerLease) FloatingIPAliasAcknowledgement(
 	if err != nil || !found {
 		return GuestControlAliasAcknowledgement{}, false, err
 	}
-	if receipt.Principal != state.principal || receipt.WorkerGeneration != record.Generation {
+	if !floatingIPAliasAcknowledgementMatchesSession(record, receipt) {
 		return GuestControlAliasAcknowledgement{}, false, nil
 	}
 	return receipt, true, nil
@@ -201,8 +177,7 @@ func admitFloatingIPAliasCleanupAcknowledgement(
 	if err := receipt.validate(); err != nil {
 		return false, err
 	}
-	if record.principal() != principal || receipt.Principal != principal ||
-		receipt.WorkerGeneration != record.Generation ||
+	if record.principal() != principal || !floatingIPAliasAcknowledgementMatchesSession(record, receipt) ||
 		record.Phase != "ready" && record.Phase != "stopped" {
 		return false, nil
 	}
@@ -216,6 +191,13 @@ func admitFloatingIPAliasCleanupAcknowledgement(
 		return false, err
 	}
 	return receipt.Digest == digest, nil
+}
+
+func floatingIPAliasAcknowledgementMatchesSession(
+	record guestControlWorkerRecord, receipt GuestControlAliasAcknowledgement,
+) bool {
+	return record.SessionID != "" && receipt.SessionID == record.SessionID &&
+		receipt.Principal == record.principal() && receipt.WorkerGeneration == record.Generation
 }
 
 func (store *guestControlWorkerStore) readAliasAcknowledgement(
@@ -283,7 +265,7 @@ func (store *guestControlWorkerStore) writeAliasAcknowledgement(
 		return instanceAtomicError("encode bounded operator alias ACK", err)
 	}
 	d := store.directories
-	name, fd, err := createInstanceRecordTemp(ctx, d)
+	name, fd, err := store.createStage(ctx)
 	if err != nil {
 		return err
 	}

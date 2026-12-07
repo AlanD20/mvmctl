@@ -12,7 +12,8 @@ import (
 const (
 	VMExecPolicyApplyAction  = "exec-policy-apply"
 	VMExecPolicyRemoveAction = "exec-policy-remove"
-	VMExecPolicyListAction   = "exec-policy-list"
+	VMExecPolicyListAction   = firewall.VMExecPolicyListAction
+	VMExecPolicySelectAction = "exec-policy-remove-selected"
 )
 
 type VMExecPolicyApplyRequest struct {
@@ -102,25 +103,28 @@ func RemoveVMExecPolicy(ctx context.Context, request VMExecPolicyRemoveRequest) 
 	return err
 }
 
-type VMExecPolicyListRequest struct{}
-
-type VMExecPolicyListResult struct {
-	Policies []firewall.ExecPolicyIntent `json:"policies"`
+// SelectVMExecPolicy resolves or revokes the authenticated operator's selection.
+func SelectVMExecPolicy(
+	ctx context.Context, request firewall.PolicyRemovalRequest,
+) (firewall.PolicyRemovalResult, error) {
+	if err := request.Validate(); err != nil {
+		return firewall.PolicyRemovalResult{}, err
+	}
+	return exchangeTrustedRelease(ctx, NewTrustedReleaseClient(), VMExecPolicySelectAction, request, nil, 0,
+		func(result firewall.PolicyRemovalResult) error { return result.Validate(request) })
 }
 
+type VMExecPolicyListRequest = firewall.PolicyInventoryRequest
+
+type VMExecPolicyListResult = firewall.PolicyInventoryPage[firewall.ExecPolicyIntent]
+
 func ListVMExecPolicies(ctx context.Context) ([]firewall.ExecPolicyIntent, error) {
-	result, err := exchangeTrustedRelease(
-		ctx, NewTrustedReleaseClient(), VMExecPolicyListAction, VMExecPolicyListRequest{}, nil, 0,
-		func(result VMExecPolicyListResult) error {
-			for _, policy := range result.Policies {
-				if policy.OwnerUID != uint32(os.Getuid()) || !validateExecPolicyID(policy.ID) {
-					return instanceValidationError("execution policy listing differs from its owner")
-				}
-			}
-			return nil
-		},
-	)
-	return result.Policies, err
+	client := NewTrustedReleaseClient()
+	return firewall.ReadPolicyInventory(ctx, uint32(os.Getuid()),
+		func(ctx context.Context, request VMExecPolicyListRequest) (VMExecPolicyListResult, error) {
+			return exchangeTrustedRelease(ctx, client, VMExecPolicyListAction, request, nil, 0,
+				func(VMExecPolicyListResult) error { return nil })
+		})
 }
 
 func validateExecPolicyID(id string) bool {

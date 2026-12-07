@@ -65,6 +65,50 @@ func TestBaselineInitializesOnce(t *testing.T) {
 	assert.Empty(t, retired)
 }
 
+func TestPendingMigrationsDuringFirstInitialization(t *testing.T) {
+	const baseline = "001_baseline_0_3.sql"
+	// Repeat the commit boundary on fresh databases on separate WAL connections.
+	for attempt := range 24 {
+		t.Run(fmt.Sprintf("attempt %d", attempt+1), func(t *testing.T) {
+			ctx := t.Context()
+			writer := newMigrationDatabase(t)
+			reader := db.New(writer.Path())
+			t.Cleanup(func() { require.NoError(t, reader.Close()) })
+
+			pending, err := reader.GetPendingMigrations(ctx)
+			require.NoError(t, err)
+			require.Equal(t, []string{baseline}, pending)
+			require.NoError(t, writer.DB().PingContext(ctx))
+
+			type migrationResult struct {
+				applied int
+				err     error
+			}
+			written := make(chan migrationResult, 1)
+			go func() {
+				applied, err := writer.RunMigrationsCtx(ctx)
+				written <- migrationResult{applied: applied, err: err}
+			}()
+			for {
+				pending, err := reader.GetPendingMigrations(ctx)
+				if assert.NoError(t, err) && len(pending) != 0 {
+					assert.Equal(t, []string{baseline}, pending)
+				}
+				select {
+				case result := <-written:
+					require.NoError(t, result.err)
+					require.Equal(t, 1, result.applied)
+					pending, err = reader.GetPendingMigrations(ctx)
+					require.NoError(t, err)
+					assert.Empty(t, pending)
+					return
+				default:
+				}
+			}
+		})
+	}
+}
+
 func TestBaselineRejectsUnrecognizedDatabaseWithoutChanges(t *testing.T) {
 	checks := map[string]func(context.Context, *db.Handle) error{
 		"pending": func(ctx context.Context, handle *db.Handle) error {

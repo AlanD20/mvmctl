@@ -23,6 +23,7 @@ func commitPersistentOutputs(ctx context.Context, state *managedVMPersistentOutp
 			}
 		}
 	}
+	syncExistingDirectory := false
 	for index := range state.outputs {
 		if err := ctx.Err(); err != nil {
 			return persistentOutputError("prepare persistent outputs", err)
@@ -53,6 +54,17 @@ func commitPersistentOutputs(ctx context.Context, state *managedVMPersistentOutp
 		if err := state.deps.fsync(context.WithoutCancel(ctx), output.fd); err != nil {
 			state.durabilityUncertain = true
 			return persistentOutputError("sync truncated persistent output", err)
+		}
+		if output.name == managedPersistentLog || output.name == managedPersistentMetrics {
+			syncExistingDirectory = true
+		}
+	}
+	// A previous link may be visible despite a failed directory sync. Commit the pinned parent
+	// before launch records a reopened log or metrics inode as required cleanup authority.
+	if syncExistingDirectory {
+		if err := state.deps.fsync(context.WithoutCancel(ctx), state.vmDirectoryFD); err != nil {
+			state.durabilityUncertain = true
+			return persistentOutputError("sync existing persistent output directory", err)
 		}
 	}
 	if err := ctx.Err(); err != nil {

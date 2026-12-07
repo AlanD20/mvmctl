@@ -18,7 +18,8 @@ import (
 
 // KernelState is the persisted state for a kernel step.
 type KernelState struct {
-	KernelID string `yaml:"kernel_id"`
+	KernelID       string `yaml:"kernel_id"`
+	DefaultPending bool   `yaml:"default_pending,omitempty"`
 }
 
 // KernelStep implements workflow.Step for pulling kernels.
@@ -68,7 +69,6 @@ func (s *KernelStep) Apply(
 				s.Name(),
 			)
 		}
-		lookup = prior.KernelID
 	} else if selected := s.inputSpec.GetString("existing"); selected != "" {
 		lookup = selected
 	}
@@ -76,7 +76,13 @@ func (s *KernelStep) Apply(
 	wasCreated := saved.Meta.WasCreated
 
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "checking if exists"})
-	existing, err := s.op.KernelGet(ctx, lookup)
+	var existing *model.KernelItem
+	var err error
+	if prior != nil {
+		existing, err = s.op.KernelGetExact(ctx, inputs.ExactResourceID(prior.KernelID))
+	} else {
+		existing, err = s.op.KernelGet(ctx, lookup)
+	}
 	if err != nil && !errs.IsNotFound(err) {
 		return errs.WrapMsg(
 			errs.CodeDatabaseError,
@@ -92,38 +98,53 @@ func (s *KernelStep) Apply(
 	}
 	if existing != nil {
 		onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "already exists, skipping"})
-		s.saved = &KernelState{
-			KernelID: existing.ID,
-		}
-		s.meta = model.ResourceMeta{
-			WasCreated: wasCreated,
-			SpecHash:   s.specHash,
-		}
-		state.Set(s.Name(), s.saved)
-		if err := write(ctx, s.StateData()); err != nil {
-			return fmt.Errorf("persist step state after skip: %w", err)
-		}
-		return nil
+		pending := s.input.SetDefault && (prior == nil || prior.DefaultPending)
+		return s.recordKernel(ctx, state, write, existing, wasCreated, pending)
 	}
 
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "pulling kernel"})
 	// Wrap onProgress to inject step name into API-level progress events.
 	stepProgress := func(e event.Progress) { e.Phase = s.Name(); onProgress(e) }
-	krnl, err := s.op.KernelPull(ctx, s.input, stepProgress)
+	pull := s.input
+	pull.SetDefault = false
+	krnl, err := s.op.KernelPull(ctx, pull, stepProgress)
 	if err != nil {
 		return err
 	}
 
-	s.saved = &KernelState{
-		KernelID: krnl.ID,
+	return s.recordKernel(ctx, state, write, krnl, true, s.input.SetDefault)
+}
+
+func (s *KernelStep) recordKernel(
+	ctx context.Context,
+	state *workflow.SharedState,
+	write workflow.StateWriter,
+	item *model.KernelItem,
+	wasCreated bool,
+	defaultPending bool,
+) error {
+	if item == nil || item.ID == "" {
+		return errs.New(errs.CodeInternal, "kernel pull returned no identity")
 	}
+	s.saved = &KernelState{KernelID: item.ID, DefaultPending: defaultPending}
 	s.meta = model.ResourceMeta{
-		WasCreated: true,
+		WasCreated: wasCreated,
 		SpecHash:   s.specHash,
 	}
 	state.Set(s.Name(), s.saved)
 	if err := write(ctx, s.StateData()); err != nil {
 		return fmt.Errorf("persist step state: %w", err)
+	}
+	if defaultPending {
+		// Record the published identity before default selection. A failed
+		// selection can then be retried without another download or build.
+		if err := s.op.KernelSetDefault(ctx, inputs.KernelInput{ExactID: inputs.ExactResourceID(item.ID)}); err != nil {
+			return err
+		}
+		s.saved.DefaultPending = false
+		if err := write(ctx, s.StateData()); err != nil {
+			return fmt.Errorf("persist completed kernel default: %w", err)
+		}
 	}
 	return nil
 }

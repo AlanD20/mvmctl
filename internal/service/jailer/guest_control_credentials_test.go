@@ -75,9 +75,11 @@ func TestGuestControlColdPreparationRetryRetainsRootSelectionAndBindsImport(t *t
 
 func TestGuestControlPreparationPublicationFailureReturnsNoUsableBinding(t *testing.T) {
 	directory, backing := guestControlColdFixture(t)
-	// A foreign/partial next record must be preserved, never repaired into trusted credential authority.
+	// A stage sharing an inode with another file is not a private interrupted write.
+	foreign := filepath.Join(directory, "foreign")
+	require.NoError(t, os.WriteFile(foreign, []byte("foreign bytes"), 0600))
 	next := filepath.Join(directory, guestControlBindingLeaf+".next")
-	require.NoError(t, os.WriteFile(next, []byte("foreign bytes"), 0600))
+	require.NoError(t, os.Link(foreign, next))
 	_, _, err := prepareColdGuestControl(t.Context(), backing)
 	require.Error(t, err)
 	_, err = os.Stat(filepath.Join(directory, guestControlBindingLeaf))

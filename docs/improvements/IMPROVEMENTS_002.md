@@ -31,21 +31,23 @@
       [CONTEXT.md](../../CONTEXT.md). This replaces the earlier plain bridge/TAP design; it does not establish full
       runtime qualification or support for arbitrary VLAN/isolation modes.
 - [x] constrain TAP FORWARD rules to bridge subnet
-    - ✅ **IMPLEMENTED** — `AddTapFirewallRules()` via `NewTapForwardRules()` constrains FORWARD rules to bridge subnet, matching `EnsureNAT()`.
+    - ✅ **IMPLEMENTED** — Typed firewall rules bind guest traffic to admitted interfaces and addresses. Traffic
+      policy grants control reachability between managed VMs.
 
 ## Codebase Maintainability
 
 - [x] replace yaml_id references with internal id
     - ✅ **IMPLEMENTED** — Zero matches found. Clean: YAML slug → SHA256 hash.
-- [ ] centralize all tool usage (ip, iptables, etc.) in utility files
-    - **❌ (~35%)** — Read-only ip/iptables queries centralized in `internal/lib/network/`. iptables rule management centralized in `internal/lib/firewall/`. blkid centralized in `internal/lib/system/block.go` (`DetectFilesystemType`, `DetectFilesystemUUID`). Destructive ops + sfdisk/losetup/mount/visudo still scattered as direct subprocess calls across 6+ files.
+- [ ] centralize tool calls at their owning boundaries
+    - Managed topology and firewall changes use the typed adapters in `internal/service/network/` and
+      `internal/service/firewall/`. Filesystem detection uses `internal/lib/system/block.go`.
 
 ## CLI
 
 - [x] add confirmation to mvm cache prune including all sub commands
     - ✅ **IMPLEMENTED** — All prune subcommands prompt `common.Cli.PromptConfirm(ctx, "Continue?", true)`. `--force/-f` bypasses.
 - [ ] --debug propagates -v to subprocess tools
-    - **❌ NOT IMPLEMENTED** — `--debug` sets Go slog level but zero propagation to ssh/ip/iptables subprocess calls.
+    - **❌ NOT IMPLEMENTED** — `--debug` sets the Go slog level. Subprocess flags remain tool-specific.
 - [x] rename configure.py to init
     - ✅ **IMPLEMENTED** — `internal/cli/init.go` registered as `init` command.
 

@@ -79,7 +79,8 @@ type generationRecordFileEvidence struct {
 }
 
 type generationRecordStore struct {
-	state *generationRecordStoreState
+	state   *generationRecordStoreState
+	absence *hostResetStoreAbsence
 }
 
 type generationRecordStoreState struct {
@@ -92,6 +93,20 @@ type generationRecordStoreState struct {
 	active     bool
 	released   bool
 	releaseErr error
+}
+
+// CALLER MUST HOLD: state.mu. Publication writers sync the file before rename; the retained
+// directory and managed ancestors may still need sealing after a failed publication or mkdir sync.
+func (state *generationRecordStoreState) syncPublication(ctx context.Context) error {
+	for index := len(state.retained) - 1; index >= 2; index-- {
+		if err := ctx.Err(); err != nil {
+			return generationAuthorityError("sync firewall authority directory", err, nil)
+		}
+		if err := state.deps.fsync(ctx, state.retained[index]); err != nil {
+			return generationAuthorityError("sync firewall authority directory", err, nil)
+		}
+	}
+	return nil
 }
 
 func productionGenerationRecordStorePolicy() generationRecordStorePolicy {

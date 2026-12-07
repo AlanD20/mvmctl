@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/lib/model"
 )
@@ -23,6 +24,8 @@ func TestPublishVMLabelMetadataPreservesRevisionAndForgetsAfterRetirement(t *tes
 	binding := testGenerationRecordBinding()
 	record := mustCommittedGenerationRecord(t, binding, generationRecordIdentityFromCompiled(compiled))
 	recordEvidence, err := store.create(ctx, record)
+	require.NoError(t, err)
+	_, _, err = store.writeIntent(ctx, nil, generationRecordFileEvidence{}, initialIntentJournal(binding))
 	require.NoError(t, err)
 	vmID := strings.Repeat("a", 32)
 	labels, observedRevision, err := readCommittedVMLabels(ctx, store, 1000, vmID)
@@ -182,4 +185,71 @@ func readCommittedVMLabels(
 		return nil, 0, err
 	}
 	return readVMLabels(intent, ownerUID, vmID)
+}
+
+// A dormant policy's logical identity lives in the journal even when no active endpoint matches it.
+func TestDormantPolicyRetrySealsTheCommittedIntentJournal(t *testing.T) {
+	t.Parallel()
+	for name, present := range map[string]bool{"ensure existing": true, "remove absent": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			root := prepareGenerationRecordTestRoot(t)
+			store, failDirectorySync := openGenerationStoreWithDirectorySyncFailure(t, root)
+			binding := testGenerationRecordBinding()
+			empty, err := compileGeneration(generationIntent{})
+			require.NoError(t, err)
+			record := committedRecordForCompiled(t, empty)
+			recordProof, err := store.create(ctx, record)
+			require.NoError(t, err)
+			_, policy := labelTrafficTestIntent(t)
+			dormant := Intent{LabelTrafficPolicies: []LabelTrafficPolicy{policy}}
+			initial, retained := initialIntentJournal(binding), initialIntentJournal(binding)
+			if present {
+				retained.Before, retained.Target = dormant, dormant
+			} else {
+				initial.Before, initial.Target = dormant, dormant
+			}
+			raw, proof, err := store.writeIntent(ctx, nil, generationRecordFileEvidence{}, initial)
+			require.NoError(t, err)
+			failDirectorySync(true)
+			_, _, err = store.writeIntent(ctx, raw, proof, retained)
+			require.ErrorIs(t, err, unix.EIO)
+			require.NoError(t, store.Release(ctx))
+
+			store, failDirectorySync = openGenerationStoreWithDirectorySyncFailure(t, root)
+			kernel := &fakeKernelGenerationApplication{}
+			global := &fakeFirewallGlobalAuthority{}
+			lease := &persistentGenerationLease{state: &persistentGenerationLeaseState{
+				global: global, lock: &global.lock, store: store, active: true,
+			}}
+			failDirectorySync(true)
+			_, err = admitLogicalPolicyMutation(ctx, store, kernel, lease, binding)
+			require.ErrorIs(t, err, unix.EIO)
+			assert.Empty(t, kernel.events)
+
+			failDirectorySync(false)
+			mutation, err := admitLogicalPolicyMutation(ctx, store, kernel, lease, binding)
+			require.NoError(t, err)
+			assert.Empty(t, kernel.events)
+			assert.Equal(
+				t,
+				generationRecordIdentityFromCompiled(empty),
+				generationRecordIdentityFromCompiled(mutation.compiled),
+			)
+			_, proof, found, err := store.read(ctx)
+			require.NoError(t, err)
+			assert.True(t, found)
+			assert.Equal(t, recordProof, proof)
+			if !present {
+				assert.Empty(t, mutation.before.LabelTrafficPolicies)
+				return
+			}
+			require.Len(t, mutation.before.LabelTrafficPolicies, 1)
+			got := mutation.before.LabelTrafficPolicies[0]
+			assert.Equal(t, policy.OwnerUID, got.OwnerUID)
+			assert.Equal(t, policy.ID, got.ID)
+			assert.Equal(t, policy.Incarnation, got.Incarnation)
+		})
+	}
 }

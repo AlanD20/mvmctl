@@ -181,6 +181,53 @@ func TestLoopMountClientRejectsInvalidImageRequestsWithoutExchange(t *testing.T)
 	}
 }
 
+func TestLoopMountClientIdentifiesOnlyConfirmedUnstartedInspection(t *testing.T) {
+	request := ImageInspectRequest{
+		CacheLocator:       "/srv/mvm-cache",
+		ImageID:            testImageID,
+		ExpectedImageBytes: 256 << 20,
+		Filesystem:         FilesystemExt4,
+	}
+	diagnostic := errs.New(errs.CodeProcessError, "could not launch privileged process")
+	remoteErr := errs.New(errs.CodeProcessError, "receiver error", errs.WithDetails(map[string]any{
+		"action": ImageInspectAction, "process_started": false, "outcome_unknown": false,
+	}))
+	tests := map[string]struct {
+		outcome         privilegedExchangeOutcome
+		wantDidNotStart bool
+	}{
+		"launch failed": {
+			outcome:         &fakeLoopMountOutcome{diagnostic: diagnostic},
+			wantDidNotStart: true,
+		},
+		"missing outcome": {},
+		"no diagnostic":   {outcome: &fakeLoopMountOutcome{}},
+		"started and interrupted": {
+			outcome: &fakeLoopMountOutcome{started: true, diagnostic: diagnostic},
+		},
+		"contradictory EOF": {
+			outcome: &fakeLoopMountOutcome{responseEOF: true, diagnostic: diagnostic},
+		},
+		"receiver error with matching details": {
+			outcome: &fakeLoopMountOutcome{
+				started: true, responseEOF: true, response: encodeLoopMountError(t, ImageInspectAction, remoteErr),
+			},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			client := newClientWithExchanger(&fakeLoopMountExchanger{exchange: func(
+				context.Context, *system.PrivilegedControlRequest,
+			) privilegedExchangeOutcome {
+				return test.outcome
+			}})
+			_, err := client.InspectImage(t.Context(), request)
+			require.Error(t, err)
+			assert.Equal(t, test.wantDidNotStart, ImageInspectionDidNotStart(err))
+		})
+	}
+}
+
 // Rationale: InspectImage and OptimizeImage own distinct result validators. A valid transport envelope is not
 // authoritative until the exact capability callback re-admits its identity, filesystem, OS, and size semantics.
 func TestLoopMountClientRejectsInvalidImageSuccessResponses(t *testing.T) {

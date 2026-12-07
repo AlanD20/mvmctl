@@ -173,6 +173,79 @@ func TestPersistentOutputPublicationFailureBoundaries(t *testing.T) {
 	}
 }
 
+// A visible link from an interrupted launch still needs the exact directory synced on the next launch.
+func TestPersistentOutputReplaySealsExistingDirectory(t *testing.T) {
+	t.Parallel()
+	fixture := newPersistentOutputResources(t)
+	managed := fixture.managed
+	fixture.write(t, "firecracker.console.log", "previous console")
+	var parent unix.Stat_t
+	require.NoError(t, unix.Stat(fixture.directory, &parent))
+	fault := errors.New("injected output directory sync failure")
+	logPath := filepath.Join(fixture.directory, "firecracker.log")
+	var published unix.Stat_t
+	cases := []struct {
+		name           string
+		failParentSync bool
+	}{
+		{name: "publication", failParentSync: true},
+		{name: "reopen with sync failure", failParentSync: true},
+		{name: "reopen with successful sync"},
+	}
+	for index, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cache, err := pinManagedCache(ctx, managed.deps, managed.policy, managed.caller, managed.locator)
+			require.NoError(t, err)
+			deps := fixture.deps
+			realSync := deps.fsync
+			deps.fsync = func(ctx context.Context, fd int) error {
+				var stat unix.Stat_t
+				if err := unix.Fstat(fd, &stat); err != nil {
+					return err
+				}
+				if tc.failParentSync && stat.Dev == parent.Dev && stat.Ino == parent.Ino {
+					return fault
+				}
+				return realSync(ctx, fd)
+			}
+			outputs, err := managedPersistentOutputNames(managedPersistentMetricsDisabled)
+			require.NoError(t, err)
+			state := &managedVMPersistentOutputState{
+				deps: deps, cache: cache, owner: managed.caller, vmDirectoryFD: -1, outputs: outputs,
+			}
+			lease := &managedVMPersistentOutputLease{state: state}
+			t.Cleanup(func() { require.NoError(t, lease.Release(context.Background())) })
+			err = func() error {
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				if err := admitManagedPersistentOutputs(ctx, state, testVMID); err != nil {
+					return err
+				}
+				return annotatePersistentOutputError(commitPersistentOutputs(ctx, state), state)
+			}()
+			if tc.failParentSync {
+				require.ErrorIs(t, err, fault)
+				assert.Equal(t, true, errs.AsDomainError(err).Details["durability_uncertain"])
+				require.Error(t, lease.requireReady())
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, lease.requireReady())
+			}
+			var current, retained unix.Stat_t
+			require.NoError(t, unix.Lstat(logPath, &current))
+			require.NoError(t, unix.Fstat(state.outputs[0].fd, &retained))
+			if index == 0 {
+				published = current
+			}
+			assert.Equal(t, published.Dev, current.Dev)
+			assert.Equal(t, published.Ino, current.Ino)
+			assert.Equal(t, published.Dev, retained.Dev)
+			assert.Equal(t, published.Ino, retained.Ino)
+		})
+	}
+}
+
 func TestPersistentOutputPublicationNeverReplacesConcurrentLeaf(t *testing.T) {
 	t.Parallel()
 	fixture := newPersistentOutputFixture(t)

@@ -109,7 +109,7 @@ type ImageInspectRequest struct {
 	Filesystem         Filesystem `json:"filesystem"`
 }
 
-// ImageInspectResult is the bounded detected OS identity for one staging image.
+// ImageInspectResult reports the detected OS identity, or an empty OSType if both OS release leaves are absent.
 type ImageInspectResult struct {
 	ImageID string `json:"image_id"`
 	OSType  string `json:"os_type"`
@@ -153,7 +153,7 @@ func (request VMProvisionRequest) Validate() error {
 	if err := request.Filesystem.Validate(); err != nil {
 		return err
 	}
-	if request.Filesystem == FilesystemXFS && request.Plan.ResizeBytes != 0 {
+	if request.Filesystem == FilesystemXFS && request.Plan.ResizeBytes > request.ExpectedRootfsBytes {
 		return validationError("managed XFS resize is unsupported; use the existing filesystem capacity")
 	}
 	return request.Plan.Validate(request.ExpectedRootfsBytes)
@@ -263,8 +263,11 @@ func (setup SSHSetup) Validate() error {
 
 // Validate enforces the bounded guest-agent configuration.
 func (setup AgentSetup) Validate() error {
-	if setup.Port < 1 || setup.Port > 65535 {
+	if setup.Port == 0 {
 		return validationError("managed VM agent port is outside the supported range")
+	}
+	if err := validators.VMExecVsockPort(setup.Port); err != nil {
+		return validationError("managed VM agent port: " + err.Error())
 	}
 	if !validUUIDV4(setup.Token) {
 		return validationError("managed VM agent token must be a canonical UUIDv4")
@@ -373,7 +376,7 @@ func (result ImageInspectResult) Validate(request ImageInspectRequest) error {
 	if result.ImageID != request.ImageID {
 		return validationError("managed image inspection result ID does not match request")
 	}
-	if !validOSIdentifier(result.OSType) {
+	if result.OSType != "" && !validOSIdentifier(result.OSType) {
 		return validationError("managed image inspection OS identifier is invalid")
 	}
 	return nil

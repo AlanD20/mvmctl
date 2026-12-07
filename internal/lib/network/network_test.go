@@ -286,14 +286,20 @@ func TestGenerateMAC(t *testing.T) {
 	})
 }
 
-// Rationale: VM creation passes generated MACs to a privileged launch boundary that requires
-// canonical lower-case EUI-48 text, while the configurable default prefix is upper-case.
-func TestVMGenerateMACUsesCanonicalLowercase(t *testing.T) {
+func TestVMGenerateMACDerivesCanonicalIdentity(t *testing.T) {
 	t.Parallel()
 
-	for _, prefix := range []string{"", "02:FC", "02:fc"} {
-		got := libnet.VMGenerateMAC(prefix)
-		assert.Regexp(t, `^02:fc(:[0-9a-f]{2}){4}$`, got, "prefix %q", prefix)
+	const ownerUID = 1000
+	const vmID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	// ADR-0017's v1 digest for this owner and VM starts with 1c9739ee.
+	for name, tc := range map[string]struct{ prefix, want string }{
+		"omitted": {"", "02:fc:1c:97:39:ee"},
+		"default": {"02:FC", "02:fc:1c:97:39:ee"},
+		"custom":  {"06:AB", "06:ab:1c:97:39:ee"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, libnet.VMGenerateMAC(ownerUID, vmID, tc.prefix))
+		})
 	}
 }
 

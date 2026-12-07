@@ -9,14 +9,17 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"mvmctl/internal/lib/instancerecord"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
 )
 
 const (
-	instanceRecordSchemaVersion = uint32(7)
-	maxInstanceRecordBytes      = 16 * 1024
+	instanceRecordSchemaVersion = instancerecord.SchemaVersion
+	maxInstanceRecordBytes      = instancerecord.MaxRecordBytes
 )
+
+const maxSnapshotInstanceRecordBytes = instancerecord.MaxSnapshotRecordBytes
 
 var (
 	authorityHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -25,28 +28,36 @@ var (
 	)
 )
 
-type instanceLifecycle string
+type instanceLifecycle = instancerecord.Lifecycle
 
 const (
-	instanceLifecycleLaunching instanceLifecycle = "launching"
-	instanceLifecycleActive    instanceLifecycle = "active"
-	instanceLifecycleCleaning  instanceLifecycle = "cleaning"
-	instanceLifecycleCleaned   instanceLifecycle = "cleaned"
+	instanceLifecycleLaunching = instancerecord.Launching
+	instanceLifecycleActive    = instancerecord.Active
+	instanceLifecycleCleaning  = instancerecord.Cleaning
+	instanceLifecycleCleaned   = instancerecord.Cleaned
 )
 
-type instanceRetirement string
+type instanceRetirement = instancerecord.Retirement
 
 const (
-	instanceRetirementNone     instanceRetirement = "none"
-	instanceRetirementPending  instanceRetirement = "pending"
-	instanceRetirementComplete instanceRetirement = "complete"
+	instanceRetirementNone     = instancerecord.RetirementNone
+	instanceRetirementPending  = instancerecord.RetirementPending
+	instanceRetirementComplete = instancerecord.RetirementComplete
 )
 
-type instanceRelayKind string
+type instanceRelayKind = instancerecord.RelayKind
 
 const (
-	instanceRelayAbsent  instanceRelayKind = "absent"
-	instanceRelayPresent instanceRelayKind = "present"
+	instanceRelayAbsent  = instancerecord.RelayAbsent
+	instanceRelayPresent = instancerecord.RelayPresent
+)
+
+type instanceRelayLifecycle = instancerecord.RelayLifecycle
+
+const (
+	instanceRelayRunning  = instancerecord.RelayRunning
+	instanceRelayStopping = instancerecord.RelayStopping
+	instanceRelayStopped  = instancerecord.RelayStopped
 )
 
 type instanceCaller struct {
@@ -77,7 +88,9 @@ type instanceLaunchRelay struct {
 }
 
 type launchIntent struct {
+	coldBoot          bool
 	coldLabels        bool
+	captureTopology   bool
 	vmID              string
 	networkPlacement  model.VMNetworkPlacement
 	hostBootID        string
@@ -93,12 +106,17 @@ type instanceLaunchRecord struct {
 	executionIdentity vmExecutionIdentity
 	snapshotID        string
 	outputIdentity    *instanceOutputIdentities
+	jailTree          *instancerecord.JailTree
 	hostBootID        string
 	process           instanceProcessLocator
 	relay             instanceLaunchRelay
+	startupRelay      *instanceActiveRelay
 	cacheIdentity     managedCacheIdentity
 	cacheLocator      managedCacheLocator
 	release           releaseIdentity
+
+	// Bounded, canonical completion for recovery of the original launch generation.
+	snapshotRestoreReceipt string
 }
 
 type instanceOutputIdentities struct {
@@ -162,17 +180,18 @@ type instanceActiveIdentity struct {
 }
 
 type instanceRecord struct {
-	schemaVersion     uint32
-	ownerUID          uint32
-	vmID              string
-	networkPlacement  model.VMNetworkPlacement
-	lifecycle         instanceLifecycle
-	retirement        instanceRetirement
-	launchGeneration  uint64
-	cleanupGeneration uint64
-	stoppedRelease    releaseIdentity
-	launch            *instanceLaunchRecord
-	active            *instanceActiveIdentity
+	schemaVersion      uint32
+	ownerUID           uint32
+	vmID               string
+	networkPlacement   model.VMNetworkPlacement
+	lifecycle          instanceLifecycle
+	retirement         instanceRetirement
+	launchGeneration   uint64
+	cleanupGeneration  uint64
+	topologyCheckpoint *instancerecord.TopologyCheckpoint
+	stoppedRelease     releaseIdentity
+	launch             *instanceLaunchRecord
+	active             *instanceActiveIdentity
 }
 
 func registerLaunchingInstanceRecord(
@@ -196,6 +215,9 @@ func registerLaunchingInstanceRecord(
 	}
 	launchGeneration := uint64(1)
 	cleanupGeneration := uint64(0)
+	if intent.coldBoot && existing == nil {
+		return instanceRecord{}, instanceStateError(intent.vmID, "cold launch requires a previously registered VM")
+	}
 	if existing != nil {
 		if err := validateInstanceRecord(*existing); err != nil {
 			return instanceRecord{}, err
@@ -355,6 +377,7 @@ func completeInstanceRetirement(record instanceRecord) (instanceRecord, error) {
 	}
 	record.retirement = instanceRetirementComplete
 	record.stoppedRelease = releaseIdentity{}
+	record.topologyCheckpoint = nil
 	return record, nil
 }
 
@@ -429,6 +452,11 @@ func validateInstanceRecord(record instanceRecord) error {
 	if record.launchGeneration == 0 {
 		return instanceAtomicError("instance authority launch generation is invalid", nil)
 	}
+	if record.topologyCheckpoint != nil &&
+		(record.retirement == instanceRetirementComplete ||
+			!record.topologyCheckpoint.ValidFor(record.launchGeneration, record.lifecycle)) {
+		return instanceAtomicError("instance topology checkpoint is invalid", nil)
+	}
 	switch record.retirement {
 	case instanceRetirementNone:
 	case instanceRetirementPending:
@@ -481,6 +509,23 @@ func validateInstanceRecord(record instanceRecord) error {
 		}
 		if record.launch.executionIdentity.uid == record.ownerUID {
 			return instanceAtomicError("execution identity must be isolated from the operator", nil)
+		}
+		if record.launch.snapshotRestoreReceipt != "" &&
+			(record.launch.snapshotID == "" || record.lifecycle == instanceLifecycleLaunching) {
+			return instanceAtomicError("unexpected snapshot restore completion evidence", nil)
+		}
+		if tree := record.launch.jailTree; tree != nil &&
+			(!tree.Valid() || (record.active != nil && tree.Directory == nil)) {
+			return instanceAtomicError("instance jail tree receipt is invalid", nil)
+		}
+		if relay := record.launch.startupRelay; relay != nil {
+			if relay.kind != instanceRelayPresent || relay.lifecycle != instanceRelayRunning {
+				return instanceAtomicError("instance startup relay receipt has invalid lifecycle", nil)
+			}
+			if err := validateInstanceActiveRelay(record.ownerUID, record.launch.ownerGID, record.launch.relay.kind,
+				*relay); err != nil {
+				return instanceAtomicError("instance startup relay receipt is invalid", err)
+			}
 		}
 		if err := validateInstanceLaunchRecord(*record.launch); err != nil {
 			return instanceAtomicError(err.Error(), nil)

@@ -49,7 +49,7 @@ func inspectOwnerEndpointReservations(
 	key topologyKey,
 	endpoint endpointL3,
 ) (returnErr error) {
-	addresses, err := floatingIPv4Reservations(ctx, uid, key.networkID)
+	addresses, err := recoverFloatingIPv4Reservations(ctx, uid, key.networkID)
 	if err != nil {
 		return err
 	}
@@ -86,14 +86,11 @@ func inspectOwnerEndpointReservations(
 		return err
 	}
 	store := &networkStoreUID{deps: uid.deps, policy: uid.policy, uid: uid.uid, stateFD: fd}
-	names, err := uid.deps.readDirNames(ctx, fd)
+	names, err := topologyJournalNames(ctx, store)
 	if err != nil {
 		return err
 	}
 	for _, name := range names {
-		if networkStoreTempNamePattern.MatchString(name) {
-			return networkAuthorityCorruptError("unfinished topology publication requires reconciliation", nil)
-		}
 		vmID := strings.TrimSuffix(name, ".json")
 		if name != vmID+".json" || !vmIDPattern.MatchString(vmID) {
 			return networkAuthorityCorruptError("endpoint reservation filename is invalid", nil)

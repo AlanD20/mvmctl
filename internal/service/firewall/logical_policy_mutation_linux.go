@@ -17,9 +17,11 @@ type logicalPolicyMutation struct {
 	lease    *persistentGenerationLease
 	binding  generationRecordBinding
 	before   Intent
+	previous *Intent
 	compiled compiledGeneration
 	raw      []byte
 	evidence generationRecordFileEvidence
+	pristine bool
 }
 
 func withLogicalPolicyMutation(
@@ -59,39 +61,45 @@ func withLogicalPolicyMutation(
 		return err
 	}
 	binding := generationRecordBinding{bootID: bootID, namespace: identity}
-	record, evidence, found, err := store.read(ctx)
-	if err != nil {
-		return err
-	}
-	switch {
-	case !found:
-		_, _, _, intentFound, err := store.readIntent(ctx)
-		if err != nil {
-			return err
-		}
-		if intentFound {
-			return invalidGeneration("firewall intent exists without a generation record")
-		}
-		record, evidence, err = initializeEmptyGeneration(ctx, kernel, store, binding)
-		if err != nil {
-			return err
-		}
-	case record.binding.bootID != binding.bootID:
-		record, evidence, err = retirePriorBootGeneration(ctx, kernel, store, binding, record, evidence)
-		if err != nil {
-			return err
-		}
-	}
 	lease := &persistentGenerationLease{state: &persistentGenerationLeaseState{
-		global: &systemFirewallGlobalAuthority{
-			authority: global,
-		}, lock: lock, store: store, record: cloneGenerationRecord(record), evidence: evidence, active: true,
+		global: &systemFirewallGlobalAuthority{authority: global},
+		lock:   lock, store: store, active: true,
 	}}
-	transaction, err := loadLogicalPolicyMutation(ctx, store, kernel, lease, record, binding)
+	transaction, err := admitLogicalPolicyMutation(ctx, store, kernel, lease, binding)
 	if err != nil {
 		return err
 	}
 	return mutate(transaction)
+}
+
+func admitLogicalPolicyMutation(
+	ctx context.Context, store *generationRecordStore, kernel generationKernelApplication,
+	lease *persistentGenerationLease, binding generationRecordBinding,
+) (*logicalPolicyMutation, error) {
+	record, evidence, found, err := store.read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		empty, err := inspectPristineGeneration(ctx, kernel, store)
+		if err != nil {
+			return nil, err
+		}
+		return &logicalPolicyMutation{
+			store: store, kernel: kernel, lease: lease, binding: binding, compiled: empty, pristine: true,
+		}, nil
+	}
+	switch {
+	case record.binding.bootID != binding.bootID:
+		record, evidence, err = retirePriorBootGeneration(ctx, kernel, store, binding, record, evidence)
+	case record.binding == binding && record.lifecycle == generationRecordBootstrapping:
+		record, evidence, err = finishGenerationBootstrap(ctx, kernel, store, record, evidence)
+	}
+	if err != nil {
+		return nil, err
+	}
+	lease.state.record, lease.state.evidence = cloneGenerationRecord(record), evidence
+	return loadLogicalPolicyMutation(ctx, store, kernel, lease, record, binding)
 }
 
 func loadLogicalPolicyMutation(
@@ -106,7 +114,7 @@ func loadLogicalPolicyMutation(
 		return nil, err
 	}
 	namespace := NamespaceIdentity{Device: binding.namespace.device, Inode: binding.namespace.inode}
-	if found && (journal.BootID != binding.bootID || journal.HostNamespace != namespace) {
+	if !found || journal.BootID != binding.bootID || journal.HostNamespace != namespace {
 		return nil, invalidGeneration("logical firewall journal differs from current binding")
 	}
 	before, err := journal.Before.compile()
@@ -117,6 +125,8 @@ func loadLogicalPolicyMutation(
 	if err != nil {
 		return nil, err
 	}
+	beforeIdentity := generationRecordIdentityFromCompiled(before)
+	targetIdentity := generationRecordIdentityFromCompiled(target)
 	current, compiled := journal.Target, target
 	switch record.lifecycle {
 	case generationRecordApplying:
@@ -124,24 +134,54 @@ func loadLogicalPolicyMutation(
 		if err := requireLogicalPolicyDelta(journal.Before, journal.Target); err != nil {
 			return nil, err
 		}
+		if err := store.sealIntent(ctx, raw, evidence); err != nil {
+			return nil, err
+		}
 		if err := lease.applyCompiledGeneration(ctx, kernel, before, target); err != nil {
 			return nil, err
 		}
 	case generationRecordCommitted:
-		if record.committed == generationRecordIdentityFromCompiled(target) {
+		if record.committed == targetIdentity {
+			// With the same projection on both sides, the journal is the commit boundary for logical intent.
+			if record.committed == beforeIdentity {
+				if err := store.sealIntent(ctx, raw, evidence); err != nil {
+					return nil, err
+				}
+			}
 			break
 		}
-		if record.committed != generationRecordIdentityFromCompiled(before) {
+		if record.committed != beforeIdentity {
 			return nil, invalidGeneration("logical firewall intent differs from committed generation")
 		}
 		current, compiled = journal.Before, before
 	default:
 		return nil, invalidGeneration("logical firewall generation lifecycle is invalid")
 	}
-	return &logicalPolicyMutation{store, kernel, lease, binding, current, compiled, raw, evidence}, nil
+	var previous *Intent
+	if journal.PriorBoot == nil && generationRecordIdentityFromCompiled(compiled) == targetIdentity {
+		previous = &journal.Before
+	}
+	return &logicalPolicyMutation{
+		store: store, kernel: kernel, lease: lease, binding: binding, before: current, previous: previous,
+		compiled: compiled, raw: raw, evidence: evidence,
+	}, nil
 }
 
 func (mutation *logicalPolicyMutation) publish(ctx context.Context, target Intent, execOwner uint32) error {
+	return mutation.publishIntent(ctx, target, execOwner, false)
+}
+
+func (mutation *logicalPolicyMutation) publishPolicyRemoval(
+	ctx context.Context,
+	target Intent,
+	execOwner uint32,
+) error {
+	return mutation.publishIntent(ctx, target, execOwner, true)
+}
+
+func (mutation *logicalPolicyMutation) publishIntent(
+	ctx context.Context, target Intent, execOwner uint32, keepRemovalPredecessor bool,
+) error {
 	if err := requireLogicalPolicyDelta(mutation.before, target); err != nil {
 		return err
 	}
@@ -159,10 +199,30 @@ func (mutation *logicalPolicyMutation) publish(ctx context.Context, target Inten
 		SchemaVersion: intentJournalSchema, BootID: mutation.binding.bootID, HostNamespace: namespace,
 		Before: mutation.before, Target: target,
 	}
-	if sameProjection {
-		// The journal replacement commits the metadata. Both sides must agree
-		// because the kernel generation cannot distinguish the revisions.
+	if sameProjection && !keepRemovalPredecessor {
 		journal.Before = target
+	}
+	// When the kernel identity is unchanged, replacing and sealing the journal
+	// commits its target. A selected removal also retains its predecessor for exact replay.
+	encodedJournal, err := encodeIntentJournal(journal)
+	if err != nil {
+		return err
+	}
+	if mutation.pristine {
+		record, proof, err := initializeEmptyGeneration(ctx, mutation.kernel, mutation.store, mutation.binding)
+		if err != nil {
+			return err
+		}
+		_, raw, evidence, found, err := mutation.store.readIntent(ctx)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return invalidGeneration("firewall bootstrap journal disappeared after publication")
+		}
+		mutation.raw, mutation.evidence = raw, evidence
+		mutation.lease.state.record, mutation.lease.state.evidence = record, proof
+		mutation.pristine = false
 	}
 	// Persist a denial before accepting a label or exec transition that can
 	// change this owner's index. A crash leaves new admissions denied until
@@ -178,11 +238,21 @@ func (mutation *logicalPolicyMutation) publish(ctx context.Context, target Inten
 			return err
 		}
 	}
-	if _, _, err := mutation.store.writeIntent(ctx, mutation.raw, mutation.evidence, journal); err != nil {
+	if _, _, err := mutation.store.writeEncodedIntent(
+		ctx,
+		mutation.raw,
+		mutation.evidence,
+		encodedJournal,
+	); err != nil {
 		return err
 	}
 	if !sameProjection {
-		if err := mutation.lease.applyCompiledGeneration(ctx, mutation.kernel, mutation.compiled, compiled); err != nil {
+		if err := mutation.lease.applyCompiledGeneration(
+			ctx,
+			mutation.kernel,
+			mutation.compiled,
+			compiled,
+		); err != nil {
 			return err
 		}
 	}
@@ -193,7 +263,7 @@ func (mutation *logicalPolicyMutation) publish(ctx context.Context, target Inten
 }
 
 func (mutation *logicalPolicyMutation) recoverExecPolicyIndex(ctx context.Context, ownerUID uint32) error {
-	status, found, err := mutation.store.execPolicyIndexState(ctx, ownerUID)
+	status, found, err := mutation.store.sealCommittedExecPolicyIndex(ctx, ownerUID, mutation.before)
 	if err != nil {
 		return err
 	}

@@ -107,6 +107,41 @@ func validateProcessRecoveryDeps(deps processRecoveryDeps) error {
 	return nil
 }
 
+// recordedProcessAbsentFromNewPIDFD observes a newly opened descriptor before
+// it can confer signal authority. Exit or a different start tick for the same
+// PID establishes process absence only; callers still verify resource state.
+func recordedProcessAbsentFromNewPIDFD(
+	ctx context.Context,
+	deps processRecoveryDeps,
+	pidfd int,
+	locator instanceProcessLocator,
+) (bool, error) {
+	alive, err := deps.pidfdAlive(ctx, pidfd)
+	if err != nil {
+		return false, err
+	}
+	if !alive {
+		return true, nil
+	}
+	derived, deriveErr := deps.deriveLocator(ctx, pidfd)
+	if deriveErr == nil {
+		if derived.pid != locator.pid || derived.startTimeTicks == 0 {
+			return false, fmt.Errorf("reopened pidfd returned an invalid process locator")
+		}
+		if derived.startTimeTicks != locator.startTimeTicks {
+			return true, nil
+		}
+	}
+	alive, err = deps.pidfdAlive(ctx, pidfd)
+	if err != nil {
+		return false, errors.Join(deriveErr, err)
+	}
+	if !alive {
+		return true, nil
+	}
+	return false, deriveErr
+}
+
 func (processes *reopenedRecordedProcesses) reopen(
 	ctx context.Context,
 	locator instanceProcessLocator,

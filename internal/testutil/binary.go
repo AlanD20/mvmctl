@@ -30,11 +30,11 @@ func (r *BinaryRepo) isNotDeleted(b *model.BinaryItem) bool {
 }
 
 // Get returns a binary by ID. Returns nil if soft-deleted.
-func (r *BinaryRepo) Get(_ context.Context, id string) (*model.BinaryItem, error) {
+func (r *BinaryRepo) Get(_ context.Context, id string, includeDeleted ...bool) (*model.BinaryItem, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	b, ok := r.binaries[id]
-	if !ok || !r.isNotDeleted(b) {
+	if !ok || ((len(includeDeleted) == 0 || !includeDeleted[0]) && !r.isNotDeleted(b)) {
 		return nil, nil
 	}
 	return b, nil

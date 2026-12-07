@@ -690,31 +690,6 @@ func TestStatePersistence_RoundTripPreservesAllFields(t *testing.T) {
 	}
 }
 
-// Rationale: RemoveWorkflowState must delete the entire state directory and all its contents.
-func TestStatePersistence_RemoveWorkflowState(t *testing.T) {
-	wfID := "to-be-removed"
-	dir := infra.GetWorkflowsStateDirByID(wfID)
-
-	state := &model.WorkflowState{
-		WorkflowID: wfID,
-		SpecPath:   "/tmp/remove-me.yaml",
-		Resources:  []model.AppliedResource{{Name: "network:test", Type: "network"}},
-	}
-
-	require.NoError(t, WriteWorkflowState(dir, state))
-
-	// Confirm it exists
-	_, err := os.Stat(dir)
-	require.NoError(t, err, "state dir should exist after write")
-
-	// Remove by workflow ID
-	require.NoError(t, RemoveWorkflowState(wfID))
-
-	// Confirm it's gone
-	_, err = os.Stat(dir)
-	require.True(t, os.IsNotExist(err), "state dir should be removed after RemoveWorkflowState")
-}
-
 // Rationale: ReadWorkflowState must return an error when no state.yaml exists in the directory,
 // rather than panicking or returning a zero-value state.
 func TestStatePersistence_ReadWorkflowState_NonExistent(t *testing.T) {
@@ -735,13 +710,6 @@ func TestStatePersistence_ReadWorkflowState_InvalidYAML(t *testing.T) {
 	_, err := ReadWorkflowState(dir)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unmarshal")
-}
-
-// Rationale: RemoveWorkflowState on a non-existent workflow ID must return nil (os.RemoveAll does
-// not error on missing paths), not a spurious error.
-func TestStatePersistence_RemoveWorkflowState_NonExistentDir(t *testing.T) {
-	err := RemoveWorkflowState("nonexistent-workflow-id")
-	assert.NoError(t, err)
 }
 
 // Rationale: WriteWorkflowState with an invalid directory path (where a file component exists

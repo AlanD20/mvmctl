@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/lib/model"
+	"mvmctl/internal/service/network"
 )
 
 // Capture authenticates the producer before pausing, and keeps every backing lease
@@ -96,15 +97,8 @@ func (server *VMSnapshotServer) Capture(
 			return model.SnapshotCaptureResult{}, err
 		}
 		defer func() { returnErr = errors.Join(returnErr, unix.Close(rootFD)) }()
-		source, err = readVMLaunchDeviceAuthority(ctx, record, rootFD)
+		source, err = readSnapshotVMLaunchDevices(ctx, record, rootFD)
 		if err != nil {
-			return model.SnapshotCaptureResult{}, err
-		}
-		source.Volumes, err = readCurrentVMVolumeInventory(ctx, record, rootFD)
-		if err != nil {
-			return model.SnapshotCaptureResult{}, err
-		}
-		if err := updateSnapshotDeviceConfig(&source); err != nil {
 			return model.SnapshotCaptureResult{}, err
 		}
 		session, err = openSnapshotAPISession(ctx, record, processes)
@@ -113,7 +107,7 @@ func (server *VMSnapshotServer) Capture(
 		}
 		defer func() { returnErr = errors.Join(returnErr, session.Release(context.WithoutCancel(ctx))) }()
 	} else {
-		source, err = readStoppedVMLaunchDeviceAuthority(ctx, record)
+		source, err = readStoppedVMLaunchDeviceAuthority(ctx, locked.vmLock, record)
 		if err != nil {
 			return model.SnapshotCaptureResult{}, err
 		}
@@ -124,7 +118,7 @@ func (server *VMSnapshotServer) Capture(
 			"snapshot cache differs from recorded source",
 		)
 	}
-	backings, err := lockSnapshotBackings(ctx, record, source)
+	backings, err := lockSnapshotBackings(ctx, record, &source)
 	if err != nil {
 		return model.SnapshotCaptureResult{}, err
 	}
@@ -133,6 +127,27 @@ func (server *VMSnapshotServer) Capture(
 			returnErr = errors.Join(returnErr, backings[i].lease.Release(context.WithoutCancel(ctx)))
 		}
 	}()
+	if session == nil && source.NetworkPlacement == model.VMNetworkPlacementManaged {
+		topology, err := locked.vmLock.retainTopologyAuthority(ctx)
+		if err != nil {
+			return model.SnapshotCaptureResult{}, err
+		}
+		hold, err := topology.transferProductionHold(ctx)
+		if err != nil {
+			return model.SnapshotCaptureResult{}, errors.Join(err, topology.Release(context.WithoutCancel(ctx)))
+		}
+		defer func() { returnErr = errors.Join(returnErr, hold.Release(context.WithoutCancel(ctx))) }()
+		// Network retirement acquires network admission before its snapshot census.
+		// Take the same suffix before opening the snapshot store or entry.
+		admission, err := network.RetainStoppedSnapshotNetwork(ctx, hold, network.StoppedSnapshotSource{
+			NetworkID: source.NetworkID, BootID: source.HostBootID, LaunchGeneration: source.LaunchGeneration,
+			GuestIPv4: source.GuestIPv4, GuestMAC: source.GuestMAC,
+		})
+		if err != nil {
+			return model.SnapshotCaptureResult{}, err
+		}
+		defer func() { returnErr = errors.Join(returnErr, admission.Release(context.WithoutCancel(ctx))) }()
+	}
 	store, err := openProtectedSnapshotStore(ctx, cache, true)
 	if err != nil {
 		return model.SnapshotCaptureResult{}, err
@@ -257,15 +272,17 @@ func (server *VMSnapshotServer) Capture(
 			return capture.projection(paused), err
 		}
 		if wasRunning && !request.PauseOnly {
-			progress.Stage, progress.VMState = "resume_inflight", "unknown"
-			if err := entry.writeProgress(ctx, progress); err != nil {
+			pending := progress
+			pending.Stage, pending.VMState, pending.ResumeOutcome = "resume_inflight", "unknown", snapshotResumeUnknown
+			if err := entry.writeProgress(ctx, pending); err != nil {
 				return capture.projection(true), err
 			}
+			progress = pending
 			if err := session.resume(ctx); err != nil {
 				return capture.projection(true), err
 			}
 			paused = false
-			progress.VMState = "running"
+			progress.VMState, progress.ResumeOutcome = "running", snapshotResumeConfirmed
 		}
 	}
 	progress.Stage = "complete"
@@ -278,13 +295,14 @@ func (server *VMSnapshotServer) Capture(
 type snapshotCapturedBacking struct {
 	name    string
 	binding protectedBackingBinding
+	volume  *launchDeviceVolume
 	lease   *protectedBackingLease
 }
 
 func lockSnapshotBackings(
 	ctx context.Context,
 	record instanceRecord,
-	source vmLaunchDeviceAuthority,
+	source *vmLaunchDeviceAuthority,
 ) (_ []snapshotCapturedBacking, returnErr error) {
 	items := []snapshotCapturedBacking{
 		{name: "rootfs.img", binding: source.Rootfs},
@@ -296,11 +314,11 @@ func lockSnapshotBackings(
 		}
 		items = append(items, snapshotCapturedBacking{name: "cloud-init.iso", binding: *source.CloudInitBacking})
 	}
-	for _, volume := range source.Volumes {
-		items = append(
-			items,
-			snapshotCapturedBacking{name: "volume-" + volume.GuestDriveID + ".raw", binding: volume.Backing},
-		)
+	for i := range source.Volumes {
+		volume := &source.Volumes[i]
+		items = append(items, snapshotCapturedBacking{
+			name: "volume-" + volume.GuestDriveID + ".raw", binding: volume.Backing, volume: volume,
+		})
 	}
 	slices.SortFunc(items, func(a, b snapshotCapturedBacking) int {
 		return strings.Compare(a.binding.kind+"/"+a.binding.logicalID, b.binding.kind+"/"+b.binding.logicalID)
@@ -327,20 +345,44 @@ func lockSnapshotBackings(
 			) {
 			return nil, instanceValidationError("snapshot backing owner/cache differs from producer")
 		}
-		lease, err := reopenProtectedBacking(ctx, items[i].binding)
-		if err != nil {
+		if err := items[i].lock(ctx, record); err != nil {
 			return nil, err
 		}
-		items[i].lease = lease
-		if record.lifecycle == instanceLifecycleCleaned {
-			if err := lease.RequireStoppedCapture(ctx); err != nil {
-				return nil, err
-			}
-		} else if err := lease.RequireExclusiveCapture(ctx, record.vmID); err != nil {
+	}
+	if record.lifecycle == instanceLifecycleCleaned {
+		for _, item := range items {
+			item.projectStoppedExtent(source)
+		}
+		if err := source.validate(); err != nil {
 			return nil, err
 		}
 	}
 	return items, nil
+}
+
+func (item *snapshotCapturedBacking) lock(ctx context.Context, record instanceRecord) error {
+	var err error
+	if record.lifecycle == instanceLifecycleCleaned {
+		item.lease, err = reopenStoppedSnapshotBacking(ctx, item.binding)
+		if err == nil && item.binding.isGrowableDisk() {
+			item.binding, err = item.lease.Binding(ctx)
+		}
+		return err
+	}
+	item.lease, err = reopenProtectedBacking(ctx, item.binding)
+	if err != nil {
+		return err
+	}
+	return item.lease.RequireExclusiveCapture(ctx, record.vmID)
+}
+
+func (item snapshotCapturedBacking) projectStoppedExtent(source *vmLaunchDeviceAuthority) {
+	if item.volume != nil {
+		item.volume.Backing = item.binding
+		item.volume.Selection.ExpectedBytes = item.binding.bytes
+	} else if item.binding.kind == protectedBackingRootfs {
+		source.Rootfs = item.binding
+	}
 }
 
 func updateSnapshotDeviceConfig(source *vmLaunchDeviceAuthority) error {

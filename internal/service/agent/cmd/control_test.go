@@ -63,7 +63,7 @@ func TestControlExchangeEmitsOnlyCompactTypedResult(t *testing.T) {
 			response := guestcontrolwire.Response{RequestID: forwarded.RequestID, Operation: forwarded.Operation,
 				Result: &guestcontrolwire.FloatingIPResult{
 					ResourceID: forwarded.Input.ResourceID, IPv4: "10.0.0.100", Generation: 7,
-					Ownership: guestcontrolwire.Unassociated}}
+					Ownership: guestcontrolwire.Unassociated, ExpiredSelf: true}}
 			err = guestcontrolwire.EncodeResponse(ctx, conn, forwarded, response)
 		}
 		done <- err
@@ -76,9 +76,9 @@ func TestControlExchangeEmitsOnlyCompactTypedResult(t *testing.T) {
 	require.NoError(t, <-done)
 	outputJSON := strings.TrimSpace(output.String())
 	require.False(t, strings.ContainsAny(outputJSON, "\r\n"), "control result must occupy one JSON line")
-	// CONTRACT: unassociated results expose an empty lifetime and only the six typed public fields.
+	// An expired self observation carries the marker with an empty lifetime and zero remaining time.
 	require.JSONEq(t, `{"lifetime":"","resource_id":"`+strings.Repeat("a", 32)+`","ipv4":"10.0.0.100",`+
-		`"generation":7,"ownership":"unassociated","lease_remaining_ms":0}`, outputJSON)
+		`"generation":7,"ownership":"unassociated","lease_remaining_ms":0,"expired_self":true}`, outputJSON)
 	require.NotContains(t, outputJSON, "request_id")
 }
 

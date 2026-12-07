@@ -40,6 +40,9 @@ func TestFloatingIPResolverFullIDCannotBeShadowedByResourceName(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("full ID selected a differently named resource (-want +got):\n%s", diff)
 	}
+	got, err = network.NewFloatingIPResolver(items[:1]).Resolve(t.Context(), netID, b)
+	require.Error(t, err)
+	require.Nil(t, got, "an absent full ID must never fall back to a name")
 }
 
 func TestFloatingIPResolverRejectsAmbiguousPrefixAndKeepsNetworkScope(t *testing.T) {

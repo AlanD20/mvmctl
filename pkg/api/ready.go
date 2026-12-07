@@ -20,7 +20,9 @@ func (op *Operation) ExecReady(ctx context.Context, input inputs.ReadyInput) (*r
 	}
 	ctx, cancel := context.WithTimeout(ctx, input.Budget())
 	defer cancel()
-	execInput := inputs.ExecInput{Identifier: input.Identifier, Command: input.Command, User: input.User}
+	execInput := inputs.ExecInput{
+		Identifier: input.Identifier, ExactVMID: input.ExactVMID, Command: input.Command, User: input.User,
+	}
 	resolved, err := execInput.Resolve(ctx, op.Repos.VM, op.Repos.Vsock)
 	if err != nil {
 		return nil, err

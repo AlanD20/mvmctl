@@ -17,9 +17,7 @@ import (
 )
 
 // ImageImportState is the persisted state for an image import step.
-type ImageImportState struct {
-	ImageID string `yaml:"image_id"`
-}
+type ImageImportState ImageState
 
 // ImageImportStep implements workflow.Step for importing local images.
 // Destroy is a no-op because images persist in the database.
@@ -64,7 +62,7 @@ func (s *ImageImportStep) Apply(
 		if saved.Meta.SpecHash != s.specHash {
 			return fmt.Errorf("%s: declaration changed; destroy saved state before changing the declaration", s.Name())
 		}
-		item, err := s.op.ImageGet(ctx, inputs.ImageInput{Identifiers: []string{prior.ImageID}})
+		item, err := s.op.ImageGet(ctx, inputs.ImageInput{ExactID: inputs.ExactResourceID(prior.ImageID)})
 		if err != nil {
 			return err
 		}
@@ -73,19 +71,27 @@ func (s *ImageImportStep) Apply(
 		}
 		s.saved = prior
 		s.meta = saved.Meta
-		state.Set(s.Name(), prior)
-		return write(ctx, s.StateData())
+		if err := write(ctx, s.StateData()); err != nil {
+			return err
+		}
+		if err := finishImageDefault(ctx, s.op, write, s.StateData(), (*ImageState)(s.saved), item); err != nil {
+			return err
+		}
+		state.Set(s.Name(), s.saved)
+		return nil
 	}
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "importing image"})
 	// Wrap onProgress to inject step name into API-level progress events.
 	stepProgress := func(e event.Progress) { e.Phase = s.Name(); onProgress(e) }
 	input := s.input
+	input.SetDefault = false
 	var err error
 	if strings.HasPrefix(input.Source, "@vm:") {
-		input.Source, err = resolveResourceReference(state, input.Source)
+		input.ExactSourceVMID, err = exactReference(state, input.Source, "vm")
 		if err != nil {
 			return err
 		}
+		input.Source = ""
 	}
 	result, err := s.op.ImageImportWithResult(ctx, input, stepProgress)
 	if result == nil || result.Image == nil || result.Image.ID == "" {
@@ -96,18 +102,25 @@ func (s *ImageImportStep) Apply(
 	}
 
 	s.saved = &ImageImportState{
-		ImageID: result.Image.ID,
+		ImageID:        result.Image.ID,
+		DefaultPending: s.input.SetDefault || result.DefaultPending,
 	}
 	s.meta = model.ResourceMeta{
 		WasCreated: result.Created,
 		SpecHash:   s.specHash,
 	}
-	state.Set(s.Name(), s.saved)
-	// Preserve committed ownership even when a later acquisition effect failed.
+	// Keep ownership available even when acquisition returns an incomplete effect.
 	if writeErr := write(context.WithoutCancel(ctx), s.StateData()); writeErr != nil {
 		return errors.Join(err, fmt.Errorf("persist step state: %w", writeErr))
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if err := finishImageDefault(ctx, s.op, write, s.StateData(), (*ImageState)(s.saved), result.Image); err != nil {
+		return err
+	}
+	state.Set(s.Name(), s.saved)
+	return nil
 }
 
 func (s *ImageImportStep) Destroy(

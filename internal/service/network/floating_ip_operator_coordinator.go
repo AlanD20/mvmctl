@@ -86,6 +86,15 @@ func (lease *FloatingIPVMLease) operatorFloatingIP(
 			"floating-IP reservation differs from operator scope",
 		)
 	}
+	// The same persistent owner can retry guest synchronization after root ownership committed.
+	// This path proves existing packet authority and never publishes, fences, or refreshes it.
+	if !transfer && matchesOperatorFloatingIPAssociationReplay(record, principal, request.ExpectedGeneration) {
+		observed, err := state.firewall.ObserveFloatingIPLease(ctx, record.ID, record.Generation)
+		if err != nil {
+			return FloatingIPResult{}, err
+		}
+		return adoptOperatorFloatingIPAssociationReplay(ctx, store, record, observed)
+	}
 	if err := admitFloatingIPOperatorGeneration(record, request.ExpectedGeneration); err != nil {
 		return FloatingIPResult{}, err
 	}
@@ -169,6 +178,33 @@ func (lease *FloatingIPVMLease) operatorFloatingIP(
 	}
 	result := record.result()
 	result.AuthorityState = "active"
+	result.AliasSynchronization = "pending"
+	return result, nil
+}
+
+func matchesOperatorFloatingIPAssociationReplay(
+	record floatingIPRecord, principal floatingIPGuestPrincipal, expected uint64,
+) bool {
+	return !record.Retired && record.Phase == floatingIPOwned && record.OwnerUID == principal.ownerUID &&
+		record.NetworkID == principal.networkID && record.Owner.Origin == floatingIPOperatorOrigin &&
+		record.Owner.Lifetime == firewall.FloatingIPPersistent && principal.owns(record.Owner) &&
+		expected != 0 && (expected == record.Generation || expected < record.Generation && expected+1 == record.Generation)
+}
+
+func adoptOperatorFloatingIPAssociationReplay(
+	ctx context.Context, store *floatingIPStore, record floatingIPRecord, observed firewall.FloatingIPLeaseObservation,
+) (FloatingIPResult, error) {
+	result, err := observedFloatingIPResult(record, observed)
+	if err != nil {
+		return FloatingIPResult{}, err
+	}
+	if result.AuthorityState != "active" {
+		return FloatingIPResult{}, networkAuthorityCorruptError("existing association has no packet authority", nil)
+	}
+	// The prior write may have become visible before its directory sync completed.
+	if err := store.seal(ctx, record); err != nil {
+		return FloatingIPResult{}, err
+	}
 	result.AliasSynchronization = "pending"
 	return result, nil
 }

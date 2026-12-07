@@ -38,7 +38,7 @@ func (directories *instanceUIDDirectories) readRecord(
 	); err != nil {
 		return instanceRecord{}, false, err
 	}
-	raw, err := readAllInstanceRecord(ctx, directories.deps, fd)
+	raw, err := readInstanceRecordBytes(ctx, directories.deps, fd, maxSnapshotInstanceRecordBytes)
 	if err != nil {
 		return instanceRecord{}, false, instanceAtomicError("read instance authority record", err)
 	}

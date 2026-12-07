@@ -150,7 +150,9 @@ func handleVMSnapshotRestore(
 	}
 	result, err := jailer.NewVMSnapshotServer().Restore(ctx, caller.uid, caller.gid, request.Body)
 	if err != nil {
-		return deliverOperationError(ctx, endpoint, action, err, deps)
+		receipt := jailer.VMLaunchResult{VMID: result.VMID, LaunchGeneration: result.LaunchGeneration,
+			PID: result.PID, StartTimeTicks: result.StartTimeTicks}
+		return deliverOperationError(ctx, endpoint, action, jailer.WithLaunchFailureReceipt(err, receipt), deps)
 	}
 	if result.VMID != request.Body.VMID || result.Configuration.SnapshotID != request.Body.SnapshotID {
 		return deliverOperationError(ctx, endpoint, action, snapshotResultSelectionError(), deps)

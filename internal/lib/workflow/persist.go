@@ -2,8 +2,10 @@ package workflow
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -17,15 +19,25 @@ import (
 
 // --- File locking ---
 
-// acquireLock opens or creates a .lock file in the given directory and
-// acquires a POSIX advisory lock (flock). exclusive=true acquires LOCK_EX,
-// false acquires LOCK_SH. Returns a release function that must be called to
-// unlock and close the lock file. The dir must already exist.
+// acquireLock creates the lock file only for a writer. It returns a release
+// function that unlocks and closes the file. The dir must already exist.
 func acquireLock(dir string, exclusive bool) (func(), error) {
 	lockPath := filepath.Join(dir, ".lock")
-	f, err := os.OpenFile(lockPath, os.O_RDONLY|os.O_CREATE, 0644)
+	flags := os.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	if exclusive {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(lockPath, flags, 0644)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.Join(fmt.Errorf("workflow lock %s is not a regular file", lockPath), f.Close())
 	}
 
 	how := unix.LOCK_SH
@@ -67,11 +79,15 @@ func marshalState(state *model.WorkflowState) ([]byte, error) {
 // --- WriteWorkflowState ---
 
 // WriteWorkflowState persists a WorkflowState to a YAML file within dir.
-// Creates dir if it does not exist. Writes are atomic (write to .tmp,
-// rename to state.yaml), include a content hash for integrity, create a
-// .lock file for inter-process coordination, and backup the previous
-// state.yaml to state.yaml.backup before overwriting.
+// It creates missing directories, backs up the previous state, and uses an
+// atomic rename under the inventory lock.
 func WriteWorkflowState(dir string, state *model.WorkflowState) error {
+	return writeWorkflowState(dir, state, (*os.File).Sync)
+}
+
+type workflowSync func(*os.File) error
+
+func writeWorkflowState(dir string, state *model.WorkflowState, syncFile workflowSync) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("create workflow state dir %s: %w", dir, err)
 	}
@@ -110,7 +126,7 @@ func WriteWorkflowState(dir string, state *model.WorkflowState) error {
 	if _, err := tmp.Write(data); err != nil {
 		return errors.Join(fmt.Errorf("write state: %w", err), tmp.Close(), os.Remove(tmpPath))
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := syncFile(tmp); err != nil {
 		return errors.Join(fmt.Errorf("sync state: %w", err), tmp.Close(), os.Remove(tmpPath))
 	}
 	if err := tmp.Close(); err != nil {
@@ -119,12 +135,30 @@ func WriteWorkflowState(dir string, state *model.WorkflowState) error {
 	if err := os.Rename(tmpPath, statePath); err != nil {
 		return errors.Join(fmt.Errorf("publish state: %w", err), os.Remove(tmpPath))
 	}
-	directory, err := os.Open(dir)
+	return syncWorkflowDirectories(dir, syncFile)
+}
+
+// Sync the inventory entry and the directory links leading to it. An existing
+// link may itself be the visible outcome of an earlier, uncertain mkdir.
+func syncWorkflowDirectories(dir string, syncFile workflowSync) error {
+	path, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
-	return errors.Join(directory.Sync(), directory.Close())
-
+	for {
+		directory, err := os.Open(path)
+		if err != nil {
+			return fmt.Errorf("open workflow directory %s for sync: %w", path, err)
+		}
+		if err := errors.Join(syncFile(directory), directory.Close()); err != nil {
+			return fmt.Errorf("sync workflow directory %s: %w", path, err)
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return nil
+		}
+		path = parent
+	}
 }
 
 // --- ReadWorkflowState ---
@@ -133,26 +167,88 @@ func WriteWorkflowState(dir string, state *model.WorkflowState) error {
 // Acquires a shared lock if a .lock file exists. Verifies the ContentHash
 // if present in the file. Returns an integrity error on hash mismatch.
 func ReadWorkflowState(dir string) (*model.WorkflowState, error) {
-	statePath := filepath.Join(dir, "state.yaml")
+	return readWorkflowState(dir, false, nil)
+}
 
-	// Acquire shared lock (best-effort — if .lock doesn't exist, skip).
-	lockPath := filepath.Join(dir, ".lock")
-	if _, statErr := os.Stat(lockPath); statErr == nil {
-		release, err := acquireLock(dir, false)
-		if err != nil {
-			return nil, fmt.Errorf("acquire shared lock: %w", err)
-		}
-		defer release()
+// LoadWorkflowStateForMutation makes the exact saved inventory durable before
+// any step reuses its claims or receipts. It returns os.ErrNotExist when the
+// inventory is absent. Call under the workflow operation lock.
+func LoadWorkflowStateForMutation(
+	ctx context.Context,
+	dir, workflowID, schema string,
+) (*model.WorkflowState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	data, err := os.ReadFile(statePath)
+	state, err := readWorkflowState(dir, true, (*os.File).Sync)
 	if err != nil {
 		return nil, err
 	}
+	if err := verifyWorkflowInventory(state, workflowID, schema); err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+func verifyWorkflowInventory(state *model.WorkflowState, workflowID, schema string) error {
+	if state.WorkflowID != workflowID || state.SchemaVersion != schema || state.SpecPath == "" ||
+		state.Resources == nil {
+		return fmt.Errorf("invalid saved inventory for workflow %q", workflowID)
+	}
+	return nil
+}
+
+func readWorkflowState(dir string, strict bool, syncFile workflowSync) (*model.WorkflowState, error) {
+	release, err := acquireLock(dir, false)
+	if err == nil {
+		defer release()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	state, err := readWorkflowStateFile(filepath.Join(dir, "state.yaml"), strict, syncFile)
+	if err != nil {
+		return nil, err
+	}
+	if syncFile != nil {
+		if err := syncWorkflowDirectories(dir, syncFile); err != nil {
+			return nil, err
+		}
+	}
+	return state, nil
+}
+
+func readWorkflowStateFile(path string, strict bool, syncFile workflowSync) (_ *model.WorkflowState, returnErr error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if strict && errors.Is(err, os.ErrNotExist) {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
+	}
+	defer func() {
+		if err := file.Close(); err != nil {
+			returnErr = errors.Join(returnErr, err)
+		}
+	}()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("workflow state %s is not a regular file", path)
+	}
+	decoder := yaml.NewDecoder(file)
+	decoder.KnownFields(strict)
 
 	var state model.WorkflowState
-	if err := yaml.Unmarshal(data, &state); err != nil {
+	if err := decoder.Decode(&state); err != nil {
 		return nil, fmt.Errorf("unmarshal workflow state: %w", err)
+	}
+	if strict {
+		var extra yaml.Node
+		if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("read workflow state %s: expected exactly one YAML document", path)
+		}
 	}
 
 	// Verify content hash if present.
@@ -173,16 +269,10 @@ func ReadWorkflowState(dir string) (*model.WorkflowState, error) {
 		}
 	}
 
-	return &state, nil
-}
-
-// --- RemoveWorkflowState ---
-
-// RemoveWorkflowState removes the entire workflow state directory for a given workflow ID.
-func RemoveWorkflowState(wfID string) error {
-	dir := infra.GetWorkflowsStateDirByID(wfID)
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("remove workflow state dir %s: %w", dir, err)
+	if syncFile != nil {
+		if err := syncFile(file); err != nil {
+			return nil, fmt.Errorf("sync workflow state %s: %w", path, err)
+		}
 	}
-	return nil
+	return &state, nil
 }

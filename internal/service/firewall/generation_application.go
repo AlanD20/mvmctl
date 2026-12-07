@@ -112,6 +112,10 @@ func (lease *persistentGenerationLease) applyCompiledGenerationDuringApplication
 				nil,
 			)
 		}
+		// CRITICAL: A reopened applying marker can be visible after its directory sync failed.
+		if err := lease.state.sealRetainedRecord(ctx); err != nil {
+			return preserveGenerationAuthorityError("seal admitted applying firewall generation", err)
+		}
 	default:
 		return generationAuthorityError("firewall generation record lifecycle is invalid", nil, nil)
 	}
@@ -204,6 +208,13 @@ func (lease *persistentGenerationLease) applyCompiledGenerationDuringApplication
 			true,
 		)
 	}
+}
+
+// CALLER MUST HOLD: state.applicationMu or the exclusive logical mutation lock.
+func (state *persistentGenerationLeaseState) sealRetainedRecord(ctx context.Context) error {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.store.sealGenerationRecord(ctx, state.record, state.evidence)
 }
 
 func verifyExactCommittedGeneration(

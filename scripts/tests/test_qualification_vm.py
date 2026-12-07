@@ -164,7 +164,7 @@ def test_remote_source_drift_prevents_a_runtime_receipt(orchestrator, namespace,
         q._runtime_source(orchestrator,namespace,'/owned/task',dict(payload={'tests/system/test_fixture.py':'a'*64}))
 
 
-@pytest.mark.parametrize('fault',[None,'missing','malformed','deselected','wrong_nodes'])
+@pytest.mark.parametrize('fault',[None,'missing','malformed','deselected','wrong_nodes','junit_parse','junit_node'])
 def test_remote_pytest_needs_strict_literal_reports(orchestrator,namespace,monkeypatch,tmp_path,fault):
     q=orchestrator.qualification_vm
     evidence=__import__('system_test_evidence')
@@ -184,7 +184,9 @@ def test_remote_pytest_needs_strict_literal_reports(orchestrator,namespace,monke
     def fetch(o,ns,path):
         if path.endswith('nodes.json'):
             return _node_report(['tests/system/network/test_other.py::other'] if fault=='wrong_nodes' else nodes)
-        if path.endswith('pytest.xml'):return _junit(evidence,nodes)
+        if path.endswith('pytest.xml'):
+            if fault=='junit_parse':return b'<broken'
+            return _junit(evidence,[files[0]+'::other'] if fault=='junit_node' else nodes)
         if fault=='missing':raise RuntimeError('report missing')
         if fault=='malformed':return b'{}'
         raw=json.loads(_complete_pytest_outcome_report())
@@ -199,6 +201,8 @@ def test_remote_pytest_needs_strict_literal_reports(orchestrator,namespace,monke
     else:
         with pytest.raises(RuntimeError):q._pytest(*args,capture=capture)
         assert capture.report_cleanup is None and not any('unlink' in script for script in calls)
+        assert (task/'floating_ip.nodes.json').exists()
+        assert (task/'floating_ip.xml').exists()
 
 
 def test_absent_worker_fixture_cannot_start_fault_pytest(execution,monkeypatch):
@@ -639,13 +643,17 @@ def test_prepared_root_observer_waits_without_worker_authority_and_revalidates(
         if write_fd is not None:os.close(write_fd)
 
 
-def test_preparation_is_noop_for_existing_sudo_mode(admin_stall, monkeypatch):
+def test_preparation_validates_ordinary_sudo_fixture_without_admin_channel(admin_stall, monkeypatch):
     helper, _, _, _ = admin_stall
     namespace = helper['prepared_root_worker'].__wrapped__.__globals__
     monkeypatch.delenv('MVM_WORKER_STALL_ADMIN_TICKET', raising=False)
+    monkeypatch.setenv('MVM_TEST_VM', 'ordinary-runner')
+    monkeypatch.setenv('MVM_TEST_QUALIFICATION_HOST', 'ordinary-runner')
     monkeypatch.setitem(namespace, '_administrator_preparation', lambda *a:pytest.fail('unexpected admin channel'))
+    validated = []
+    monkeypatch.setitem(namespace, 'validate_worker_fixture', lambda *, runner: validated.append(runner))
     with helper['prepared_root_worker']('ordinary-runner', {'binding': {'id': 'c'*32}}):
-        pass
+        assert validated == ['ordinary-runner']
 
 
 
@@ -657,7 +665,11 @@ def test_ordinary_sudo_stall_keeps_existing_admission_and_continuation(admin_sta
     monkeypatch.setenv('MVM_TEST_VM', 'ordinary-runner')
     monkeypatch.setenv('MVM_TEST_QUALIFICATION_HOST', 'ordinary-runner')
     calls = []
-    monkeypatch.setitem(namespace, 'validate_worker_fixture', lambda:calls.append('fixture'))
+    def validate(*, runner):
+        assert runner == 'ordinary-runner'
+        calls.append('fixture')
+        return {'boot_id': admission['boot_id']}
+    monkeypatch.setitem(namespace, 'validate_worker_fixture', validate)
     child = SimpleNamespace(stdout=io.StringIO(json.dumps(admission)+'\n'), returncode=None)
     def communicate(value, timeout):
         assert value == 'CONT\n' and timeout == 20
@@ -665,14 +677,14 @@ def test_ordinary_sudo_stall_keeps_existing_admission_and_continuation(admin_sta
         return 'CONTINUED_EXACT_ROOT_WORKER', ''
     child.communicate = communicate
     def spawn(command, **kwargs):
-        assert calls == ['fixture']
+        assert calls == ['fixture', 'fixture']
         assert command[0:2] == ['/usr/bin/sudo', '-n']
         calls.append('sudo')
         return child
     monkeypatch.setattr(namespace['subprocess'], 'Popen', spawn)
     monkeypatch.setattr(namespace['select'], 'select', lambda readers,*a:(readers,[],[]))
     with helper['prepared_root_worker']('ordinary-runner', {'binding': {'id': request['vm_id']}}):
-        assert calls == []
+        assert calls == ['fixture']
         with helper['stalled_root_worker']('ordinary-runner', {'binding': {'id': request['vm_id']}}) as stopped:
-            assert stopped == admission and calls == ['fixture', 'sudo']
-    assert calls == ['fixture', 'sudo', 'CONT']
+            assert stopped == admission and calls == ['fixture', 'fixture', 'sudo']
+    assert calls == ['fixture', 'fixture', 'sudo', 'CONT']

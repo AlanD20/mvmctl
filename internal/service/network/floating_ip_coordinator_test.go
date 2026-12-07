@@ -48,11 +48,40 @@ func TestFloatingIPGuestResultDistinguishesExpiryAndRejectsReboundBinding(t *tes
 	require.NoError(t, err)
 	require.Equal(t, FloatingIPGuestSelf, result.Ownership)
 	require.Equal(t, uint64(2000), result.LeaseRemainingMillis)
-	observed.Present = false
-	observed.Remaining = 0
-	result, err = floatingIPGuestResult(resource, principal, observed)
-	require.NoError(t, err)
-	require.Equal(t, FloatingIPGuestUnassociated, result.Ownership)
+	require.False(t, result.ExpiredSelf)
+	previousIncarnation := resource.Owner
+	previousIncarnation.LaunchGeneration--
+	otherOwner := resource.Owner
+	otherOwner.VMID = "cccccccccccccccccccccccccccccccc"
+	for _, tc := range []struct {
+		name        string
+		owner       floatingIPOwner
+		keyPresent  bool
+		expiredSelf bool
+	}{
+		{"expired self", resource.Owner, false, true},
+		{"self with zero remaining", resource.Owner, true, true},
+		{"expired previous incarnation", previousIncarnation, false, false},
+		{"expired other VM", otherOwner, false, false},
+		{"ownerless", floatingIPOwner{}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := resource
+			record.Owner = tc.owner
+			if tc.owner == (floatingIPOwner{}) {
+				record.Phase = floatingIPUnassociated
+			}
+			result, err := floatingIPGuestResult(record, principal, firewall.FloatingIPLeaseObservation{
+				Binding: floatingIPFirewallBinding(record, tc.owner), Present: tc.keyPresent,
+			})
+			require.NoError(t, err)
+			require.Equal(t, FloatingIPGuestUnassociated, result.Ownership)
+			require.Empty(t, result.Lifetime)
+			require.Zero(t, result.LeaseRemainingMillis)
+			require.Equal(t, record.Generation, result.Generation)
+			require.Equal(t, tc.expiredSelf, result.ExpiredSelf)
+		})
+	}
 	observed.Binding.Generation++
 	_, err = floatingIPGuestResult(resource, principal, observed)
 	require.Error(t, err)

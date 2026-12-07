@@ -47,6 +47,12 @@ var errProtectedSnapshotBranchAbsent = errors.New("protected snapshot branch is 
 func tryOpenProtectedStoreBranchAt(
 	ctx context.Context, policy managedCachePolicy, cache *managedCacheLease, branch string, create bool,
 ) (_ *protectedSnapshotStoreLease, contended bool, returnErr error) {
+	return tryOpenProtectedStoreBranchMode(ctx, policy, cache, branch, create, true)
+}
+
+func tryOpenProtectedStoreBranchMode(
+	ctx context.Context, policy managedCachePolicy, cache *managedCacheLease, branch string, create, seal bool,
+) (_ *protectedSnapshotStoreLease, contended bool, returnErr error) {
 	if branch != "snapshots" && branch != "volume-removals" {
 		return nil, false, managedVMResourceValidationError("protected store branch is outside closed policy")
 	}
@@ -68,16 +74,16 @@ func tryOpenProtectedStoreBranchAt(
 			}
 		}
 	}()
-	use, err := acquireProtectedStoreUse(ctx, anchor, false)
+	use, err := acquireProtectedStoreUseMode(ctx, anchor, false, seal)
 	if err != nil {
 		return nil, restoreProtectedLockContention(err), err
 	}
 	retained = append(retained, use)
-	lock, err := acquireProtectedLock(ctx, anchor)
+	lock, err := acquireProtectedLockMode(ctx, anchor, seal)
 	if err != nil {
 		return nil, restoreProtectedLockContention(err), err
 	}
-	store, storeErr := pinProtectedStore(ctx, cache, anchor, create)
+	store, storeErr := pinProtectedStoreMode(ctx, cache, anchor, create, seal)
 	closeErr := unix.Close(lock)
 	if store >= 0 {
 		retained = append(retained, store)

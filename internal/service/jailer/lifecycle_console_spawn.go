@@ -54,9 +54,7 @@ func spawnBlockedLaunchConsole(ctx context.Context, vmID string, caller instance
 	defer func() {
 		if returnErr != nil && sourceOut != nil {
 			cleanupCtx := context.WithoutCancel(ctx)
-			returnErr = errors.Join(returnErr, sourceOut.gate.Release(cleanupCtx),
-				terminateProcessThroughPIDFD(cleanupCtx, sourceOut.pidfd),
-				waitAndReapProcessThroughPIDFD(cleanupCtx, sourceOut.pidfd), unix.Close(sourceOut.pidfd),
+			returnErr = errors.Join(returnErr, releaseUnconsumedConsoleSource(cleanupCtx, vmID, sourceOut),
 				sessionOut.Release(cleanupCtx))
 			sourceOut, sessionOut = nil, nil
 		}
@@ -112,9 +110,8 @@ func spawnBlockedLaunchConsole(ctx context.Context, vmID string, caller instance
 	}
 	defer func() {
 		if pidfd >= 0 {
-			cleanupCtx := context.WithoutCancel(ctx)
-			returnErr = errors.Join(returnErr, terminateProcessThroughPIDFD(cleanupCtx, pidfd),
-				waitAndReapProcessThroughPIDFD(cleanupCtx, pidfd), unix.Close(pidfd))
+			returnErr = errors.Join(returnErr,
+				terminateAndReapProcessWithBudget(ctx, vmID, "blocked console relay", pidfd), unix.Close(pidfd))
 		}
 	}()
 	if releaseErr != nil {

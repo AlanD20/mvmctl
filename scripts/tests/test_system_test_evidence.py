@@ -294,7 +294,8 @@ def rc030_packet(evidence, orchestrator, monkeypatch, tmp_path):
 
     monkeypatch.setattr(orchestrator, "_sha256_runner_input", digest)
     monkeypatch.setattr(orchestrator.subprocess, "check_output", git)
-    assert orchestrator.run_host_reboot_phase("pre", task, None)["phase_complete"]
+    pre = orchestrator.run_host_reboot_phase("pre", task, None, state["namespace_path"])
+    assert pre["phase_complete"], pre
     assert orchestrator.run_host_reboot_phase("post", task, envelope)["passed"]
     reboot_seal = hashlib.sha256((task / "post.terminal.json").read_bytes()).hexdigest()
     monkeypatch.setattr(evidence, "RC030_REBOOT_TERMINAL", reboot_seal)
@@ -977,7 +978,8 @@ def test_finalization_joins_current_matrix_and_unchanged_outer_reboot_reader(
     task, envelope, calls, phases, state = _host_reboot_fixture(
         orchestrator, monkeypatch, tmp_path
     )
-    assert orchestrator.run_host_reboot_phase("pre", task, None)["phase_complete"]
+    pre = orchestrator.run_host_reboot_phase("pre", task, None, state["namespace_path"])
+    assert pre["phase_complete"], pre
     assert orchestrator.run_host_reboot_phase("post", task, envelope)["passed"]
     source = dict(
         revision="f" * 40,
@@ -1040,14 +1042,14 @@ def test_finalization_joins_current_matrix_and_unchanged_outer_reboot_reader(
     assert calls == original_calls and phases == ["pre", "post"]
 
 
-@pytest.mark.parametrize("cleanup_failure", [False, True])
+@pytest.mark.parametrize("fault", [None, "cleanup", "junit"])
 def test_local_recording_retains_literal_reports_before_checked_cleanup(
     evidence,
     orchestrator,
     monkeypatch,
     tmp_path,
     inputs,
-    cleanup_failure,
+    fault,
 ):
     source, registry = inputs
     source["payload"] = {}
@@ -1055,28 +1057,24 @@ def test_local_recording_retains_literal_reports_before_checked_cleanup(
     task.mkdir(mode=0o700)
     record = evidence.MatrixEvidence(task, _binding(source, registry))
     capture = record.domain("one", 3, registry["one"]["files"])
-    original_directory = orchestrator.tempfile.TemporaryDirectory
-
-    def directory(**kwargs):
-        kwargs.setdefault("dir", tmp_path)
-        created = original_directory(**kwargs)
-        if cleanup_failure:
-
-            def fail():
-                raise RuntimeError("literal cleanup fault")
-
-            created.cleanup = fail
-        return created
-
-    monkeypatch.setattr(orchestrator.tempfile, "TemporaryDirectory", directory)
+    original_directory = orchestrator.tempfile.mkdtemp
+    monkeypatch.setattr(orchestrator.tempfile, "mkdtemp", lambda **kwargs: original_directory(dir=tmp_path, **kwargs))
+    if fault == "cleanup":
+        def fail(_directory):
+            raise RuntimeError("literal cleanup fault")
+        monkeypatch.setattr(orchestrator.shutil, "rmtree", fail)
 
     def pytest_process(_files, *, timeout, extra_env, node_report):
         Path(extra_env[orchestrator.PYTEST_OUTCOME_REPORT_ENV]).write_bytes(
             _complete_pytest_outcome_report()
         )
-        nodes = [_files[0] + "::test_fixture"]
+        nodes = [_files[0] + "::test_fixture[arg::part]"]
         node_report.write_bytes(_node_report(nodes))
-        (node_report.parent / "pytest.xml").write_bytes(_junit(evidence, nodes))
+        raw_junit = (b"<invalid" if fault == "junit" else
+                     b'<testsuites><testsuite tests="1" failures="0" errors="0" skipped="0">'
+                     b'<testcase classname="tests.system.one.test_one" name="test_fixture[arg::part]"/>'
+                     b'</testsuite></testsuites>')
+        (node_report.parent / "pytest.xml").write_bytes(raw_junit)
         return subprocess.CompletedProcess(
             ["pytest"], 0, stdout="real retained bytes", stderr=""
         )
@@ -1086,8 +1084,11 @@ def test_local_recording_retains_literal_reports_before_checked_cleanup(
         "one", registry["one"]["files"], timeout=60, evidence=capture
     )
     assert result.returncode == 0
-    assert capture.report_cleanup is not cleanup_failure
-    assert bool(reason) is cleanup_failure
+    assert capture.report_cleanup is (fault != "cleanup")
+    assert bool(reason) is (fault is not None)
+    if fault == "junit":
+        assert "malformed pytest JUnit report" in reason
+        assert (task / "one.xml").read_bytes() == b"<invalid"
     assert (task / "one.stdout").read_bytes() == b"real retained bytes"
     assert (
         task / "one.outcomes.json"
@@ -1190,6 +1191,7 @@ def test_declared_node_remainder_subtracts_only_verified_exact_nodes(
         "count",
         "phase",
         "xfail",
+        "numeric-xfail",
         "native",
         "deselected",
         "collect-executed",
@@ -1203,8 +1205,8 @@ def test_actual_node_report_requires_complete_matching_phases(evidence, fault):
     collect_only = False
     if fault == "phase":
         raw["phases"][nodes[0]].pop("teardown")
-    elif fault == "xfail":
-        raw["phases"][nodes[0]]["call"]["wasxfail"] = True
+    elif fault in ("xfail", "numeric-xfail"):
+        raw["phases"][nodes[0]]["call"]["wasxfail"] = True if fault == "xfail" else 0
     elif fault == "native":
         native = 1
     elif fault == "deselected":
@@ -1418,9 +1420,9 @@ def test_split_domain_receipts_cover_nodes_without_replaying_whole_file(
         assert [report["domains"] for report in reports] == [{"one": 1}, {"one": 1}]
 
 
-@pytest.mark.parametrize("runtime_changed", [False, True])
+@pytest.mark.parametrize("fault", [None, "source", "junit"])
 def test_remote_selected_producer_retains_node_reports_and_checked_owned_cleanup(
-    evidence, orchestrator, monkeypatch, tmp_path, inputs, runtime_changed
+    evidence, orchestrator, monkeypatch, tmp_path, inputs, fault
 ):
     source, registry = inputs
     selected = "tests/system/one/test_one.py::test_fixture"
@@ -1444,7 +1446,7 @@ def test_remote_selected_producer_retains_node_reports_and_checked_owned_cleanup
         stdout = ""
         if argv[0] == "exec" and "import hashlib,json" in command:
             runtime = dict(source["payload"])
-            if runtime_changed:
+            if fault == "source":
                 runtime["scripts/system_test_evidence.py"] = "0" * 64
             stdout = json.dumps(runtime)
         elif argv[0] == "exec" and "-m pytest" in command:
@@ -1458,13 +1460,14 @@ def test_remote_selected_producer_retains_node_reports_and_checked_owned_cleanup
             if command.endswith("/nodes.json"):
                 stdout = _node_report([selected]).decode()
             elif command.endswith("/pytest.xml"):
-                stdout = _junit(evidence, [selected]).decode()
+                junit_nodes = [selected.replace("test_fixture", "other")] if fault == "junit" else [selected]
+                stdout = _junit(evidence, junit_nodes).decode()
             else:
                 stdout = _complete_pytest_outcome_report().decode()
         return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
     monkeypatch.setattr(orchestrator, "mvm", mvm)
-    if runtime_changed:
+    if fault == "source":
         with pytest.raises(RuntimeError, match="runtime source differs"):
             orchestrator._run_remote_pytest(
                 "t2-one-fixture", [selected], timeout=60, evidence=capture
@@ -1475,7 +1478,12 @@ def test_remote_selected_producer_retains_node_reports_and_checked_owned_cleanup
     result, failure = orchestrator._run_remote_pytest(
         "t2-one-fixture", [selected], timeout=60, evidence=capture
     )
-    assert result.returncode == 0 and failure is None and capture.report_cleanup is True
+    assert result.returncode == 0 and capture.report_cleanup is True
+    if fault == "junit":
+        assert "JUnit node identities differ" in failure
+        assert b'name="other"' in (task / "one.xml").read_bytes()
+    else:
+        assert failure is None
     assert evidence.require_node_report(
         (task / "one.nodes.json").read_bytes(), native=0
     ) == [selected]

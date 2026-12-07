@@ -213,6 +213,85 @@ func TestInstallSystemBinary_SameInodeAndMetadataIsNoOp(t *testing.T) {
 	assert.False(t, fixture.renamed)
 }
 
+func TestInstallSystemBinary_SameInodeReplayRequiresPostAdmissionSync(t *testing.T) {
+	fixture := newSystemBinaryInstallFixture()
+	failSystemBinaryPostRenameSync(fixture)
+	changed, err := installSystemBinary(t.Context(), fixture.deps)
+	require.ErrorIs(t, err, unix.EIO)
+	require.True(t, changed)
+	require.Equal(t, true, errs.AsDomainError(err).Details["durability_uncertain"])
+
+	// Retry from the installed executable as the running image.
+	fixture.stats[installSourceFD] = fixture.stats[installTargetFD]
+	fixture.renamed = false
+	fixture.tempCreated = false
+	original := fixture.deps
+	fixture.deps.openAt = func(fd int, name string, flags int, mode uint32) (int, error) {
+		opened, err := original.openAt(fd, name, flags, mode)
+		if err == nil && opened == installTargetFD {
+			fixture.failSyncFD = installBinFD
+		}
+		return opened, err
+	}
+	_, err = installSystemBinary(t.Context(), fixture.deps)
+	require.ErrorIs(t, err, unix.EIO)
+	assert.Equal(t, true, errs.AsDomainError(err).Details["durability_uncertain"])
+	assert.NotContains(t, errs.AsDomainError(err).Details, "system_binary_replaced")
+	assert.False(t, fixture.tempCreated)
+	assert.False(t, fixture.renamed)
+
+	fixture.deps = original
+	fixture.failSyncFD = 0
+	changed, err = installSystemBinary(t.Context(), fixture.deps)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	assert.False(t, fixture.tempCreated)
+	assert.False(t, fixture.renamed)
+	assert.Equal(t, string(fixture.sourceData), string(fixture.targetData))
+}
+
+func TestInstallSystemBinary_ResealsVisibleDirectories(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		parentFD int
+	}{
+		{name: "local entry", parentFD: installUsrFD},
+		{name: "bin entry", parentFD: installLocalFD},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newSystemBinaryInstallFixture()
+			fixture.localExists = tc.parentFD != installUsrFD
+			fixture.binExists = false
+			fixture.targetExists = false
+			fixture.failSyncFD = tc.parentFD
+			// With an existing local directory, fault its sync only after bin is linked.
+			sync := fixture.deps.fsync
+			fixture.deps.fsync = func(fd int) error {
+				if tc.parentFD == installLocalFD && !fixture.binExists {
+					return nil
+				}
+				return sync(fd)
+			}
+
+			_, err := installSystemBinary(t.Context(), fixture.deps)
+			require.ErrorIs(t, err, unix.EIO)
+			assert.False(t, fixture.tempCreated)
+			assert.True(t, fixture.localExists)
+			assert.Equal(t, tc.parentFD == installLocalFD, fixture.binExists)
+			// The same failure must still stop a retry from acknowledging the visible entry.
+			_, err = installSystemBinary(t.Context(), fixture.deps)
+			require.ErrorIs(t, err, unix.EIO)
+			assert.False(t, fixture.tempCreated)
+
+			fixture.failSyncFD = 0
+			changed, err := installSystemBinary(t.Context(), fixture.deps)
+			require.NoError(t, err)
+			assert.True(t, changed)
+			assert.Equal(t, string(fixture.sourceData), string(fixture.targetData))
+		})
+	}
+}
+
 func TestInstallSystemBinary_RejectsUnsafeTargetTypes(t *testing.T) {
 	tests := map[string]uint32{
 		"symlink":   unix.S_IFLNK | 0777,
@@ -365,6 +444,16 @@ func TestInstallSystemBinary_PreRenameFailuresPreserveTarget(t *testing.T) {
 	}
 }
 
+func failSystemBinaryPostRenameSync(fixture *systemBinaryInstallFixture) {
+	sync := fixture.deps.fsync
+	fixture.deps.fsync = func(fd int) error {
+		if fd == installBinFD && fixture.renamed {
+			return unix.EIO
+		}
+		return sync(fd)
+	}
+}
+
 func TestInstallSystemBinary_ReportsPostRenameAndCleanupFailures(t *testing.T) {
 	tests := map[string]struct {
 		inject                  func(*systemBinaryInstallFixture)
@@ -374,7 +463,7 @@ func TestInstallSystemBinary_ReportsPostRenameAndCleanupFailures(t *testing.T) {
 		wantErr                 string
 	}{
 		"directory_fsync": {
-			inject:                  func(f *systemBinaryInstallFixture) { f.failSyncFD = installBinFD },
+			inject:                  failSystemBinaryPostRenameSync,
 			wantRenamed:             true,
 			wantChanged:             true,
 			wantDurabilityUncertain: true,
@@ -388,7 +477,7 @@ func TestInstallSystemBinary_ReportsPostRenameAndCleanupFailures(t *testing.T) {
 		},
 		"directory_fsync_and_retained_descriptor_close": {
 			inject: func(f *systemBinaryInstallFixture) {
-				f.failSyncFD = installBinFD
+				failSystemBinaryPostRenameSync(f)
 				f.failCloseFD = installSourceFD
 			},
 			wantRenamed:             true,

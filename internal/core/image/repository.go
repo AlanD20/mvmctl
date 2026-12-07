@@ -21,7 +21,7 @@ type Repository interface {
 	GetByName(ctx context.Context, name string, includeDeleted ...bool) (*model.ImageItem, error)
 	// Count returns total count of all non-deleted images.
 	Count(ctx context.Context) (int, error)
-	// ListAll returns all non-deleted images ordered by created_at.
+	// ListAll returns all images, including soft-deleted rows, ordered by created_at.
 	ListAll(ctx context.Context) ([]*model.ImageItem, error)
 	// Upsert inserts or replaces an image record.
 	Upsert(ctx context.Context, img *model.ImageItem) error
@@ -33,6 +33,10 @@ type Repository interface {
 	SoftDelete(ctx context.Context, imageID string) error
 	// Delete removes an image record permanently.
 	Delete(ctx context.Context, imageID string) error
+	// RetireForPrune rechecks the exact image and current references under the SQLite writer reservation.
+	// The callback retires managed bytes before the eligible row is hard- or soft-deleted.
+	RetireForPrune(ctx context.Context, selected *model.ImageItem, force bool,
+		retireFiles func(context.Context, *model.ImageItem) error) (hardRemoved, filesRetired bool, err error)
 	// SetDefault sets one image as default, clearing all others atomically.
 	SetDefault(ctx context.Context, imageID string) error
 	// GetDefault returns the default image, or nil if not set.

@@ -2,17 +2,21 @@ package api
 
 import (
 	"context"
+	"encoding/base32"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"mvmctl/internal/core/vm"
 	"mvmctl/internal/infra"
 	"mvmctl/internal/infra/event"
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/model"
+	"mvmctl/internal/lib/validators"
 	jailersvc "mvmctl/internal/service/jailer"
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
@@ -50,6 +54,12 @@ func (op *Operation) SnapshotCreate(
 	sourceVsock, err := op.Repos.Vsock.GetByVMID(ctx, vmItem.ID)
 	if err != nil {
 		return nil, err
+	}
+	if sourceVsock != nil {
+		if err := validators.VMExecVsockPort(sourceVsock.Port); err != nil {
+			return nil, errs.Wrap(errs.CodeSnapshotCreateFailed,
+				fmt.Errorf("snapshot source ordinary exec port: %w", err))
+		}
 	}
 	createdAt := infra.Now()
 	snapshotID := crypto.SnapshotID(vmItem.ID, createdAt)
@@ -133,37 +143,52 @@ func (op *Operation) SnapshotRestore(
 			"snapshot restore currently accepts exactly one target VM per invocation",
 		)
 	}
-	snapshot, err := input.ResolveSnapshot(ctx, op.Repos.Snapshot)
+	snapshot, snapshotErr := input.ResolveSnapshot(ctx, op.Repos.Snapshot)
+	if snapshotErr != nil &&
+		(!errs.IsNotFound(snapshotErr) || inputs.ValidateManagedSnapshotID(input.SnapshotID) != nil) {
+		return nil, snapshotErr
+	}
+	snapshotID := input.SnapshotID
+	if snapshot != nil {
+		snapshotID = snapshot.ID
+		if snapshot.ExtraConfig != nil {
+			if err := validators.VMExecVsockPort(snapshot.ExtraConfig.VsockPort); err != nil {
+				return nil, errs.Wrap(
+					errs.CodeSnapshotRestoreFailed,
+					fmt.Errorf("captured ordinary exec port: %w", err),
+				)
+			}
+		}
+	}
+	existing, err := op.Repos.VM.GetByName(ctx, input.Name)
 	if err != nil {
 		return nil, err
+	}
+	if existing != nil {
+		if existing.PID != 0 || existing.ProcessStartTime != nil || len(existing.VolumeIDs) != 0 ||
+			(existing.Status != model.VMStatusStarting && existing.Status != model.VMStatusRunning) {
+			return nil, errs.AlreadyExists(errs.CodeVMAlreadyExists, input.Name)
+		}
+		return op.recoverSnapshotRestore(ctx, input, existing, snapshotID)
+	}
+	if snapshotErr != nil {
+		return nil, snapshotErr
 	}
 	projection, err := jailersvc.NewVMSnapshotClient().
 		InspectForRestore(ctx, jailersvc.VMSnapshotRequest{CacheRoot: op.CacheDir, SnapshotID: snapshot.ID})
 	if err != nil {
 		return nil, err
 	}
-	if input.Network != nil && *input.Network != "" {
-		if projection.NetworkPlacement != model.VMNetworkPlacementManaged {
-			return nil, errs.New(errs.CodeSnapshotRestoreFailed,
-				"a networkless snapshot cannot restore onto a managed network")
-		}
-		selected, err := input.ResolveNetwork(ctx, op.Repos.Network)
-		if err != nil {
-			return nil, err
-		}
-		if selected == nil || selected.ID != projection.NetworkID {
-			return nil, errs.New(
-				errs.CodeSnapshotRestoreFailed,
-				"snapshot restore cannot replace the captured network, IP, or MAC",
-			)
-		}
+	if err := projection.CgroupLimits.Validate(); err != nil {
+		return nil, errs.Wrap(errs.CodeSnapshotRestoreFailed, err)
 	}
-	existing, err := op.Repos.VM.NamesExist(ctx, []string{input.Name})
-	if err != nil {
+	if err := op.checkSnapshotRestoreNetwork(
+		ctx,
+		input,
+		projection.NetworkPlacement,
+		projection.NetworkID,
+	); err != nil {
 		return nil, err
-	}
-	if len(existing) != 0 {
-		return nil, errs.AlreadyExists(errs.CodeVMAlreadyExists, input.Name)
 	}
 	created := infra.Now()
 	// A fresh attempt must never share an ID with a restore that may already
@@ -201,14 +226,14 @@ func (op *Operation) SnapshotRestore(
 		if vsockRecordAttempted {
 			cleanupErr = op.Repos.Vsock.DeleteByVMID(cleanupCtx, vmID)
 		}
-		if cleanupErr == nil && vmRecordAttempted {
-			cleanupErr = op.Repos.VM.Delete(cleanupCtx, vmID)
-		}
 		if cleanupErr == nil && leaseAcquired {
 			cleanupErr = op.Repos.Lease.ReleaseByVM(cleanupCtx, vmID)
 		}
 		if cleanupErr == nil && directoryCreated {
 			cleanupErr = os.Remove(directory)
+		}
+		if cleanupErr == nil && vmRecordAttempted {
+			cleanupErr = op.Repos.VM.Delete(cleanupCtx, vmID)
 		}
 		if cleanupErr != nil {
 			restoreErr = errors.Join(restoreErr, fmt.Errorf("clean up restored VM %s: %w", vmID, cleanupErr))
@@ -296,22 +321,106 @@ func (op *Operation) SnapshotRestore(
 		// Only a fully decoded root response can prove this attempt did not
 		// publish VM authority. Transport failures and incomplete cleanup keep
 		// the local identity for explicit recovery.
-		if domainErr := errs.AsDomainError(err); domainErr != nil &&
+		domainErr := errs.AsDomainError(err)
+		if domainErr != nil && domainErr.Entity == vmID &&
 			domainErr.Details[jailersvc.SnapshotRestoreNoCommitDetail] == true {
 			rootNoCommit = true
 			return nil, errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
 				"restore did not launch VM "+vmID, err)
 		}
+		if domainErr != nil && domainErr.Entity == vmID &&
+			domainErr.Details[jailersvc.SnapshotRestoreConfirmedDetail] == true {
+			return []*model.VMItem{item}, err
+		}
 		// Preserve both local identity and root recovery evidence. A failed transport
 		// does not authorize deleting a VM that may already have consumed memory.
-		return []*model.VMItem{item}, errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
+		failure := errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
 			"restore outcome requires inspection of VM "+vmID, err)
+		receipt := jailersvc.LaunchReceiptFromError(err, vmID)
+		return []*model.VMItem{item}, jailersvc.WithLaunchFailureReceipt(failure, receipt)
+	}
+	return op.completeSnapshotRestore(ctx, item, &completed, restored)
+}
+
+func (op *Operation) checkSnapshotRestoreNetwork(
+	ctx context.Context,
+	input inputs.SnapshotRestoreInput,
+	placement model.VMNetworkPlacement,
+	networkID string,
+) error {
+	if input.Network == nil || *input.Network == "" {
+		return nil
+	}
+	if placement != model.VMNetworkPlacementManaged {
+		return errs.New(errs.CodeSnapshotRestoreFailed, "a networkless snapshot cannot restore onto a managed network")
+	}
+	selected, err := input.ResolveNetwork(ctx, op.Repos.Network)
+	if err != nil {
+		return err
+	}
+	if selected == nil || selected.ID != networkID {
+		return errs.New(
+			errs.CodeSnapshotRestoreFailed,
+			"snapshot restore cannot replace the captured network, IP, or MAC",
+		)
+	}
+	return nil
+}
+
+func (op *Operation) recoverSnapshotRestore(
+	ctx context.Context,
+	input inputs.SnapshotRestoreInput,
+	item *model.VMItem,
+	snapshotID string,
+) ([]*model.VMItem, error) {
+	// A disk-only capture may have been removed after root finished the restore.
+	// Its full ID can still select the exact completed result from target authority.
+	if err := op.checkSnapshotRestoreNetwork(ctx, input, item.NetworkPlacement, string(item.NetworkID)); err != nil {
+		return nil, err
+	}
+	completed := *item
+	restored, err := vm.NewController(&completed, op.Repos.VM).RecoverSnapshotRestore(
+		ctx, model.SnapshotRestoreConfig{CacheRoot: op.CacheDir, SnapshotID: snapshotID, Resume: input.Resume},
+	)
+	if err != nil {
+		return []*model.VMItem{item}, errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
+			"could not complete the requested restore projection for VM "+item.ID, err, errs.WithEntity(item.ID))
+	}
+	return op.completeSnapshotRestore(ctx, item, &completed, restored)
+}
+
+func (op *Operation) completeSnapshotRestore(
+	ctx context.Context,
+	staged, completed *model.VMItem,
+	restored model.SnapshotRestoreResult,
+) ([]*model.VMItem, error) {
+	receipt := jailersvc.VMLaunchResult{VMID: restored.VMID, LaunchGeneration: restored.LaunchGeneration,
+		PID: restored.PID, StartTimeTicks: restored.StartTimeTicks}
+	projectionFailure := func(err error) ([]*model.VMItem, error) {
+		failure := errs.WrapMsg(
+			errs.CodeSnapshotRestoreFailed,
+			"snapshot restored at root. Local projection failed for VM "+staged.ID+". Retry the same restore to recover",
+			err,
+			errs.WithEntity(staged.ID),
+			errs.WithDetails(map[string]any{jailersvc.SnapshotRestoreConfirmedDetail: true, "projection_failed": true}),
+		)
+		return []*model.VMItem{staged}, jailersvc.WithLaunchFailureReceipt(failure, receipt)
+	}
+	if staged.NetworkPlacement != completed.NetworkPlacement || staged.NetworkID != completed.NetworkID ||
+		staged.IPv4 != completed.IPv4 || staged.MAC != completed.MAC {
+		return projectionFailure(
+			errs.New(errs.CodeSnapshotRestoreFailed, "captured endpoint differs from the staged lease"),
+		)
 	}
 	clones := make([]model.VolumeItem, 0, len(restored.Volumes))
 	for _, volume := range restored.Volumes {
+		name, err := snapshotRestoreCloneName(volume.ID)
+		if err != nil {
+			return projectionFailure(err)
+		}
 		clones = append(clones, model.VolumeItem{
 			ID:         volume.ID,
-			Name:       input.Name + "-" + volume.GuestDriveID,
+			Name:       name,
 			SizeBytes:  int64(volume.Bytes),
 			Format:     model.VolumeFormatRaw,
 			Path:       filepath.Join(op.CacheDir, "volumes", volume.ID+".raw"),
@@ -319,17 +428,27 @@ func (op *Operation) SnapshotRestore(
 			VMID:       &completed.ID,
 			IsReadOnly: volume.ReadOnly,
 			CacheType:  volume.CacheType,
-			CreatedAt:  created,
-			UpdatedAt:  created,
+			CreatedAt:  staged.CreatedAt,
+			UpdatedAt:  staged.CreatedAt,
 		})
 	}
-	if err := op.Repos.VM.RecordSnapshotRestore(ctx, &completed, clones); err != nil {
-		return []*model.VMItem{item}, errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
-			"snapshot restored at root. Local projection failed for VM "+vmID+". Inspect the VM before recovery", err,
-			errs.WithEntity(vmID), errs.WithDetails(map[string]any{"root_restored": true, "projection_failed": true}))
+	if err := op.Repos.VM.RecordSnapshotRestore(ctx, completed, clones, verifyVMLaunchProjection(receipt)); err != nil {
+		return projectionFailure(err)
 	}
-	op.AuditLog.LogOperation("snapshot.restore", map[string]any{"snapshot_id": snapshot.ID, "vm_id": vmID}, "")
-	return []*model.VMItem{&completed}, nil
+	op.AuditLog.LogOperation("snapshot.restore", map[string]any{
+		"snapshot_id": restored.Configuration.SnapshotID, "vm_id": staged.ID,
+	}, "")
+	return []*model.VMItem{completed}, nil
+}
+
+// The backing ID already includes the exact restore target, capture and guest
+// drive identity. Encode every bit while staying within the volume-name limit.
+func snapshotRestoreCloneName(id string) (string, error) {
+	raw, err := hex.DecodeString(id)
+	if err != nil || len(raw) != 32 {
+		return "", errs.WrapMsg(errs.CodeSnapshotRestoreFailed, "restored clone identity is invalid", err)
+	}
+	return "restored-" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw)), nil
 }
 
 // --- SnapshotList ---

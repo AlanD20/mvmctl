@@ -291,10 +291,9 @@ func TestProcessTreeAdmission(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			effects := &fakeSourceProcessEffects{identities: tc.identities}
 			peerPin := &fakePinnedProcess{aliveErr: tc.peerErr}
-			rootPin := &fakePinnedProcess{aliveErr: tc.rootErr}
-			got, err := processDescendsFrom(
-				t.Context(), effects, peerPin, tc.peerPID, rootPin, root,
-			)
+			binding := &sourceBinding{root: root, rootPin: &fakePinnedProcess{aliveErr: tc.rootErr}}
+			agent := testSourceAgent(effects, binding)
+			got, err := agent.processDescendsFrom(t.Context(), peerPin, tc.peerPID, binding)
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErr)
@@ -313,13 +312,15 @@ func TestProcessTreeAdmissionRejectsDepthLimit(t *testing.T) {
 	}
 	effects := &fakeSourceProcessEffects{identities: identities}
 
-	_, err := processDescendsFrom(
+	agent := testSourceAgent(effects)
+	_, err := agent.processDescendsFrom(
 		t.Context(),
-		effects,
 		&fakePinnedProcess{},
 		1000,
-		&fakePinnedProcess{},
-		processIdentity{PID: 10, ParentPID: 1, StartTime: 10},
+		&sourceBinding{
+			root:    processIdentity{PID: 10, ParentPID: 1, StartTime: 10},
+			rootPin: &fakePinnedProcess{},
+		},
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exceeds 64")
@@ -330,13 +331,15 @@ func TestProcessTreeAdmissionRechecksFinalLiveness(t *testing.T) {
 		300: {{PID: 300, ParentPID: 100, StartTime: 30}},
 		100: {{PID: 100, ParentPID: 1, StartTime: 10}},
 	}}
-	_, err := processDescendsFrom(
+	agent := testSourceAgent(effects)
+	_, err := agent.processDescendsFrom(
 		t.Context(),
-		effects,
 		&fakePinnedProcess{aliveSeq: []error{nil, nil, errors.New("exited")}},
 		300,
-		&fakePinnedProcess{},
-		processIdentity{PID: 100, ParentPID: 1, StartTime: 10},
+		&sourceBinding{
+			root:    processIdentity{PID: 100, ParentPID: 1, StartTime: 10},
+			rootPin: &fakePinnedProcess{},
+		},
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "died before claim")

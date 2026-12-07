@@ -119,8 +119,8 @@ func (lease *FloatingIPVMLease) guestFloatingIP(
 	if err := admitFloatingIPGuestMutation(record, principal, grant, method, observed); err != nil {
 		return FloatingIPGuestResult{}, mutationPossible, err
 	}
-	// CRITICAL: every path above is read-only admission under this same retained authority.
-	// From the first publication attempt onward, errors never prove that no mutation occurred.
+	// CRITICAL: admission above can seal a stored grant or discard its unpublished stage.
+	// From the first ownership publication attempt onward, errors never prove that ownership was unchanged.
 	tx := borrowFloatingIPTransaction(state.network, state.firewall)
 	if method == floatingIPDelegationRelease {
 		next := record
@@ -276,14 +276,20 @@ func findFloatingIPGuestGrant(
 	if store == nil {
 		return floatingIPDelegationRecord{}, networkAuthorityValidationError("guest has no floating-IP delegation")
 	}
-	grants, err := store.list(ctx)
+	grants, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return floatingIPDelegationRecord{}, err
 	}
 	for _, grant := range grants {
 		if grant.ResourceID == record.ID && grant.VMID == principal.vmID && grant.Method == method &&
 			grant.State == floatingIPDelegationActive {
-			return grant, admitFloatingIPDelegation(principal, record, grant, method)
+			if err := admitFloatingIPDelegation(principal, record, grant, method); err != nil {
+				return floatingIPDelegationRecord{}, err
+			}
+			if err := store.seal(ctx, grant); err != nil {
+				return floatingIPDelegationRecord{}, err
+			}
+			return grant, nil
 		}
 	}
 	return floatingIPDelegationRecord{}, networkAuthorityValidationError("guest floating-IP method is not delegated")

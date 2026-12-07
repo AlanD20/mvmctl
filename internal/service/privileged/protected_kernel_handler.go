@@ -10,7 +10,18 @@ import (
 func handleProtectedKernelImport(
 	ctx context.Context, endpoint controlEndpoint, caller callerIdentity, deps controlDeps,
 ) error {
-	const action = jailer.ProtectedKernelImportAction
+	return handleProtectedKernelIntake(ctx, endpoint, caller, deps, jailer.ProtectedKernelImportAction)
+}
+
+func handleProtectedKernelObserve(
+	ctx context.Context, endpoint controlEndpoint, caller callerIdentity, deps controlDeps,
+) error {
+	return handleProtectedKernelIntake(ctx, endpoint, caller, deps, jailer.ProtectedKernelObserveAction)
+}
+
+func handleProtectedKernelIntake(
+	ctx context.Context, endpoint controlEndpoint, caller callerIdentity, deps controlDeps, action string,
+) error {
 	reader := newRequestReader(
 		ctx,
 		int(endpoint.Fd()),
@@ -27,8 +38,12 @@ func handleProtectedKernelImport(
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	result, err := jailer.NewProtectedKernelServer(int(endpoint.Fd()), caller.peerPID).
-		Import(ctx, caller.uid, caller.gid, request.Body)
+	server := jailer.NewProtectedKernelServer(int(endpoint.Fd()), caller.peerPID)
+	intake := server.Import
+	if action == jailer.ProtectedKernelObserveAction {
+		intake = server.Observe
+	}
+	result, err := intake(ctx, caller.uid, caller.gid, request.Body)
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
@@ -63,7 +78,7 @@ func handleProtectedKernelRemove(
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	if err := result.Validate(request.Body.KernelID); err != nil {
+	if err := result.Validate(request.Body); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
 	return deliverOperationSuccess(ctx, endpoint, action, result, deps)

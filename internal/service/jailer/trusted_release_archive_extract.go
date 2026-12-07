@@ -1,6 +1,7 @@
 package jailer
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -24,6 +25,7 @@ type trustedReleaseArchivePositionedReader struct {
 	ctx    context.Context
 	stage  *trustedReleaseArchiveStage
 	offset uint64
+	err    error
 }
 
 type trustedReleaseArchiveBoundedReader struct {
@@ -73,7 +75,8 @@ func (stage *trustedReleaseArchiveStage) extract(
 	stage.state = trustedReleaseArchiveStageFailed
 
 	compressed := &trustedReleaseArchivePositionedReader{ctx: ctx, stage: stage}
-	gzipReader, err := gzip.NewReader(compressed)
+	buffered := bufio.NewReaderSize(compressed, trustedReleaseArchiveReadBytes)
+	gzipReader, err := gzip.NewReader(buffered)
 	if err != nil {
 		return classifyTrustedReleaseArchiveContentError("trusted release archive gzip header is invalid", err)
 	}
@@ -87,7 +90,13 @@ func (stage *trustedReleaseArchiveStage) extract(
 	if closeErr != nil {
 		return classifyTrustedReleaseArchiveContentError("close trusted release gzip reader", closeErr)
 	}
-	if compressed.offset != stage.sizeBytes {
+	// Buffered read-ahead may include a subsequent member or trailing bytes. With multistream disabled, gzip
+	// leaves the buffered reader at the exact end of the first member.
+	if compressed.err != nil {
+		return compressed.err
+	}
+	consumed := compressed.offset - uint64(buffered.Buffered())
+	if consumed != stage.sizeBytes {
 		return trustedReleaseArchiveFormatError(
 			"trusted release archive contains a concatenated gzip member or compressed trailing bytes",
 		)
@@ -374,9 +383,9 @@ func (reader *trustedReleaseArchivePositionedReader) Read(destination []byte) (i
 	if reader.offset >= reader.stage.sizeBytes {
 		return 0, io.EOF
 	}
-	if remaining := reader.stage.sizeBytes - reader.offset; remaining < uint64(len(destination)) {
-		destination = destination[:remaining]
-	}
+	// bufio can bypass its buffer for large reads, so cap the positioned read here as well.
+	readSize := min(uint64(len(destination)), trustedReleaseArchiveReadBytes, reader.stage.sizeBytes-reader.offset)
+	destination = destination[:readSize]
 	count, readErr := reader.stage.deps.pread(
 		reader.ctx,
 		reader.stage.fd,
@@ -391,21 +400,14 @@ func (reader *trustedReleaseArchivePositionedReader) Read(destination []byte) (i
 	}
 	reader.offset += uint64(count)
 	if readErr != nil {
-		return count, trustedReleaseStoreError("read trusted release archive stage", readErr)
+		// Keep the error even when buffered read-ahead returned enough bytes for gzip to finish.
+		reader.err = trustedReleaseStoreError("read trusted release archive stage", readErr)
+		return count, reader.err
 	}
 	if count == 0 {
 		return 0, trustedReleaseStoreError("read trusted release archive stage", io.ErrNoProgress)
 	}
 	return count, nil
-}
-
-func (reader *trustedReleaseArchivePositionedReader) ReadByte() (byte, error) {
-	var value [1]byte
-	count, err := reader.Read(value[:])
-	if count == 1 {
-		return value[0], err
-	}
-	return 0, err
 }
 
 func (reader *trustedReleaseArchiveBoundedReader) Read(destination []byte) (int, error) {
@@ -460,5 +462,4 @@ func classifyTrustedReleaseArchiveContentError(message string, cause error) erro
 }
 
 var _ io.Reader = (*trustedReleaseArchivePositionedReader)(nil)
-var _ io.ByteReader = (*trustedReleaseArchivePositionedReader)(nil)
 var _ io.Reader = (*trustedReleaseArchiveBoundedReader)(nil)

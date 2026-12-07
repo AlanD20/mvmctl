@@ -24,13 +24,42 @@ type Config struct {
 	NetworkID    string
 	LogFile      string
 	KillAfter    time.Duration
-	// NotifyReady uses the sole inherited pipe, FD 3, for the spawning parent's startup handshake.
+	// NotifyReady uses inherited FD 3 to acknowledge startup and complete release.
 	NotifyReady bool
 }
 
-type startupResult struct {
+func (cfg Config) metadataDirectory(ctx context.Context) (string, error) {
+	if ctx == nil || cfg.LogFile == "" || cfg.KillAfter < 0 ||
+		(cfg.BaseDir == "") == (cfg.CloudInitDir == "") {
+		return "", errs.New(
+			errs.CodeValidationFailed,
+			"NoCloud requires one metadata directory, a log path and a nonnegative lifetime",
+		)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := (network.HostServiceRequest{NetworkID: cfg.NetworkID}).Validate(); err != nil {
+		return "", err
+	}
+	directory := cfg.CloudInitDir
+	if cfg.BaseDir != "" {
+		directory = cfg.BaseDir
+	}
+	info, err := os.Stat(directory)
+	if err != nil {
+		return "", errs.WrapMsg(errs.CodeCloudInitNetModeFailed, "NoCloud metadata directory is unavailable", err)
+	}
+	if !info.IsDir() {
+		return "", errs.New(errs.CodeValidationFailed, "NoCloud metadata source must be a directory")
+	}
+	return directory, nil
+}
+
+type listenerResult struct {
 	Endpoint *network.HostServiceResult `json:"endpoint,omitempty"`
 	Error    string                     `json:"error,omitempty"`
+	Released bool                       `json:"released,omitempty"`
 }
 
 // Run binds one exclusive gateway listener, grants NoCloud access, and revokes it on shutdown.
@@ -45,29 +74,23 @@ func Run(ctx context.Context, cfg Config) (returnErr error) {
 			return err
 		}
 		defer func() {
-			if returnErr != nil && !readySent {
-				message := returnErr.Error()
-				if len(message) > 1024 {
-					message = message[:1024]
+			if readySent || returnErr != nil {
+				// This defer runs after grant revocation and release of the reserved socket.
+				result := listenerResult{Released: returnErr == nil}
+				if returnErr != nil {
+					message := returnErr.Error()
+					result.Error = message[:min(len(message), 1024)]
 				}
-				returnErr = errors.Join(returnErr, writeStartup(ready, startupResult{Error: message}))
+				if err := writeListenerResult(ready, result); !readySent || !errors.Is(err, syscall.EPIPE) {
+					returnErr = errors.Join(returnErr, err)
+				}
 			}
 			returnErr = errors.Join(returnErr, ready.Close())
 		}()
 	}
-	if ctx == nil || cfg.NetworkID == "" || cfg.KillAfter < 0 || (cfg.BaseDir == "") == (cfg.CloudInitDir == "") {
-		return errs.New(
-			errs.CodeValidationFailed,
-			"NoCloud requires one metadata directory, a managed network and nonnegative lifetime",
-		)
-	}
-	directory := cfg.CloudInitDir
-	if cfg.BaseDir != "" {
-		directory = cfg.BaseDir
-	}
-	info, err := os.Stat(directory)
-	if err != nil || !info.IsDir() {
-		return errs.WrapMsg(errs.CodeCloudInitNetModeFailed, "NoCloud metadata directory is unavailable", err)
+	directory, err := cfg.metadataDirectory(ctx)
+	if err != nil {
+		return err
 	}
 	logFile, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
@@ -134,7 +157,7 @@ func Run(ctx context.Context, cfg Config) (returnErr error) {
 	finished := make(chan error, 1)
 	go func() { finished <- server.Serve(listener) }()
 	if ready != nil {
-		if err := writeStartup(ready, startupResult{Endpoint: &endpoint}); err != nil {
+		if err := writeListenerResult(ready, listenerResult{Endpoint: &endpoint}); err != nil {
 			return errors.Join(err, server.Close(), <-finished)
 		}
 		readySent = true
@@ -165,10 +188,11 @@ func openStartupPipe(ctx context.Context, fd int) (*os.File, error) {
 		return nil, errs.WrapMsg(errs.CodeCloudInitNetModeFailed,
 			"configure NoCloud readiness pipe", err, errs.WithClass(errs.ClassInternal))
 	}
+	syscall.CloseOnExec(fd)
 	return os.NewFile(uintptr(fd), "nocloud-ready"), nil
 }
 
-func writeStartup(pipe *os.File, result startupResult) error {
+func writeListenerResult(pipe *os.File, result listenerResult) error {
 	if err := pipe.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return err
 	}

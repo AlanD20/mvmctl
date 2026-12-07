@@ -195,6 +195,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Floating IP delegation reports the committed grant when Guest Control worker startup fails. Repeating the
+  same grant retries the worker for the current VM launch.
+- Repeating a committed Floating IP association can finish guest synchronization for the same VM launch.
+  Alias readiness follows the current authenticated session.
+- List large label-traffic and exec policy inventories across bounded responses. Remove exact or unambiguous
+  policy selections through root, including after an interrupted removal.
+- Retain stopped network topology through a failed relaunch and record managed bridge preparation before
+  creation so an interrupted request can resume.
+- Keep a network available for exact removal retry after an interrupted cleanup and block stale readiness updates.
+- Recover interrupted first backing imports and record the exact jail tree and console relay before publication.
+- Bind protected cache cleanup to the originally selected directory and preserve a replacement at that path.
+- Show help and version information without opening or creating the managed cache.
+- Resolve `@vm:step` references in environment exec and label traffic policies through their declared workflow dependencies.
+- Bind automatic launch readiness and cleanup to the exact VM launch, and recover interrupted workflow state and
+  managed SSH key publication using retained ownership records.
+- Validate cgroup limits and guest agent ports before provisioning. Foreground and daemon NoCloud server modes
+  now reject the same invalid configurations.
+- Keep firewall updates within readback limits, reject interrupted route dumps, and reserve only exact managed
+  link names when selecting a NAT uplink.
+- Recover verifiable interrupted log rotations and preserve the original extent after a failed append.
+- Require the recorded native exit, JSON, selected tests, and JUnit results to agree before QA reports a pass.
+  Interrupting host-direct QA stops later domains and retains evidence for reconciliation.
 - SSH key removal deletes verified managed copies and generated pairs. Imported originals, explicitly selected
   output files, and changed files are preserved. VMs that reference a key block removal.
 - Snapshot removal resolves each selector once and resumes incomplete directory cleanup before dropping its record.

@@ -27,7 +27,7 @@ func TestDecodeRouteAddressMessageAcceptsCanonicalIPv4Address(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got,
 		cmp.AllowUnexported(routeAddressObservation{}),
-		cmpopts.EquateComparable(netip.Prefix{}),
+		cmpopts.EquateComparable(netip.Prefix{}, netip.Addr{}),
 	); diff != "" {
 		t.Errorf("decoded route address mismatch (-want +got):\n%s", diff)
 	}

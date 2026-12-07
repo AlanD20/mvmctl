@@ -13,12 +13,20 @@ import (
 
 // VolumeInput specifies volume input.
 type VolumeInput struct {
-	Identifiers  []string `json:"identifiers,omitempty"`
-	VMIdentifier string   `json:"vm_identifier,omitempty"`
+	ExactID           ExactResourceID `json:"-" yaml:"-"`
+	Identifiers       []string        `json:"identifiers,omitempty"`
+	VMIdentifier      string          `json:"vm_identifier,omitempty"`
+	ExpectedCreatedAt *string         `json:"-" yaml:"-"`
 }
 
 // Validate checks that the volume input has valid identifiers.
 func (i *VolumeInput) Validate() error {
+	if i.ExpectedCreatedAt != nil && i.ExactID == "" {
+		return errs.New(errs.CodeValidationFailed, "expected creation time requires an exact volume ID")
+	}
+	if i.ExactID != "" {
+		return i.ExactID.validate(len(i.Identifiers) != 0)
+	}
 	if len(i.Identifiers) == 0 {
 		return fmt.Errorf("at least one volume identifier is required")
 	}
@@ -36,6 +44,13 @@ func (i *VolumeInput) Validate() error {
 func (i *VolumeInput) Resolve(ctx context.Context, repo volume.Repository) ([]*model.VolumeItem, error) {
 	if err := i.Validate(); err != nil {
 		return nil, err
+	}
+	if i.ExactID != "" {
+		item, err := i.ResolveOne(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		return []*model.VolumeItem{item}, nil
 	}
 	resolver := volume.NewResolver(repo)
 	result := resolver.ResolveMany(ctx, i.Identifiers)
@@ -81,4 +96,26 @@ func (i *VolumeInput) ResolveVM(ctx context.Context, repo vm.Repository) (*model
 		return nil, errs.NotFound(errs.CodeVMNotFound, fmt.Sprintf("VM not found: %v", err))
 	}
 	return vmItem, nil
+}
+
+// ResolveOne preserves typed absence for single-resource lookups.
+func (i VolumeInput) ResolveOne(ctx context.Context, repo volume.Repository) (*model.VolumeItem, error) {
+	if err := i.Validate(); err != nil {
+		return nil, err
+	}
+	if i.ExactID != "" {
+		item, err := readExact(ctx, i.ExactID, repo.Get, errs.CodeVolumeNotFound)
+		if err == nil && i.ExpectedCreatedAt != nil && item.CreatedAt != *i.ExpectedCreatedAt {
+			return nil, errs.New(
+				errs.CodeVolumeError,
+				"selected volume was replaced",
+				errs.WithClass(errs.ClassConflict),
+			)
+		}
+		return item, err
+	}
+	if len(i.Identifiers) != 1 {
+		return nil, fmt.Errorf("expected exactly one volume identifier")
+	}
+	return volume.NewResolver(repo).Resolve(ctx, i.Identifiers[0])
 }

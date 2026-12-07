@@ -374,6 +374,16 @@ func prepareManagedFirecrackerConfig(
 	sourceFD int,
 	intent vmFirecrackerLaunchIntent,
 ) (_ *preparedFirecrackerConfig, returnErr error) {
+	return prepareManagedFirecrackerConfigWithVolumeAliases(ctx, deps, sourceFD, intent, nil)
+}
+
+func prepareManagedFirecrackerConfigWithVolumeAliases(
+	ctx context.Context,
+	deps managedFirecrackerConfigDeps,
+	sourceFD int,
+	intent vmFirecrackerLaunchIntent,
+	aliases map[vmVolumeResourceID]string,
+) (_ *preparedFirecrackerConfig, returnErr error) {
 	if sourceFD < 0 || deps.close == nil {
 		return nil, managedVMResourceAtomicError("managed Firecracker configuration source is not active", nil)
 	}
@@ -414,9 +424,12 @@ func prepareManagedFirecrackerConfig(
 			"managed Firecracker configuration does not match the root-built launch intent",
 		)
 	}
-	decoded = managedFirecrackerConfig{}
-	callerBytes = nil
-	decodedCanonical = nil
+	if len(aliases) > 0 {
+		canonical, err = marshalManagedFirecrackerVolumeAliases(intent, aliases)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	if closeErr := deps.close(context.WithoutCancel(ctx), sourceFD); closeErr != nil {
 		sourceOwned = false
@@ -436,6 +449,35 @@ func validateManagedFirecrackerConfigDeps(deps managedFirecrackerConfigDeps) err
 		return managedVMResourceAtomicError("managed Firecracker configuration dependencies are incomplete", nil)
 	}
 	return nil
+}
+
+// Aliases come from protected restore metadata after the caller configuration
+// has matched its canonical logical selections.
+func marshalManagedFirecrackerVolumeAliases(
+	intent vmFirecrackerLaunchIntent, aliases map[vmVolumeResourceID]string,
+) ([]byte, error) {
+	config := buildManagedFirecrackerConfig(intent)
+	firstVolume := len(config.Drives) - len(intent.volumes)
+	seen := make(map[string]bool, len(intent.volumes))
+	for index, volume := range intent.volumes {
+		drive := &config.Drives[firstVolume+index]
+		if alias, exists := aliases[volume.id]; exists {
+			if !isCanonicalManagedResourceID(alias, 64) {
+				return nil, managedVMResourceValidationError("protected guest drive alias is invalid")
+			}
+			drive.DriveID = alias
+			drive.PathOnHost = "/volumes/" + alias + ".raw"
+		}
+		if seen[drive.DriveID] {
+			return nil, managedVMResourceValidationError("protected guest drive identity is duplicated")
+		}
+		seen[drive.DriveID] = true
+	}
+	canonical, err := json.Marshal(config)
+	if err != nil {
+		return nil, managedVMResourceAtomicError("marshal Firecracker configuration with retained volume aliases", err)
+	}
+	return canonical, nil
 }
 
 func readStableManagedFirecrackerConfig(

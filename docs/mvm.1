@@ -104,6 +104,9 @@ Request rollback of successfully created VMs if batch creation fails. Cleanup fa
 .TP
 .BR vm\ rm
 Stop and remove VMs by selector.
+Use \fB\-\-exact-id\fR to remove one VM by its full 32-character ID.
+Add \fB\-\-force\fR to reconcile that exact VM if creation stopped before
+its local record was written.
 .TP
 .BR vm\ ls
 List running and stopped VMs.
@@ -192,7 +195,16 @@ Set a kernel as the default for VM creation.
 Show detailed information about a kernel.
 .TP
 .BR kernel\ rm
-Remove a cached kernel.
+Remove a cached kernel. To retire a protected kernel after its caller record could not be written,
+use the full ID and generation reported by the failed pull, build, or import:
+.PP
+.B mvm kernel rm
+.I FULL-ID
+.B \-\-exact-id \-\-generation
+.I GENERATION
+.PP
+Use the same operator and cache. The original source file is optional.
+Root checks VM and snapshot dependencies before retirement.
 .SS Image Management
 .TP
 .BR image\ ls
@@ -296,7 +308,8 @@ Remove an unassociated reservation.
 .BR network\ floating-ip\ delegation
 Grant, list, inspect, or revoke guest permissions. Use \fB\-\-network\fR to
 select the network. A grant selects a VM and one method (inspect, associate,
-renew, or release). Association and renewal use finite leases.
+renew, or release). Association and renewal use finite leases. List grants with
+\fB\-\-long\fR to get the full IDs for inspection and revocation.
 .PP
 A traffic policy grants service access to the address separately from ownership.
 See the Guest Control guide for guest-root commands and generation checks.

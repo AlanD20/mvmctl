@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,6 +26,7 @@ type guestControlWorkerRecord struct {
 	Generation       uint64                           `json:"generation"`
 	Revision         uint64                           `json:"revision"`
 	Phase            string                           `json:"phase"`
+	SessionID        string                           `json:"session_id,omitempty"`
 	Process          *guestControlWorkerProcessRecord `json:"process"`
 }
 
@@ -40,6 +42,13 @@ func validateGuestControlWorkerRecord(record guestControlWorkerRecord) error {
 		p.ExecutionUID == p.OwnerUID || !vmIDPattern.MatchString(p.VMID) || !hostBootIDPattern.MatchString(p.BootID) ||
 		p.LaunchGeneration == 0 || record.Generation == 0 || record.Revision < record.Generation {
 		return instanceValidationError("Guest Control worker record identity is invalid")
+	}
+	if record.SessionID != "" {
+		id, err := uuid.Parse(record.SessionID)
+		if err != nil || id.String() != record.SessionID || id.Version() != 4 || id.Variant() != uuid.RFC4122 ||
+			record.Phase == "prepared" || record.Phase == "spawned" {
+			return instanceValidationError("Guest Control worker session identity is invalid")
+		}
 	}
 	switch record.Phase {
 	case "prepared":
@@ -164,6 +173,9 @@ func openGuestControlWorkerStore(
 	if err != nil {
 		return nil, err
 	}
+	if err := store.recoverStages(ctx); err != nil {
+		return nil, err
+	}
 	return store, nil
 }
 
@@ -219,7 +231,7 @@ func (store *guestControlWorkerStore) persist(ctx context.Context, target guestC
 		return err
 	}
 	d := store.directories
-	name, fd, err := createInstanceRecordTemp(ctx, d)
+	name, fd, err := store.createStage(ctx)
 	if err != nil {
 		return err
 	}
@@ -305,13 +317,18 @@ func validateGuestControlWorkerTransition(
 	if before.principal() != target.principal() || target.Generation != before.Generation {
 		return instanceValidationError("worker incarnation changed without retirement")
 	}
-	allowed := before.Phase == "spawned" && target.Phase == "ready" ||
+	sessionChange := before.Phase == "ready" && target.Phase == "ready" &&
+		before.SessionID != target.SessionID && (before.SessionID == "" || target.SessionID == "")
+	allowed := sessionChange || before.Phase == "spawned" && target.Phase == "ready" ||
 		before.Phase == "prepared" && target.Phase == "spawned" ||
 		(before.Phase == "prepared" || before.Phase == "spawned" || before.Phase == "ready") &&
 			target.Phase == "stopping" ||
 		before.Phase == "stopping" && target.Phase == "stopped"
 	if !allowed {
 		return instanceValidationError("worker phase transition is invalid")
+	}
+	if !sessionChange && before.Phase != "spawned" && before.SessionID != target.SessionID {
+		return instanceValidationError("worker session changed during retirement")
 	}
 	if before.Phase != "prepared" || target.Phase != "spawned" {
 		if !guestControlWorkerProcessesEqual(before.Process, target.Process) {

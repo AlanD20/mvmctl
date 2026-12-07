@@ -14,6 +14,7 @@ import (
 	"mvmctl/internal/lib/workflow"
 	"mvmctl/pkg/api"
 	"mvmctl/pkg/api/inputs"
+	"mvmctl/pkg/errs"
 )
 
 // ExecState is the persisted state for an Exec step.
@@ -64,16 +65,22 @@ func (s *ExecStep) Apply(
 
 	input := s.input
 	var err error
-	input.Identifier, err = resolveResourceReference(state, input.Identifier)
+	input.ExactVMID, err = exactReference(state, input.Identifier, "vm")
 	if err != nil {
 		return err
+	}
+	if input.ExactVMID != "" {
+		input.Identifier = ""
 	}
 	result, err := s.op.Exec(ctx, input)
 	if err != nil {
 		return err
 	}
 
-	if result != nil && result.ExitCode != 0 {
+	if result == nil {
+		return errs.New(errs.CodeInternal, "guest execution returned no result")
+	}
+	if result.ExitCode != 0 {
 		if s.ignoreErrors {
 			slog.Warn("command exited with non-zero code, continuing (ignore_errors=true)",
 				"step", s.Name(), "exit_code", result.ExitCode)

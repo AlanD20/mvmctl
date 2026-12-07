@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"mvmctl/internal/core/cloudinit"
 	"mvmctl/internal/core/image"
+	"mvmctl/internal/core/key"
 	"mvmctl/internal/core/network"
 	"mvmctl/internal/core/vm"
 	"mvmctl/internal/core/volume"
@@ -22,11 +24,13 @@ import (
 	"mvmctl/internal/infra/timinglog"
 	"mvmctl/internal/lib/authorityfs"
 	"mvmctl/internal/lib/crypto"
+	"mvmctl/internal/lib/disk"
 	"mvmctl/internal/lib/guestcontrolauth"
 	"mvmctl/internal/lib/model"
 	libnet "mvmctl/internal/lib/network"
 	"mvmctl/internal/lib/provisioner"
 	"mvmctl/internal/lib/system"
+	"mvmctl/internal/lib/validators"
 	"mvmctl/internal/service/jailer"
 	networkservice "mvmctl/internal/service/network"
 	nocloudnetsvc "mvmctl/internal/service/nocloudnet"
@@ -84,7 +88,7 @@ func (op *Operation) VMCreate(
 	vmID := crypto.VMID(input.Name, time.Now().Format(time.RFC3339))
 	vmDir := infra.GetVMDirByID(vmID)
 	request := inputs.NewVMCreateRequest(
-		vmID, vmDir, input,
+		vmID, vmDir, input, model.ProvisionerType(op.ProvisionerType),
 		op.Services.Config,
 		op.Repos.VM,
 		op.Repos.Network,
@@ -105,13 +109,13 @@ func (op *Operation) VMCreate(
 	}
 	sharedResolved.Binary = pair.Firecracker
 	sharedResolved.Jailer = pair.Jailer
-	sharedResolved.Provisioner = model.ProvisionerType(op.ProvisionerType)
 	if sharedResolved.NetworkPlacement == model.VMNetworkPlacementManaged {
 		if err := op.Services.Network.EnsureManagedNetwork(ctx, sharedResolved.Network); err != nil {
 			return nil, fmt.Errorf("ensure managed network before VM creation: %w", err)
 		}
 	}
-	// Shared nocloudnet server for NET mode (across all VMs in the batch).
+	// Retain the exact NET listener until every VM launch and any atomic rollback has settled.
+	var listener *nocloudnetsvc.SpawnResult
 	if sharedResolved.CloudInitMode == model.CloudInitModeNET {
 		// Create shared batch directory.
 		batchID := crypto.BatchID(input.Name, time.Now().Format(time.RFC3339))
@@ -121,7 +125,7 @@ func (op *Operation) VMCreate(
 		}
 		// Spawn ONE nocloud server for the entire batch.
 		nocloudLog := infra.GetNoCloudNetLogPath(batchID)
-		result, err := nocloudnetsvc.Spawn(ctx, nocloudnetsvc.Config{
+		listener, err = nocloudnetsvc.Spawn(ctx, nocloudnetsvc.Config{
 			BaseDir:   nocloudDir,
 			NetworkID: sharedResolved.Network.ID,
 			LogFile:   nocloudLog,
@@ -130,9 +134,9 @@ func (op *Operation) VMCreate(
 		if err != nil {
 			return nil, fmt.Errorf("spawn nocloud server: %w", err)
 		}
-		sharedResolved.NoCloudURL = result.URL
-		sharedResolved.NoCloudPort = result.Port
-		sharedResolved.NoCloudPID = result.PID
+		sharedResolved.NoCloudURL = listener.URL
+		sharedResolved.NoCloudPort = listener.Port
+		sharedResolved.NoCloudPID = listener.PID
 		sharedResolved.NoCloudSharedDir = nocloudDir
 	}
 	// Parallel VM creation: one goroutine per VM.
@@ -158,44 +162,49 @@ func (op *Operation) VMCreate(
 					}
 				}
 			}
-			vmInstance, execErr := op.vmBuilderCreate(batchCtx, resolved, progress)
-			if execErr != nil {
-				resultCh <- vmCreateResult{idx: idx, vmID: vmID, err: execErr}
-				return
+			result := op.vmBuilderCreate(batchCtx, resolved, progress)
+			result.idx = idx
+			result.vmID = vmID
+			if result.err == nil {
+				op.AuditLog.LogOperation("vm.create", nil, fmt.Sprintf("name=%s", name))
 			}
-			// Audit log per VM.
-			op.AuditLog.LogOperation("vm.create", nil, fmt.Sprintf("name=%s", name))
-			resultCh <- vmCreateResult{idx: idx, vmID: vmID, vm: vmInstance}
+			resultCh <- result
 		}(idx, name)
 	}
 	// Collect results. On first error in atomic mode, cancel remaining goroutines.
 	outcome := collectVMCreateResults(names, resultCh, input.Atomic, batchCancel)
 	createdVMs := outcome.createdVMs
+	if len(outcome.failures) == 0 {
+		return createdVMs, nil
+	}
+	code := errs.CodeVMCreateFailure
 	// Atomic rollback: remove all successfully created VMs.
-	if input.Atomic && len(outcome.failures) > 0 && len(createdVMs) > 0 {
-		for _, vm := range createdVMs {
-			_ = op.VMRemove(ctx, inputs.VMInput{Identifiers: []string{vm.Name}, Force: true})
+	if input.Atomic && len(createdVMs) > 0 {
+		for _, created := range createdVMs {
+			// Give each exact launch an independent cleanup budget.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmCreateCleanupTimeout)
+			rollback := op.vmRemoveResolved(cleanupCtx, []*model.VMItem{created}, true, outcome.receipts, false)
+			cancel()
+			outcome.recordRollback(created, rollback.Items[0])
 		}
-		return nil, outcome.failure(errs.CodeVMAtomicFailed, fmt.Sprintf(
-			"Atomic creation failed: %s. Rollback requested for %d created VMs.",
-			strings.Join(outcome.messages, "; "), len(createdVMs),
-		))
+		code = errs.CodeVMAtomicFailed
+		createdVMs = nil
 	}
-	if len(outcome.failures) > 0 {
-		return createdVMs, outcome.failure(errs.CodeVMCreateFailure, strings.Join(outcome.messages, "; "))
+	if listener != nil {
+		outcome.finishNoCloudFailure(ctx, listener.Shutdown)
 	}
-	return createdVMs, nil
+	return createdVMs, outcome.failure(code)
 }
 func (op *Operation) vmBuilderCreate(
 	ctx context.Context,
 	resolved *inputs.ResolvedVMCreateInput,
 	onProgress event.OnProgressCallback,
-) (*model.VMItem, error) {
+) vmCreateResult {
 	if resolved == nil {
-		return nil, fmt.Errorf("failed to resolve necessary dependencies")
+		return vmCreateResult{err: fmt.Errorf("failed to resolve necessary dependencies")}
 	}
 	if resolved.VMDir == "" {
-		return nil, fmt.Errorf("vm directory not set")
+		return vmCreateResult{err: fmt.Errorf("vm directory not set")}
 	}
 	// Create data holder for creation state
 	builder := &VMCreateBuilder{
@@ -211,52 +220,69 @@ func (op *Operation) vmBuilderCreate(
 	var vmInstance *model.VMItem
 	execErr := op.vmBuilderExecute(ctx, builder, resolved)
 	if execErr == nil {
-		vmInstance = builder.toVMModel()
-		if vmInstance == nil {
-			if builder.spawner == nil {
-				execErr = fmt.Errorf("firecracker spawner is not set in context")
-			} else if builder.spawner.PID == nil {
-				execErr = fmt.Errorf("failed to spawn firecracker process")
-			} else {
-				execErr = fmt.Errorf("failed to create VM instance model")
+		emitProgress(builder.onProgress, "firecracker", "running", "Starting Firecracker microVM...")
+		launch := func(ctx context.Context, configured []*model.VolumeItem) (*model.VMItem, error) {
+			if err := builder.launch(ctx, configured); err != nil {
+				return nil, err
 			}
-		} else if err := op.Repos.VM.Create(ctx, vmInstance); err != nil {
-			execErr = fmt.Errorf("create VM record: %w", err)
+			vmInstance = builder.toVMModel()
+			if vmInstance == nil {
+				return nil, fmt.Errorf("failed to create VM instance model")
+			}
+			return vmInstance, nil
+		}
+		if len(resolved.Volumes) == 0 {
+			vmInstance, execErr = launch(ctx, nil)
+			if execErr == nil {
+				execErr = op.Repos.VM.CreateLaunched(ctx, vmInstance, verifyVMLaunchProjection(builder.launchReceipt))
+			}
 		} else {
+			ids := make([]string, 0, len(resolved.Volumes))
+			for _, vol := range resolved.Volumes {
+				ids = append(ids, vol.ID)
+			}
+			execErr = op.Repos.VM.CreateLaunchedWithVolumes(
+				ctx,
+				builder.vmID,
+				ids,
+				launch,
+				func(ctx context.Context) error {
+					return verifyVMLaunchProjection(builder.launchReceipt)(ctx)
+				},
+			)
+		}
+		if execErr == nil {
 			builder.markCreated("vm_record")
 			if builder.vsockCID > 0 && builder.vsockToken != "" {
-				if err := op.Services.Vsock.PersistConfig(ctx,
-					builder.vsockCID, builder.vmID, builder.name,
-					builder.vsockUDSPath, builder.vsockPort, builder.vsockToken,
-				); err != nil {
+				if err := op.Services.Vsock.PersistConfig(ctx, builder.vsockCID, builder.vmID, builder.name,
+					builder.vsockUDSPath, builder.vsockPort, builder.vsockToken); err != nil {
 					execErr = fmt.Errorf("persist vsock config: %w", err)
-				}
-			}
-			if execErr == nil && len(resolved.Volumes) > 0 {
-				ids := make([]string, 0, len(resolved.Volumes))
-				for _, vol := range resolved.Volumes {
-					ids = append(ids, vol.ID)
-				}
-				if err := op.Repos.Volume.AttachConfiguredVolumes(
-					ctx,
-					vmInstance.ID,
-					ids,
-					op.admitVolumeBacking,
-				); err != nil {
-					execErr = fmt.Errorf("configure VM volumes: %w", err)
-				} else {
-					vmInstance.VolumeIDs = ids
 				}
 			}
 		}
 	}
 	if execErr != nil {
+		mayUseNoCloud := builder.wasCreated("launch_attempted")
+		cleanup := vmCreateCleaned
 		if !resolved.SkipCleanup {
-			execErr = errors.Join(execErr, op.vmBuilderCleanup(context.WithoutCancel(ctx), builder))
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmCreateCleanupTimeout)
+			consumerFree, cleanupErr := op.vmBuilderCleanup(cleanupCtx, builder)
+			cancel()
+			mayUseNoCloud = !consumerFree
+			if cleanupErr != nil {
+				cleanup = vmCreateFailedCleanupStatus(consumerFree)
+			}
+			execErr = errors.Join(execErr, cleanupErr)
+		} else if len(builder.resourcesCreated) > 0 {
+			cleanup = vmCreateCleanupSkipped
 		}
-		return nil, execErr
+		if builder.launchReceipt.LaunchGeneration != 0 {
+			execErr = jailer.WithLaunchFailureReceipt(execErr, builder.launchReceipt)
+		}
+		return vmCreateResult{cleanup: cleanup, mayUseNoCloud: mayUseNoCloud, err: execErr}
 	}
-	return vmInstance, nil
+	emitProgress(builder.onProgress, "complete", "complete", "VM created successfully")
+	return vmCreateResult{vm: vmInstance, receipt: builder.launchReceipt}
 }
 
 // vmBuilderExecute performs the actual VM creation steps.
@@ -272,18 +298,13 @@ func (op *Operation) vmBuilderExecute(
 	tl := timinglog.Start("vm_create", "vm_name", builder.name, "vm_id", builder.vmID)
 	defer tl.Complete()
 
-	// Only managed placement owns a guest endpoint and derived TAP identity.
-	if resolved.NetworkPlacement == model.VMNetworkPlacementManaged {
-		if resolved.RequestedGuestMAC != nil {
-			builder.guestMAC = *resolved.RequestedGuestMAC
-		} else {
-			builder.guestMAC = libnet.VMGenerateMAC(resolved.GuestMACPrefix)
-		}
-		tapName, err := networkservice.VMTAPName(uint32(os.Geteuid()), resolved.Network.ID, builder.vmID)
-		if err != nil {
-			return err
-		}
-		builder.tapName = tapName
+	pubkeys, err := key.ReadSelectedPublicKeys(ctx, resolved.SSHKeys)
+	if err != nil {
+		return fmt.Errorf("read selected SSH keys: %w", err)
+	}
+
+	if err := builder.selectNetworkIdentity(uint32(os.Geteuid())); err != nil {
+		return err
 	}
 	// The receiver admits only private caller-owned managed directories.
 	if err := os.MkdirAll(filepath.Dir(builder.vmDir), 0700); err != nil {
@@ -391,12 +412,6 @@ func (op *Operation) vmBuilderExecute(
 		if resizeErr := backend.Resize(ctx, resolved.DiskSizeBytes); resizeErr != nil {
 			provisionErr = fmt.Errorf("resize rootfs: %w", resizeErr)
 			return
-		}
-		// Read SSH pubkeys (errors logged but not fatal — SSH keys may be optional)
-		pubkeys, pubkeyErr := op.Services.Key.GetPubkeys(ctx, resolved.SSHKeys)
-		if pubkeyErr != nil {
-			slog.Warn("failed to read SSH pubkeys during VM creation",
-				"vm", resolved.Name, "error", pubkeyErr)
 		}
 		// Resolve user password from config defaults
 		userPassword, _ := op.Services.Config.GetString(ctx, "defaults.vm", "user_password")
@@ -596,64 +611,80 @@ func (op *Operation) vmBuilderExecute(
 		}
 		builder.vsockCID = cid
 	}
-	// Progress: firecracker
-	emitProgress(builder.onProgress, "firecracker", "running", "Starting Firecracker microVM...")
-	// Firecracker config write, console relay, spawn (timed)
-	var fcErr error
-	tl.StageFunc("firecracker_spawn", func() {
-		fcConfig := builder.buildFirecrackerConfig()
-		if fcConfig == nil {
-			fcErr = fmt.Errorf("firecracker config is nil")
-			return
-		}
-		spawner := vm.NewFirecrackerSpawner(fcConfig)
-
-		if err := spawner.WriteToFile(); err != nil {
-			fcErr = fmt.Errorf("write firecracker config: %w", err)
-			return
-		}
-		// A launch failure may still own root cleanup authority.
-		builder.markCreated("launch_attempted")
-		// Spawn Firecracker
-		if err := spawner.Spawn(ctx); err != nil {
-			fcErr = fmt.Errorf("failed to spawn Firecracker: %w", err)
-			return
-		}
-		// Store spawner for toVMModel()
-		builder.spawner = spawner
-	})
-	if fcErr != nil {
-		return fcErr
-	}
-	emitProgress(builder.onProgress, "complete", "complete", "VM created successfully")
 	return nil
 }
 
-// vmBuilderCleanup preserves local artifacts whenever root cannot prove cleanup complete.
-func (op *Operation) vmBuilderCleanup(ctx context.Context, builder *VMCreateBuilder) error {
-	if builder.vmDir == "" || builder.resolved == nil {
+func (builder *VMCreateBuilder) selectNetworkIdentity(ownerUID uint32) error {
+	resolved := builder.resolved
+	if resolved.NetworkPlacement != model.VMNetworkPlacementManaged {
 		return nil
 	}
+	tapName, err := networkservice.VMTAPName(ownerUID, resolved.Network.ID, builder.vmID)
+	if err != nil {
+		return err
+	}
+	builder.tapName = tapName
+	if resolved.RequestedGuestMAC != nil {
+		builder.guestMAC = *resolved.RequestedGuestMAC
+	} else {
+		builder.guestMAC = libnet.VMGenerateMAC(ownerUID, builder.vmID, resolved.GuestMACPrefix)
+	}
+	return nil
+}
+
+func (builder *VMCreateBuilder) launch(ctx context.Context, configured []*model.VolumeItem) error {
+	config := builder.buildFirecrackerConfig()
+	if config == nil {
+		return fmt.Errorf("firecracker config is nil")
+	}
+	config.ExtraDrives = volume.VolumesToDrives(configured)
+	spawner := vm.NewFirecrackerSpawner(config)
+	if err := spawner.WriteToFile(); err != nil {
+		return fmt.Errorf("write firecracker config: %w", err)
+	}
+	receipt, err := spawner.Spawn(ctx, configured)
+	builder.launchReceipt = receipt
+	if spawner.LaunchMayHaveDispatched() {
+		builder.markCreated("launch_attempted")
+	}
+	if err != nil {
+		return fmt.Errorf("failed to spawn Firecracker: %w", err)
+	}
+	builder.spawner = spawner
+	return nil
+}
+
+// vmBuilderCleanup reports when the VM can no longer consume NoCloud, independently of local cleanup.
+// It preserves VM artifacts whenever root cannot prove cleanup complete.
+func (op *Operation) vmBuilderCleanup(ctx context.Context, builder *VMCreateBuilder) (consumerFree bool, err error) {
 	if builder.wasCreated("launch_attempted") {
-		if _, err := jailer.NewVMLifecycleClient().
-			Remove(ctx, jailer.VMRemoveRequest{VMID: builder.vmID, Force: true}); err != nil {
-			return fmt.Errorf("remove partial VM authority: %w", err)
+		if builder.launchReceipt.LaunchGeneration == 0 {
+			return false, errs.New(
+				errs.CodeVMStateInvalid,
+				"VM launch was not confirmed. Inspect this VM before cleanup",
+				errs.WithEntity(builder.vmID),
+			)
+		}
+		if _, err := jailer.NewVMLifecycleClient().Remove(ctx, jailer.VMRemoveRequest{
+			VMID: builder.vmID, Force: true, Launch: &builder.launchReceipt,
+		}); err != nil {
+			return false, fmt.Errorf("remove partial VM authority: %w", err)
 		}
 	}
 	if err := op.Repos.Lease.ReleaseByVM(ctx, builder.vmID); err != nil {
-		return fmt.Errorf("release partial VM lease: %w", err)
+		return true, fmt.Errorf("release partial VM lease: %w", err)
 	}
 	if builder.wasCreated("vm_dir") {
 		if err := authorityfs.RemoveVMCacheDirectory(ctx, op.CacheDir, builder.vmID); err != nil {
-			return fmt.Errorf("remove partial VM directory: %w", err)
+			return true, fmt.Errorf("remove partial VM directory: %w", err)
 		}
 	}
 	if builder.wasCreated("vm_record") {
 		if err := op.Repos.VM.Delete(ctx, builder.vmID); err != nil {
-			return fmt.Errorf("delete partial VM record: %w", err)
+			return true, fmt.Errorf("delete partial VM record: %w", err)
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // --- Remove ---
@@ -667,7 +698,7 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 		return &errs.BatchResult{
 			Items: []errs.OperationResult{
 				{Status: "error", Code: string(errs.CodeVMNotFound),
-					Message: fmt.Sprintf("No VMs found matching the given identifiers: %v", err)},
+					Message: fmt.Sprintf("No VMs found matching the given identifiers: %v", err), Exception: err},
 			},
 		}
 	}
@@ -685,14 +716,35 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 			},
 		}
 	}
+	return op.vmRemoveResolved(ctx, vms, input.Force, nil, false)
+}
+
+func (op *Operation) vmRemoveResolved(
+	ctx context.Context, vms []*model.VMItem, force bool, receipts map[string]jailer.VMLaunchResult, inactiveOnly bool,
+) *errs.BatchResult {
 	results := make([]errs.OperationResult, 0, len(vms))
 	repo := op.Repos.VM
 	for _, vmLocal := range vms {
 		// Root removes the exact process set and persistent endpoint authority before
 		// any caller-owned record or artifact can disappear.
-		if _, err := jailer.NewVMLifecycleClient().Remove(
-			ctx, jailer.VMRemoveRequest{VMID: vmLocal.ID, Force: input.Force},
-		); err != nil {
+		request := jailer.VMRemoveRequest{VMID: vmLocal.ID, Force: force, InactiveOnly: inactiveOnly}
+		if receipts != nil {
+			receipt := receipts[vmLocal.ID]
+			request.Launch = &receipt
+		}
+		if _, err := jailer.NewVMLifecycleClient().Remove(ctx, request); err != nil {
+			domain := errs.AsDomainError(err)
+			if inactiveOnly && domain != nil && domain.Code == errs.CodeVMPruneActive {
+				results = append(results, errs.OperationResult{
+					Status: string(
+						errs.StatusSkipped,
+					),
+					Code:    string(domain.Code),
+					Item:    vmLocal,
+					Message: domain.Message,
+				})
+				continue
+			}
 			results = append(results, errs.OperationResult{
 				Status: "error", Code: string(errs.CodeVMCgroupCleanupFailed),
 				Item: vmLocal, Message: fmt.Sprintf("remove '%s': %v", vmLocal.Name, err), Exception: err,
@@ -701,7 +753,7 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 		}
 		if err := repo.UpdateStatus(ctx, vmLocal.ID, model.VMStatusStopped); err != nil {
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
+				Status: "error", EffectAcknowledged: true, Code: string(errs.CodeDatabaseError), Item: vmLocal,
 				Message: fmt.Sprintf("record stopped state for '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
@@ -709,21 +761,21 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 		vmLocal.Status = model.VMStatusStopped
 		if err := op.Repos.Lease.ReleaseByVM(ctx, vmLocal.ID); err != nil {
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
+				Status: "error", EffectAcknowledged: true, Code: string(errs.CodeDatabaseError), Item: vmLocal,
 				Message: fmt.Sprintf("release lease for '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
 		}
 		if err := op.Repos.TrafficPolicy.InvalidateByVM(ctx, vmLocal.ID); err != nil {
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
+				Status: "error", EffectAcknowledged: true, Code: string(errs.CodeDatabaseError), Item: vmLocal,
 				Message: fmt.Sprintf("invalidate traffic policies for '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
 		}
 		if err := authorityfs.RemoveVMCacheDirectory(ctx, op.CacheDir, vmLocal.ID); err != nil {
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: "vm.remove_failed", Item: vmLocal,
+				Status: "error", EffectAcknowledged: true, Code: "vm.remove_failed", Item: vmLocal,
 				Message: fmt.Sprintf("remove files for '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
@@ -732,7 +784,7 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 		if err := repo.Delete(ctx, vmLocal.ID); err != nil {
 			slog.Warn("failed to delete VM from DB", "vm", vmLocal.Name, "error", err)
 			results = append(results, errs.OperationResult{
-				Status: "error", Code: string(errs.CodeDatabaseError), Item: vmLocal,
+				Status: "error", EffectAcknowledged: true, Code: string(errs.CodeDatabaseError), Item: vmLocal,
 				Message: fmt.Sprintf("failed to delete VM '%s': %v", vmLocal.Name, err), Exception: err,
 			})
 			continue
@@ -749,34 +801,8 @@ func (op *Operation) VMRemove(ctx context.Context, input inputs.VMInput) *errs.B
 // --- Prune ---
 // Prune prunes VMs.
 func (op *Operation) VMPrune(ctx context.Context, dryRun bool, includeAll bool) ([]string, error) {
-	allVMs, err := op.Repos.VM.ListAll(ctx)
-	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("Failed to list VMs: %v", err), err)
-	}
-	if err := op.refreshVMRuntimeStatus(ctx, allVMs, !dryRun); err != nil {
-		return nil, err
-	}
-	var removed []string
-	var failures []error
-	for _, vm := range allVMs {
-		if !includeAll && (vm.Status == model.VMStatusRunning || vm.Status == model.VMStatusStarting ||
-			vm.Status == model.VMStatusPaused) {
-			continue
-		}
-		if !dryRun {
-			result := op.VMRemove(ctx, inputs.VMInput{Identifiers: []string{vm.Name}, Force: true})
-			if result.HasErrors() {
-				for _, failure := range result.Errors() {
-					failures = append(failures, errs.WrapMsg(
-						errs.CodeCacheCleanFailed, "prune VM "+vm.Name, failure.ToError(), errs.WithEntity(vm.Name),
-					))
-				}
-				continue
-			}
-		}
-		removed = append(removed, vm.Name)
-	}
-	return removed, errors.Join(failures...)
+	removed, outcomes, err := op.pruneVMs(ctx, dryRun, includeAll)
+	return removed, outcomes.wrap(err)
 }
 
 // --- List / ToJSON ---
@@ -810,12 +836,7 @@ func (op *Operation) VMList(ctx context.Context, statuses ...string) ([]*model.V
 
 // VMGet returns a single VM by identifier with enriched relations.
 func (op *Operation) VMGet(ctx context.Context, input inputs.VMInput) (*model.VMItem, error) {
-	if len(input.Identifiers) != 1 {
-		return nil, fmt.Errorf("expected exactly one VM identifier")
-	}
-	// Use the full resolution pipeline (name, IP, MAC, ID prefix)
-	vmResolver := vm.NewResolver(op.Repos.VM)
-	vm, err := vmResolver.Resolve(ctx, input.Identifiers[0])
+	vm, err := input.ResolveOne(ctx, op.Repos.VM)
 	if err != nil {
 		return nil, err
 	}
@@ -867,22 +888,7 @@ func (op *Operation) VMInspect(ctx context.Context, input inputs.VMInput) (*resu
 	if vmItem.ConfigPath == "" {
 		configPath = nil
 	}
-	cgroupState := model.VMCgroupState{
-		Path: vm.CgroupPath(vmItem.ID), Requested: vmItem.CgroupLimits, Status: model.VMCgroupEnforcementInactive,
-	}
-	if vmItem.PID > 0 && system.IsProcessAlive(vmItem.PID, vmItem.ProcessStartTime) {
-		observed, inspectErr := jailer.NewVMCgroupObserveClient().Observe(
-			ctx, jailer.VMCgroupObserveRequest{
-				VMID: vmItem.ID, PID: vmItem.PID, Requested: vmItem.CgroupLimits,
-			},
-		)
-		if inspectErr != nil {
-			cgroupState.Status = model.VMCgroupEnforcementUnavailable
-			cgroupState.Mismatches = []string{inspectErr.Error()}
-		} else {
-			cgroupState = observed.State
-		}
-	}
+	cgroupState := inspectVMCgroup(ctx, vmItem, jailer.NewVMCgroupObserveClient().Observe)
 	return &results.VMInspect{
 		VM: results.VMItemInfo{
 			Name: vmItem.Name, ID: vmItem.ID, Status: string(vmItem.Status),
@@ -975,6 +981,12 @@ func (op *Operation) loadVMRelaunchState(ctx context.Context, vmItem *model.VMIt
 	if err != nil {
 		return nil, err
 	}
+	for _, vol := range volumes {
+		if err := model.ValidateRawVolumeCapacity(uint64(vol.SizeBytes)); err != nil {
+			return nil, errs.WrapMsg(errs.CodeValidationFailed,
+				fmt.Sprintf("volume %q has an unaligned capacity; detach it or grow it before launch", vol.Name), err)
+		}
+	}
 	row, err := op.Repos.Vsock.GetByVMID(ctx, vmItem.ID)
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeDatabaseError, "failed to load VM vsock relaunch state", err)
@@ -988,6 +1000,9 @@ func (op *Operation) loadVMRelaunchState(ctx context.Context, vmItem *model.VMIt
 	}
 	if !model.IsValidVsockGuestCID(row.GuestCID) {
 		return nil, errs.New(errs.CodeDatabaseError, "persisted vsock configuration has an invalid guest CID")
+	}
+	if err := validators.VMExecVsockPort(row.Port); err != nil {
+		return nil, errs.Wrap(errs.CodeValidationFailed, fmt.Errorf("persisted ordinary exec port: %w", err))
 	}
 	cloned := *row
 	if row.UpgradeStartedAt != nil {
@@ -1010,7 +1025,7 @@ func (op *Operation) relaunchVM(
 	return op.vmRespawnFirecracker(ctx, state, snapshotMode, snapshotDir)
 }
 
-func validateVMRelaunchPlacement(v *model.VMItem) error {
+func validateVMRelaunch(v *model.VMItem) error {
 	switch v.NetworkPlacement {
 	case model.VMNetworkPlacementManaged:
 		if v.Network == nil {
@@ -1023,6 +1038,14 @@ func validateVMRelaunchPlacement(v *model.VMItem) error {
 		}
 	default:
 		return errs.New(errs.CodeValidationFailed, "VM respawn network placement is invalid")
+	}
+	if v.CgroupLimits.PolicyVersion != model.VMCgroupPolicyVersion {
+		return errs.New(errs.CodeVMCgroupVerificationFailed,
+			"VM cgroup policy requires a clean pressure-only policy-v2 VM; existing limits are not migrated",
+			errs.WithClass(errs.ClassConflict), errs.WithEntity(v.ID))
+	}
+	if err := v.CgroupLimits.Validate(); err != nil {
+		return errs.Wrap(errs.CodeVMCgroupVerificationFailed, err)
 	}
 	return nil
 }
@@ -1041,7 +1064,7 @@ func (op *Operation) VMStart(ctx context.Context, input inputs.VMInput) *errs.Ba
 		}
 		return &errs.BatchResult{Items: results}
 	}
-	if err := op.reconcileVMRuntimeStatus(ctx, vms); err != nil {
+	if err := op.refreshVMRuntimeStatus(ctx, vms, false); err != nil {
 		return &errs.BatchResult{Items: []errs.OperationResult{{
 			Status: "error", Code: "vm.start_failed", Message: err.Error(), Exception: err,
 		}}}
@@ -1146,13 +1169,8 @@ func (op *Operation) vmRespawnFirecracker(
 			"snapshot restore requires root-owned capture and backing authority")
 	}
 	v := state.vm
-	if err := validateVMRelaunchPlacement(v); err != nil {
+	if err := validateVMRelaunch(v); err != nil {
 		return err
-	}
-	if v.CgroupLimits.PolicyVersion != model.VMCgroupPolicyVersion {
-		return errs.New(errs.CodeVMCgroupVerificationFailed,
-			"VM cgroup policy requires a clean pressure-only policy-v2 VM; existing limits are not migrated",
-			errs.WithClass(errs.ClassConflict), errs.WithEntity(v.ID))
 	}
 	vmDir := infra.GetVMDirByID(v.ID)
 	if v.Binary == nil || v.Binary.Path == "" {
@@ -1169,18 +1187,10 @@ func (op *Operation) vmRespawnFirecracker(
 	if v.KernelID == "" || v.Kernel == nil || v.Kernel.Path == "" {
 		return fmt.Errorf("kernel info is required for VM respawn")
 	}
-	managedRootfsPath := filepath.Join(vmDir, infra.VMRootfsFilename)
-	if _, err := os.Stat(managedRootfsPath); err != nil {
-		return fmt.Errorf("managed VM rootfs is unavailable: %w", err)
-	}
 	if v.ImageID != "" && v.Image == nil {
 		return fmt.Errorf("image info is required for VM respawn")
 	}
-	if err := vm.CleanupJail(ctx, v.ID); err != nil {
-		return fmt.Errorf("clean VM before respawn: %w", err)
-	}
-	// Recover a managed network only after old VM authority has completed cleanup;
-	// networkless placement has no managed endpoint to recover.
+	// Managed network projection uses the SQLite connection before launch takes its writer.
 	if v.NetworkPlacement == model.VMNetworkPlacementManaged {
 		if err := op.Services.Network.EnsureManagedNetwork(ctx, v.Network); err != nil {
 			return fmt.Errorf("ensure managed network before VM respawn: %w", err)
@@ -1196,30 +1206,64 @@ func (op *Operation) vmRespawnFirecracker(
 		}
 		fcConfig.TapName = tapName
 	}
-	// --- Write config and spawn ---
-	spawner := vm.NewFirecrackerSpawner(fcConfig)
-	if err := spawner.WriteToFile(); err != nil {
-		return fmt.Errorf("write firecracker config: %w", err)
-	}
-	if err := spawner.Spawn(ctx); err != nil {
-		slog.Warn("Failed to respawn Firecracker", "vm", v.Name, "error", err)
-		return err
-	}
-	v.PID = *spawner.PID
-	v.ProcessStartTime = spawner.ProcessStartTime
-	v.Status = model.VMStatusRunning
-	v.TapDevice = fcConfig.TapName
-	if v.EnableConsole {
-		socketPath := vm.RuntimePath(os.Geteuid(), v.ID, infra.VMConsoleSocketFilename)
-		v.RelaySocketPath = &socketPath
-	}
-	if err := op.Repos.VM.RecordLaunch(ctx, v); err != nil {
-		_, cleanupErr := jailer.NewVMLifecycleClient().Cleanup(
-			context.WithoutCancel(ctx), jailer.VMCleanupRequest{VMID: v.ID},
+	var receipt jailer.VMLaunchResult
+	var needsAbort bool
+	err = op.Repos.Volume.RelaunchConfiguredVM(ctx, v.ID, func(
+		ctx context.Context, status model.VMStatus, volumes []*model.VolumeItem,
+	) (*model.VMItem, error) {
+		v.Status = status
+		if err := observeVMRuntimeStatusUnderWriter(ctx, []*model.VMItem{v}); err != nil {
+			return nil, err
+		}
+		switch v.Status {
+		case model.VMStatusRunning:
+			// A later start already won; leave its authoritative projection alone.
+			return nil, nil
+		case model.VMStatusStopped, model.VMStatusCrashed:
+		default:
+			return nil, errs.New(errs.CodeVMStateInvalid, "VM runtime changed before cold launch",
+				errs.WithClass(errs.ClassConflict), errs.WithEntity(v.ID))
+		}
+		if err := vm.CleanupJail(ctx, v.ID); err != nil {
+			return nil, fmt.Errorf("clean VM before respawn: %w", err)
+		}
+		v.Volumes = volumes
+		v.VolumeIDs = make([]string, 0, len(volumes))
+		for _, volume := range volumes {
+			v.VolumeIDs = append(v.VolumeIDs, volume.ID)
+		}
+		fcConfig.ExtraDrives = volume.VolumesToDrives(volumes)
+		// Select drives only from the configuration read under this writer.
+		spawner := vm.NewFirecrackerSpawner(fcConfig)
+		if err := spawner.WriteToFile(); err != nil {
+			return nil, fmt.Errorf("write firecracker config: %w", err)
+		}
+		receipt, err = spawner.Relaunch(ctx, volumes)
+		if err != nil {
+			slog.Warn("Failed to respawn Firecracker", "vm", v.Name, "error", err)
+			return nil, err
+		}
+		v.PID = *spawner.PID
+		v.ProcessStartTime = spawner.ProcessStartTime
+		v.Status = model.VMStatusRunning
+		v.TapDevice = fcConfig.TapName
+		if v.EnableConsole {
+			socketPath := vm.RuntimePath(os.Geteuid(), v.ID, infra.VMConsoleSocketFilename)
+			v.RelaySocketPath = &socketPath
+		}
+
+		needsAbort = true
+		return v, nil
+	}, func(ctx context.Context) error {
+		return verifyVMLaunchProjection(receipt)(ctx)
+	})
+	if err != nil && needsAbort {
+		_, cleanupErr := jailer.NewVMLifecycleClient().Abort(context.WithoutCancel(ctx), receipt)
+		return jailer.WithLaunchFailureReceipt(
+			errs.WrapMsg(errs.CodeDatabaseError, "persist relaunched VM", errors.Join(err, cleanupErr)), receipt,
 		)
-		return errors.Join(fmt.Errorf("persist relaunched VM: %w", err), cleanupErr)
 	}
-	return nil
+	return err
 }
 
 // buildRespawnFirecrackerConfig reconstructs launch paths from the managed VM
@@ -1234,6 +1278,7 @@ func buildRespawnFirecrackerConfig(
 ) *model.FirecrackerConfig {
 	v := state.vm
 	config := &model.FirecrackerConfig{
+		ColdBoot:            true,
 		NetworkPlacement:    v.NetworkPlacement,
 		CacheRoot:           filepath.Dir(filepath.Dir(vmDir)),
 		KernelID:            v.KernelID,
@@ -1269,6 +1314,9 @@ func buildRespawnFirecrackerConfig(
 	}
 	if v.Network != nil {
 		config.NetworkGateway = v.Network.IPv4Gateway
+		if _, subnet, err := net.ParseCIDR(v.Network.Subnet); err == nil {
+			config.NetworkNetmask = net.IP(subnet.Mask).String()
+		}
 	}
 	if v.Image != nil {
 		config.ImageFSUUID = v.Image.FSUUID
@@ -1316,7 +1364,7 @@ func (op *Operation) VMReboot(ctx context.Context, input inputs.VMInput) *errs.B
 	for _, vmLocal := range vms {
 		state, err := op.loadVMRelaunchState(ctx, vmLocal)
 		if err == nil {
-			err = validateVMRelaunchPlacement(state.vm)
+			err = validateVMRelaunch(state.vm)
 		}
 		if err != nil {
 			results = append(results, errs.OperationResult{
@@ -1438,16 +1486,17 @@ func (op *Operation) VMResume(ctx context.Context, input inputs.VMInput) *errs.B
 
 // --- Builder ---
 type VMCreateBuilder struct {
-	cacheRoot  string
-	name       string
-	vmID       string
-	vmDir      string
-	guestIP    string
-	guestMAC   string
-	tapName    string
-	rootfsPath string
-	onProgress event.OnProgressCallback
-	resolved   *inputs.ResolvedVMCreateInput
+	launchReceipt jailer.VMLaunchResult
+	cacheRoot     string
+	name          string
+	vmID          string
+	vmDir         string
+	guestIP       string
+	guestMAC      string
+	tapName       string
+	rootfsPath    string
+	onProgress    event.OnProgressCallback
+	resolved      *inputs.ResolvedVMCreateInput
 
 	spawner          *vm.FirecrackerSpawner
 	cloudInitResult  *cloudInitResult
@@ -1484,6 +1533,17 @@ func (c *VMCreateBuilder) cloneImage(
 	}
 	if err := os.Chmod(vmRootfsPath, 0600); err != nil {
 		return fmt.Errorf("set private VM rootfs permissions: %w", err)
+	}
+	if resolved.DiskSizeBytes == 0 && resolved.Provisioner == model.ProvisionerLoopMount && fsType == "xfs" {
+		info, err := os.Stat(vmRootfsPath)
+		if err != nil {
+			return errs.WrapMsg(errs.CodeVMCreateFailed, "inspect materialized XFS rootfs size", err)
+		}
+		if !info.Mode().IsRegular() || info.Size() <= 0 {
+			return errs.New(errs.CodeVMCreateFailed, "materialized XFS rootfs must be a nonempty regular file")
+		}
+		resolved.DiskSizeBytes = info.Size()
+		resolved.DiskSizeMib = int(info.Size() / disk.MebibyteBytes)
 	}
 	c.rootfsPath = vmRootfsPath
 	return nil
@@ -1623,10 +1683,10 @@ func (c *VMCreateBuilder) toVMModel() *model.VMItem {
 	if c.resolved.Network != nil {
 		item.NetworkID = model.VMNetworkID(c.resolved.Network.ID)
 	}
-	// Extract key names for the VM record (model.SSHKeys is []string)
+	// Persist the exact keys whose public bytes were provisioned.
 	for _, k := range c.resolved.SSHKeys {
 		if k != nil {
-			item.SSHKeys = append(item.SSHKeys, k.Name)
+			item.SSHKeys = append(item.SSHKeys, k.ID)
 		}
 	}
 	if c.resolved.CPUConfig != nil {

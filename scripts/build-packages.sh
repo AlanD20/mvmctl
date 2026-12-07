@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ─── Build all distribution packages: .deb, .rpm, .pkg.tar.zst ──────────────
 #
-# Builds both amd64 and arm64 packages for all supported formats.
+# Builds both amd64 and arm64 Debian/RPM packages and a native Arch package.
 # Requires: Go 1.26+, debhelper, rpm-build (on Fedora), and the mvm binary
 # already cross-compiled (or use --build-binaries to do it here).
 #
@@ -20,6 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUTPUT_DIR="${PROJECT_DIR}/dist/packages"
 VERSION=""
+artifacts=()
 
 # ─── Parse flags ────────────────────────────────────────────────────────────
 
@@ -42,6 +43,11 @@ done
 if [[ -z "${VERSION}" ]]; then
   VERSION="$(cd "$PROJECT_DIR" && git describe --tags --dirty --always 2>/dev/null || echo "0.0.0-dev")"
   VERSION="${VERSION#v}"
+fi
+
+if [[ ! "${VERSION}" =~ ^[[:alnum:]][[:alnum:].+-]*$ ]]; then
+  echo "ERROR: invalid package version: ${VERSION}" >&2
+  exit 1
 fi
 
 echo "==> Building packages for mvmctl v${VERSION}"
@@ -120,11 +126,12 @@ Description: MicroVM Manager - Container speed, VM isolation
   - Multiple kernel and image support
 EOF
 
-  dpkg-deb --root-owner-group --build "${staging}" \
-    "${OUTPUT_DIR}/mvmctl_${VERSION}-1_${pkgarch}.deb"
+  local package="mvmctl_${VERSION}-1_${pkgarch}.deb"
+  dpkg-deb --root-owner-group --build "${staging}" "${OUTPUT_DIR}/${package}"
+  artifacts+=("${package}")
 
   rm -rf "${builddir}"
-  echo "    done: $(ls -lh "${OUTPUT_DIR}"/mvmctl_*"${pkgarch}.deb" | awk '{print $5}')"
+  echo "    done: ${package}"
 }
 
 build_deb "amd64" "${PROJECT_DIR}/dist/mvm" "amd64"
@@ -153,15 +160,21 @@ build_rpm() {
   cp "${PROJECT_DIR}/packaging/mvmctl.spec" "${builddir}/SPECS/"
   cp "${binary}" "${builddir}/SOURCES/mvm"
   cp "${PROJECT_DIR}/docs/mvm.1" "${builddir}/SOURCES/"
-  cp "${PROJECT_DIR}/packaging/LICENSE" "${builddir}/BUILD/"
+  cp "${PROJECT_DIR}/packaging/LICENSE" "${builddir}/SOURCES/"
 
   rpmbuild -bb --target "${target}" \
     --define "_topdir ${builddir}" \
     --define "version ${VERSION}" \
     "${builddir}/SPECS/mvmctl.spec" 2>&1 | tail -3
-  cp "${builddir}/RPMS/${arch}/"*.rpm "${OUTPUT_DIR}/"
+  local packages=("${builddir}/RPMS/${arch}/mvmctl-${VERSION}-1"*".${arch}.rpm")
+  if [[ ${#packages[@]} -ne 1 || ! -f "${packages[0]}" ]]; then
+    echo "ERROR: expected one mvmctl RPM for ${VERSION} (${arch})" >&2
+    return 1
+  fi
+  cp "${packages[0]}" "${OUTPUT_DIR}/"
+  artifacts+=("${packages[0]##*/}")
   rm -rf "${builddir}"
-  echo "    done: $(ls -lh "${OUTPUT_DIR}"/*"${arch}.rpm" | awk '{print $5}')"
+  echo "    done: ${packages[0]##*/}"
 }
 
 build_rpm "x86_64" "${PROJECT_DIR}/dist/mvm" "x86_64"
@@ -169,92 +182,81 @@ build_rpm "aarch64" "${PROJECT_DIR}/dist/mvm-arm64" "aarch64"
 
 # ─── Arch Linux .pkg.tar.zst ─────────────────────────────────────────────────
 
-echo ""
-echo "==> Building Arch .pkg.tar.zst..."
-if command -v docker &>/dev/null; then
-  # Use the local PKGBUILD with file:// sources pointing to pre-built binaries
-  # so makepkg doesn't try to download from GitHub (which may not have the release yet).
-  pkgbuild="${PROJECT_DIR}/packaging/PKGBUILD"
-  if [[ ! -f "$pkgbuild" ]]; then
-    echo "    WARNING: no local PKGBUILD found — shipping PKGBUILD + binaries"
-    cp "${PROJECT_DIR}/packaging/PKGBUILD" "${OUTPUT_DIR}/" 2>/dev/null || true
-    cp "${PROJECT_DIR}/dist/mvm" "${OUTPUT_DIR}/" 2>/dev/null || true
-    cp "${PROJECT_DIR}/dist/mvm-arm64" "${OUTPUT_DIR}/" 2>/dev/null || true
+build_arch() (
+  local arch="$1" package="$2"
+  local stage
+  stage="$(mktemp -d "${OUTPUT_DIR}/.arch-build.XXXXXXXX")"
+  trap 'rm -rf -- "${stage}"' EXIT
+
+  cp "${PROJECT_DIR}/dist/mvm" "${stage}/mvm-${VERSION}-x86_64"
+  cp "${PROJECT_DIR}/dist/mvm-arm64" "${stage}/mvm-${VERSION}-aarch64"
+  cp "${PROJECT_DIR}/docs/mvm.1" "${stage}/mvm.1-${VERSION}"
+
+  local manpage_hash amd64_hash arm64_hash
+  manpage_hash="$(sha256sum < "${stage}/mvm.1-${VERSION}")"
+  amd64_hash="$(sha256sum < "${stage}/mvm-${VERSION}-x86_64")"
+  arm64_hash="$(sha256sum < "${stage}/mvm-${VERSION}-aarch64")"
+
+  # Both builders consume the same recipe and verify exactly the staged sources.
+  sed -e "s/^pkgver=.*/pkgver=${VERSION}/" \
+      -e "s/^_sha256_manpage=.*/_sha256_manpage='${manpage_hash%% *}'/" \
+      -e "s/^_sha256_x86_64=.*/_sha256_x86_64='${amd64_hash%% *}'/" \
+      -e "s/^_sha256_aarch64=.*/_sha256_aarch64='${arm64_hash%% *}'/" \
+      -e 's|::https://[^"]*||' \
+      "${PROJECT_DIR}/packaging/PKGBUILD" > "${stage}/PKGBUILD"
+
+  if command -v makepkg &>/dev/null; then
+    cd "${stage}"
+    makepkg --noconfirm --nodeps \
+      "BUILDDIR=${stage}" "SRCDEST=${stage}" "PKGDEST=${stage}" "LOGDEST=${stage}" \
+      PKGEXT=.pkg.tar.zst
   else
-    docker run -i --rm -v "${PROJECT_DIR}:/work:Z" -v "${pkgbuild}:/tmp/PKGBUILD:Z" \
-      -e "VERSION=${VERSION}" \
-      archlinux:latest bash -s <<'DOCKEREOF'
-      set -euo pipefail
-      pacman -Syu --noconfirm base-devel sudo >/dev/null 2>&1
-      useradd -m build
-      echo 'build ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/build
-
-      # Generate a local PKGBUILD that uses the pre-built binaries in /work
-      # instead of downloading release assets from GitHub.
-      cat > /work/PKGBUILD <<'PKEOF'
-pkgname=mvmctl-bin
-pkgver=${VERSION}
-pkgrel=1
-pkgdesc="MicroVM Manager - Container speed, VM isolation"
-arch=('x86_64' 'aarch64')
-url="https://github.com/AlanD20/mvmctl"
-license=('MIT')
-depends=(
-  'iproute2'
-  'qemu-base'
-  'openssh'
-  'e2fsprogs' 'util-linux'
-  'kmod'
-  'sudo' 'shadow'
-  'tar'
-)
-provides=('mvmctl')
-conflicts=('mvmctl')
-source=("mvm" "mvm.1")
-sha256sums=('SKIP' 'SKIP')
-package() {
-    install -Dm755 "${srcdir}/mvm" "${pkgdir}/usr/bin/mvm"
-    install -Dm644 "${srcdir}/mvm.1" "${pkgdir}/usr/share/man/man1/mvm.1"
-    gzip -9 "${pkgdir}/usr/share/man/man1/mvm.1"
-}
-PKEOF
-
-      cp /work/dist/mvm /work/mvm
-      cp /work/docs/mvm.1 /work/mvm.1
-      chown -R build:build /work
-      cd /work
-      su build -c 'makepkg -f --noconfirm --nodeps' 2>&1 | tail -5
-      mv mvmctl-bin-*.pkg.tar.zst /work/dist/packages/ 2>/dev/null || true
-      # Restore write permission on output dir (chown made it owned by UID 1000,
-      # runner can't chmod it back — do it here as root inside the container)
-      chmod 777 /work/dist/packages
+    # Keep the host stage read-only in the container and write the result as the caller.
+    docker run -i --rm --platform linux/amd64 -v "${stage}:/sources:ro,Z" \
+      archlinux:latest bash -s -- "${package}" > "${stage}/${package}" <<'DOCKEREOF'
+set -euo pipefail
+exec 3>&1 >&2
+pacman -Syu --noconfirm base-devel
+useradd -m build
+build_dir="$(mktemp -d)"
+cp /sources/PKGBUILD /sources/mvm-* /sources/mvm.1-* "${build_dir}/"
+chown -R build:build "${build_dir}"
+cd "${build_dir}"
+runuser -u build -- makepkg --noconfirm --nodeps PKGEXT=.pkg.tar.zst
+cat -- "$1" >&3
 DOCKEREOF
-    echo "    done: $(ls -lh "${OUTPUT_DIR}"/*.pkg.tar.zst 2>/dev/null | awk '{print $5}')"
   fi
+  if [[ ! -s "${stage}/${package}" ]]; then
+    echo "ERROR: expected Arch package ${package} for ${arch}" >&2
+    exit 1
+  fi
+  mv "${stage}/${package}" "${OUTPUT_DIR}/${package}"
+)
 
-elif command -v makepkg &>/dev/null; then
-  # Native Arch host
-  cp "${PROJECT_DIR}/packaging/PKGBUILD" "${OUTPUT_DIR}/"
-  cd "${OUTPUT_DIR}"
-  makepkg -f --noconfirm 2>&1 | tail -5
+arch="$(uname -m)"
+if { [[ "${arch}" == x86_64 || "${arch}" == aarch64 ]] && command -v makepkg &>/dev/null; } ||
+   { [[ "${arch}" == x86_64 ]] && command -v docker &>/dev/null; }; then
+  echo ""
+  echo "==> Building Arch .pkg.tar.zst (${arch})..."
+  package="mvmctl-bin-${VERSION}-1-${arch}.pkg.tar.zst"
+  build_arch "${arch}" "${package}"
+  artifacts+=("${package}")
 else
-  echo "    WARNING: no docker or makepkg found — shipping PKGBUILD + binaries instead"
-  cp "${PROJECT_DIR}/packaging/PKGBUILD" "${OUTPUT_DIR}/"
-  cp "${PROJECT_DIR}/dist/mvm" "${OUTPUT_DIR}/"
-  cp "${PROJECT_DIR}/dist/mvm-arm64" "${OUTPUT_DIR}/"
+  echo "    WARNING: no Arch builder for ${arch}, skipping .pkg.tar.zst"
 fi
 
-# Copy standalone binaries alongside packages (for dist/packages/* upload)
-cp "${PROJECT_DIR}/dist/mvm" "${OUTPUT_DIR}/" 2>/dev/null || true
-cp "${PROJECT_DIR}/dist/mvm-arm64" "${OUTPUT_DIR}/" 2>/dev/null || true
+for binary in mvm mvm-arm64; do
+  cp "${PROJECT_DIR}/dist/${binary}" "${OUTPUT_DIR}/"
+  artifacts+=("${binary}")
+done
 
 # ─── Checksums ──────────────────────────────────────────────────────────────
 
 echo ""
 echo "==> Generating checksums..."
 cd "${OUTPUT_DIR}"
-sha256sum ./*.deb ./*.rpm ./*.pkg.tar.zst ./PKGBUILD ./mvm ./mvm-arm64 2>/dev/null > checksums.sha256 || true
-cat checksums.sha256 2>/dev/null || true
+sha256sum "${artifacts[@]}" > checksums.sha256
+cat checksums.sha256
 
 # ─── Summary ────────────────────────────────────────────────────────────────
 

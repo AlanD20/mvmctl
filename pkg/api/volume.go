@@ -12,7 +12,6 @@ import (
 	"mvmctl/internal/core/volume"
 	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/crypto"
-	"mvmctl/internal/lib/disk"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/version"
 	jailersvc "mvmctl/internal/service/jailer"
@@ -94,13 +93,20 @@ func (op *Operation) VolumeRemove(ctx context.Context, input inputs.VolumeInput,
 			},
 		}
 	}
-	selectorResults := make([]errs.OperationResult, len(input.Identifiers))
-	selectorVolumeIndexes := make([]int, len(input.Identifiers))
-	volumes := make([]*model.VolumeItem, 0, len(input.Identifiers))
-	volumeIndexes := make(map[string]int, len(input.Identifiers))
-	resolver := volume.NewResolver(op.Repos.Volume)
-	for i, identifier := range input.Identifiers {
-		vol, resolveErr := resolver.Resolve(ctx, identifier)
+	identifiers := input.Identifiers
+	if input.ExactID != "" {
+		identifiers = []string{string(input.ExactID)}
+	}
+	selectorResults := make([]errs.OperationResult, len(identifiers))
+	selectorVolumeIndexes := make([]int, len(identifiers))
+	volumes := make([]*model.VolumeItem, 0, len(identifiers))
+	volumeIndexes := make(map[string]int, len(identifiers))
+	for i, identifier := range identifiers {
+		selection := inputs.VolumeInput{Identifiers: []string{identifier}}
+		if input.ExactID != "" {
+			selection = input
+		}
+		vol, resolveErr := selection.ResolveOne(ctx, op.Repos.Volume)
 		if resolveErr != nil {
 			slog.Warn("volume remove: failed to resolve selector", "identifier", identifier, "error", resolveErr)
 			code := errs.CodeVolumeError
@@ -135,7 +141,7 @@ func (op *Operation) VolumeRemove(ctx context.Context, input inputs.VolumeInput,
 			ctx,
 			vol,
 			force,
-			op.refreshVMRuntimeStatus,
+			observeVMRuntimeStatusUnderWriter,
 			volume.RemoveBacking,
 		); err != nil {
 			results = append(results, errs.OperationResult{
@@ -169,12 +175,19 @@ func (op *Operation) removeVolume(
 	ctx context.Context,
 	vol *model.VolumeItem,
 	force bool,
-	observe func(context.Context, []*model.VMItem, bool) error,
+	observe func(context.Context, []*model.VMItem) error,
 	removeBacking func(context.Context, string) error,
 ) error {
 	var rootDispatched, rootAcknowledged bool
 	err := op.Repos.Volume.RemoveConfiguredVolume(ctx, vol.ID,
 		func(ctx context.Context, current *model.VolumeItem, references []*model.VMItem, pending bool) error {
+			if current.CreatedAt != vol.CreatedAt {
+				return errs.New(
+					errs.CodeVolumeError,
+					"selected volume was replaced",
+					errs.WithClass(errs.ClassConflict),
+				)
+			}
 			hasOwner := current.VMID != nil && *current.VMID != ""
 			if !force && (len(references) > 0 || hasOwner) {
 				return errs.New(errs.CodeVolumeError,
@@ -192,7 +205,7 @@ func (op *Operation) removeVolume(
 				}
 			}
 			if len(references) > 0 {
-				if err := observe(ctx, references, false); err != nil {
+				if err := observe(ctx, references); err != nil {
 					return errs.WrapMsg(errs.CodeVolumeError, "observe the runtime of referencing VMs", err)
 				}
 				for _, item := range references {
@@ -267,42 +280,31 @@ func (op *Operation) VolumeInspect(ctx context.Context, input inputs.VolumeInput
 
 // VolumeResize grows an unattached volume or one attached to a stopped VM.
 func (op *Operation) VolumeResize(ctx context.Context, input inputs.VolumeCreateInput) error {
+	sizeBytes, err := input.ResolveSize()
+	if err != nil {
+		return err
+	}
 	volInput := inputs.VolumeInput{Identifiers: []string{input.Name}}
 	volumes, err := volInput.ResolveRaw(ctx, op.Repos.Volume)
 	if err != nil {
 		return err
 	}
 	vol := volumes[0]
-	sizeBytes, err := disk.ParseDiskSizeToBytes(input.Size)
-	if err != nil {
-		return errs.New(errs.CodeValidationFailed, fmt.Sprintf("Invalid size: %v", err))
-	}
-	if vol.Status == model.VolumeStatusAttached {
-		if vol.VMID == nil || *vol.VMID == "" {
-			return errs.New(errs.CodeVolumeResizeFailed, "attached volume has no VM identity")
-		}
-		vmItem, err := op.Repos.VM.Get(ctx, *vol.VMID)
-		if err != nil {
-			return errs.WrapMsg(errs.CodeVolumeResizeFailed, "failed to resolve attached VM", err)
-		}
-		if vmItem == nil {
-			return errs.New(errs.CodeVolumeResizeFailed, "attached VM is missing")
-		}
-		if err := op.reconcileVMRuntimeStatus(ctx, []*model.VMItem{vmItem}); err != nil {
+	_, err = op.Services.Volume.ResizeDisk(ctx, vol, sizeBytes, func(
+		ctx context.Context, references []*model.VMItem,
+	) error {
+		if err := observeVMRuntimeStatusUnderWriter(ctx, references); err != nil {
 			return errs.WrapMsg(errs.CodeVolumeResizeFailed, "failed to admit attached VM runtime", err)
 		}
-		if vmItem.Status != model.VMStatusStopped {
-			return errs.New(
-				errs.CodeVolumeResizeFailed,
-				fmt.Sprintf(
-					"volume '%s' is attached to a VM that is not stopped. Stop the VM before growing it.",
-					vol.Name,
-				),
-				errs.WithClass(errs.ClassValidation),
-			)
+		for _, vmItem := range references {
+			if vmItem.Status != model.VMStatusStopped {
+				return errs.New(errs.CodeVolumeResizeFailed,
+					fmt.Sprintf("stop referencing VM '%s' before growing volume '%s'", vmItem.Name, vol.Name),
+					errs.WithClass(errs.ClassConflict))
+			}
 		}
-	}
-	_, err = op.Services.Volume.ResizeDisk(ctx, vol, sizeBytes)
+		return nil
+	})
 	if err != nil {
 		return errs.WrapMsg(errs.CodeVolumeResizeFailed, fmt.Sprintf("Failed to resize volume: %v", err), err)
 	}
@@ -312,14 +314,7 @@ func (op *Operation) VolumeResize(ctx context.Context, input inputs.VolumeCreate
 
 // VolumeGet returns a single volume by identifier.
 func (op *Operation) VolumeGet(ctx context.Context, input inputs.VolumeInput) (*model.VolumeItem, error) {
-	if err := input.Validate(); err != nil {
-		return nil, err
-	}
-	if len(input.Identifiers) != 1 {
-		return nil, fmt.Errorf("Expected exactly one volume identifier")
-	}
-	// Single-resource lookups must preserve typed absence for identity-safe cleanup.
-	return volume.NewResolver(op.Repos.Volume).Resolve(ctx, input.Identifiers[0])
+	return input.ResolveOne(ctx, op.Repos.Volume)
 }
 
 // --- AttachVolume / DetachVolume ---
@@ -339,7 +334,7 @@ func (op *Operation) VolumeAttach(
 	if len(volumes) != 1 {
 		return errs.NotFound(errs.CodeVolumeNotFound, "Expected exactly one volume identifier")
 	}
-	if err := op.reconcileVMRuntimeStatus(ctx, []*model.VMItem{vmItem}); err != nil {
+	if err := op.refreshVMRuntimeStatus(ctx, []*model.VMItem{vmItem}, false); err != nil {
 		return err
 	}
 	vol := volumes[0]
@@ -405,7 +400,22 @@ func (op *Operation) VolumeAttach(
 			}
 		}
 	}
-	if err := op.attachVolumeToVM(ctx, vmItem, vol, controller, guest, guestErr, op.admitVolumeBacking); err != nil {
+	if controller == nil {
+		err = op.Repos.Volume.AttachConfiguredVolumes(ctx, vmItem.ID, []string{vol.ID},
+			func(ctx context.Context, current *model.VolumeItem) error {
+				if err := op.requireStoppedVolumeConfiguration(ctx, vmItem.ID); err != nil {
+					return err
+				}
+				info, err := op.Services.Volume.InspectDisk(ctx, current)
+				if err != nil {
+					return err
+				}
+				return model.ValidateRawVolumeCapacity(info.LogicalBytes)
+			})
+	} else {
+		err = op.attachVolumeToVM(ctx, vmItem, vol, controller, guest, guestErr, op.admitVolumeBacking)
+	}
+	if err != nil {
 		return err
 	}
 	op.AuditLog.LogOperation("vm.attach_volume", map[string]any{
@@ -422,7 +432,7 @@ type volumeAttachmentObserver interface {
 
 type volumeAttachmentController interface {
 	volumeAttachmentObserver
-	AttachManagedVolume(context.Context, string, *model.VolumeItem) (jailersvc.VMVolumeResult, error)
+	AttachManagedVolume(context.Context, string, *model.VolumeItem, uint64) (jailersvc.VMVolumeResult, error)
 }
 
 type volumeDetachmentController interface {
@@ -449,7 +459,11 @@ func (op *Operation) attachVolumeToVM(
 	if beforeErr == nil {
 		beforeErr = before.Validate(vmItem.ID, vol.ID)
 	}
-	result, attachErr := controller.AttachManagedVolume(ctx, op.CacheDir, vol)
+	var requestedGeneration uint64
+	if beforeErr == nil {
+		requestedGeneration = before.LaunchGeneration
+	}
+	result, attachErr := controller.AttachManagedVolume(ctx, op.CacheDir, vol, requestedGeneration)
 	if attachErr == nil {
 		attachErr = result.Validate(vmItem.ID, vol.ID, true)
 	}
@@ -496,6 +510,9 @@ func (op *Operation) attachVolumeToVM(
 			errs.WithClass(errs.ClassRetryable), errs.WithEntity(vol.ID), errs.WithDetails(map[string]any{
 				"vm_id": vmItem.ID, "vmm_attached": true, "guest_ready": false, "projection_failed": true,
 			}))
+	}
+	if err := model.ValidateRawVolumeCapacity(observed.ExpectedBytes); err != nil {
+		return legacyLiveVolumeCapacityConflict(observed, err)
 	}
 	if attachErr != nil {
 		return volumeAttachPending(vmItem.ID, vol.ID,
@@ -558,11 +575,35 @@ func volumeAttachUnconfirmed(vmID, volumeID string, cause error) error {
 		}))
 }
 
+func legacyLiveVolumeCapacityConflict(observed jailersvc.VMVolumeObservation, cause error) error {
+	return errs.WrapMsg(errs.CodeVMStateInvalid,
+		"attached volume has an unaligned capacity; stop the VM before detaching or growing the volume",
+		cause, errs.WithClass(errs.ClassConflict), errs.WithEntity(observed.VolumeID),
+		errs.WithDetails(map[string]any{"vm_id": observed.VMID, "vmm_attached": true, "guest_ready": false}))
+}
+
 func volumeAttachPending(vmID, volumeID, message string, cause error, deferred bool) error {
 	return errs.WrapMsg(errs.CodeVolumeGuestNotReady, message, cause,
 		errs.WithClass(errs.ClassRetryable), errs.WithEntity(volumeID), errs.WithDetails(map[string]any{
 			"vm_id": vmID, "vmm_attached": true, "guest_ready": false, "readiness_deferred": deferred,
 		}))
+}
+
+// A stopped configuration projection is valid only after root is observed under the writer.
+func (op *Operation) requireStoppedVolumeConfiguration(ctx context.Context, vmID string) error {
+	item := &model.VMItem{ID: vmID}
+	if err := observeVMRuntimeStatusUnderWriter(ctx, []*model.VMItem{item}); err != nil {
+		return err
+	}
+	if item.Status != model.VMStatusStopped && item.Status != model.VMStatusCrashed {
+		return errs.New(
+			errs.CodeVMStateInvalid,
+			"VM started before the drive configuration changed; retry the volume operation",
+			errs.WithClass(errs.ClassConflict),
+			errs.WithEntity(vmID),
+		)
+	}
+	return nil
 }
 
 func (op *Operation) admitVolumeBacking(ctx context.Context, current *model.VolumeItem) error {
@@ -579,7 +620,7 @@ func (op *Operation) VolumeDetach(
 	if err != nil {
 		return err
 	}
-	if err := op.reconcileVMRuntimeStatus(ctx, []*model.VMItem{vmItem}); err != nil {
+	if err := op.refreshVMRuntimeStatus(ctx, []*model.VMItem{vmItem}, false); err != nil {
 		return err
 	}
 	// Resolve volume using VolumeInput.Resolve (uses ResolveMany).
@@ -621,6 +662,9 @@ func (op *Operation) VolumeDetach(
 			return err
 		}
 		if observed.Attached {
+			if err := model.ValidateRawVolumeCapacity(observed.ExpectedBytes); err != nil {
+				return legacyLiveVolumeCapacityConflict(observed, err)
+			}
 			if vmItem.Status == model.VMStatusPaused {
 				return errs.New(
 					errs.CodeVMStateInvalid,
@@ -648,7 +692,9 @@ func (op *Operation) VolumeDetach(
 		}
 		err = op.completeLiveVolumeDetach(ctx, ctrl, observed)
 	} else {
-		err = op.Repos.Volume.DetachConfiguredVolume(ctx, vmItem.ID, vol.ID, nil)
+		err = op.Repos.Volume.DetachConfiguredVolume(ctx, vmItem.ID, vol.ID, func(ctx context.Context) error {
+			return op.requireStoppedVolumeConfiguration(ctx, vmItem.ID)
+		})
 	}
 	if err != nil {
 		slog.Warn("failed to detach volume from VM", "vm", vmItem.Name, "volume", vol.Name, "error", err)

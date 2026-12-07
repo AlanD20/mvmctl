@@ -3,6 +3,7 @@ package jailer
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -179,11 +180,11 @@ func TestProtectedBranchInterruptedSnapshotCaptureRetainsRecoveryOutcome(t *test
 				assert.Equal(t, errs.CodeSnapshotCreateFailed, outcome.Code)
 				want := map[string]any{"publication_state": publication, "snapshot_id": id,
 					"source_vm_id": testVMID, "snapshot_stage": stage, "vm_state": "unknown",
-					"snapshot_published": stage == "published"}
+					"snapshot_published": stage == "published", "resume_outcome": "unattempted"}
 				if diff := cmp.Diff(want, outcome.Details); diff != "" {
 					t.Errorf("interrupted capture recovery details (-want +got):\n%s", diff)
 				}
-				assert.Contains(t, outcome.Message, "no automatic resume was attempted")
+				assert.Contains(t, outcome.Message, "resume outcome is unattempted")
 				assert.Contains(t, outcome.Err.Error(), "inspect or remove it before creating a new capture")
 			}
 			if diff := cmp.Diff(before, protectedCacheTestTree(t, f.root)); diff != "" {
@@ -249,6 +250,8 @@ type protectedInitialVolumeFixture struct {
 	receipt initialVolumeRemovalReceipt
 }
 
+const protectedInitialVolumeBytes = "original managed raw volume bytes"
+
 func newProtectedInitialVolumeFixture(t *testing.T, protected bool) *protectedInitialVolumeFixture {
 	return newProtectedInitialVolumeFixtureOnFilesystem(t, protected, false)
 }
@@ -265,7 +268,7 @@ func newProtectedInitialVolumeFixtureOnFilesystem(
 	require.NoError(t, os.Mkdir(directory, 0700))
 	require.NoError(t, os.Chown(directory, 1000, 1000))
 	rawPath := filepath.Join(directory, input.ID+".raw")
-	require.NoError(t, os.WriteFile(rawPath, []byte("original managed raw volume bytes"), 0600))
+	require.NoError(t, os.WriteFile(rawPath, []byte(protectedInitialVolumeBytes), 0600))
 	require.NoError(t, os.Chown(rawPath, 1000, 1000))
 	var raw, parent unix.Stat_t
 	var rawMount, parentMount unix.Statx_t
@@ -281,6 +284,11 @@ func newProtectedInitialVolumeFixtureOnFilesystem(
 	if protected {
 		input.Source = protectedBackingIdentity{Device: uint64(raw.Dev), Inode: raw.Ino, Size: raw.Size}
 		input.SourceCTimeSec, input.SourceCTimeNsec = raw.Ctim.Sec, raw.Ctim.Nsec
+		// The fixture has one nonzero block at offset zero.
+		var sizeAndOffset [16]byte
+		binary.BigEndian.PutUint64(sizeAndOffset[:8], uint64(len(protectedInitialVolumeBytes)))
+		digest := sha256.Sum256(append(sizeAndOffset[:], protectedInitialVolumeBytes...))
+		receipt.SourceDigest = hex.EncodeToString(digest[:])
 	} else {
 		input.Phase, input.Directory = "absent", protectedBackingIdentity{}
 		data := filepath.Join(f.cachePath, protectedBackingDirectory, protectedBackingVolume)
@@ -479,11 +487,36 @@ func TestProtectedBranchVolumeRefusesUnrecordedOrChangedQuarantine(t *testing.T)
 	}
 }
 
+func TestProtectedBranchPreparedVolumeRemovalRefusesReplacementSource(t *testing.T) {
+	f := newProtectedInitialVolumeFixture(t, true)
+	require.NoError(t, f.storage.backing.BeginInitialVolumeRemoval(t.Context()))
+	quarantine, err := f.storage.backing.openInitialVolumeQuarantine(t.Context(), f.cache.cache, f.branch(t))
+	require.NoError(t, err)
+	progress := f.storage.backing.record.InitialRemoval
+	progress.Receipt, progress.Phase = &f.receipt, "prepared"
+	f.cache.writeObject(t, protectedBackingVolume, f.storage.backing.record)
+
+	require.NoError(t, os.Rename(f.rawPath, f.rawPath+".original"))
+	require.NoError(t, os.WriteFile(f.rawPath, []byte(protectedInitialVolumeBytes), 0600))
+	require.NoError(t, os.Chown(f.rawPath, 1000, 1000))
+	before := protectedCacheTestTree(t, f.cache.root)
+	f.storage.backing.record = f.read(t)
+	err = f.storage.removeInitialRawFromStore(t.Context(), f.input.ID, f.branch(t))
+	require.ErrorContains(t, err, "initial raw volume differs from removal receipt")
+	entries, err := protectedCleanupNames(t.Context(), quarantine)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+	if diff := cmp.Diff(before, protectedCacheTestTree(t, f.cache.root)); diff != "" {
+		t.Errorf("replacement refusal changed source or authority (-want +got):\n%s", diff)
+	}
+}
+
 func TestProtectedBranchVolumeRemovalRecordedInterruptionRecovery(t *testing.T) {
 	// Rationale: Only the retained external receipt distinguishes an applied capture/unlink.
 	for _, stage := range []string{"preparation intent", "quarantine recorded", "receipt prepared", "capture visible", "captured committed", "unlink visible"} {
 		t.Run(stage, func(t *testing.T) {
 			f := newProtectedInitialVolumeFixture(t, true)
+			wantReceipt := f.receipt
 			require.NoError(t, f.storage.backing.BeginInitialVolumeRemoval(t.Context()))
 			if stage != "preparation intent" {
 				quarantine, err := f.storage.backing.openInitialVolumeQuarantine(
@@ -493,8 +526,11 @@ func TestProtectedBranchVolumeRemovalRecordedInterruptionRecovery(t *testing.T) 
 				)
 				require.NoError(t, err)
 				if stage != "quarantine recorded" {
+					// Model an earlier mount instance without requiring a mount operation.
+					wantReceipt.MountID ^= 1 << 63
+					wantReceipt.DirectoryMountID ^= 1 << 63
 					progress := f.storage.backing.record.InitialRemoval
-					progress.Phase, progress.Receipt = "prepared", &f.receipt
+					progress.Phase, progress.Receipt = "prepared", &wantReceipt
 					require.NoError(
 						t,
 						writeProtectedRecord(
@@ -525,6 +561,8 @@ func TestProtectedBranchVolumeRemovalRecordedInterruptionRecovery(t *testing.T) 
 							if stage == "unlink visible" {
 								require.NoError(t, unix.Unlinkat(quarantine, "data.raw", 0))
 							}
+							// The committed capture has already sealed the caller directory.
+							require.NoError(t, os.Remove(filepath.Dir(f.rawPath)))
 						}
 					}
 				}
@@ -534,18 +572,100 @@ func TestProtectedBranchVolumeRemovalRecordedInterruptionRecovery(t *testing.T) 
 			if diff := cmp.Diff(before, protectedCacheTestTree(t, f.cache.root)); diff != "" {
 				t.Errorf("pending source removal was erased by cleanup (-want +got):\n%s", diff)
 			}
+			f.storage.backing.record = f.read(t)
 			require.NoError(t, f.storage.removeInitialRawFromStore(t.Context(), f.input.ID, f.branch(t)))
 			assert.NoFileExists(t, f.rawPath)
+			quarantinePath := filepath.Join(f.cache.cachePath, protectedBackingDirectory, "volume-removals", f.input.ID)
+			entries, err := os.ReadDir(quarantinePath)
+			require.NoError(t, err)
+			assert.Empty(t, entries)
 			got := f.read(t)
 			assert.Equal(t, "removed", got.Phase)
+			require.NotNil(t, got.InitialRemoval)
 			assert.Equal(t, "removed", got.InitialRemoval.Phase)
-			if diff := cmp.Diff(&f.receipt, got.InitialRemoval.Receipt); diff != "" {
+			assert.False(t, got.InitialRemoval.SourceAbsent)
+			if diff := cmp.Diff(&wantReceipt, got.InitialRemoval.Receipt); diff != "" {
 				t.Errorf("recovered exact source receipt (-want +got):\n%s", diff)
 			}
 			require.NoError(t, f.storage.backing.Release(t.Context()))
 			require.NoError(t, retireProtectedCache(t.Context(), f.cache.cache, f.cache.anchor, f.cache.owner))
 		})
 	}
+}
+
+func TestProtectedBranchVolumeRemovalRetainsChangedImportedBytes(t *testing.T) {
+	for _, phase := range []string{"prepared", "captured"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newProtectedInitialVolumeFixture(t, true)
+			writer, err := os.OpenFile(f.rawPath, os.O_WRONLY, 0)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, writer.Close()) })
+			require.NoError(t, f.storage.backing.BeginInitialVolumeRemoval(t.Context()))
+			quarantine, err := f.storage.backing.openInitialVolumeQuarantine(t.Context(), f.cache.cache, f.branch(t))
+			require.NoError(t, err)
+			progress := f.storage.backing.record.InitialRemoval
+			progress.Receipt, progress.Phase = &f.receipt, "prepared"
+			f.cache.writeObject(t, protectedBackingVolume, f.storage.backing.record)
+
+			source := openProtectedBranchTestFD(t, filepath.Dir(f.rawPath))
+			require.NoError(t, unix.Renameat2(source, f.input.ID+".raw", quarantine, "data.raw", unix.RENAME_NOREPLACE))
+			require.NoError(t, unix.Close(source))
+			if phase == "captured" {
+				progress.Phase = phase
+				f.cache.writeObject(t, protectedBackingVolume, f.storage.backing.record)
+			}
+			quarantinedPath := filepath.Join(
+				f.cache.cachePath, protectedBackingDirectory, "volume-removals", f.input.ID, "data.raw",
+			)
+			_, err = writer.WriteAt([]byte("O"), 0)
+			require.NoError(t, err)
+
+			before := f.read(t)
+			for range 2 {
+				f.storage.backing.record = f.read(t)
+				err := f.storage.removeInitialRawFromStore(t.Context(), f.input.ID, f.branch(t))
+				require.ErrorContains(t, err, "quarantined volume bytes changed")
+				got, err := os.ReadFile(quarantinedPath)
+				require.NoError(t, err)
+				assert.Equal(t, "O"+protectedInitialVolumeBytes[1:], string(got))
+				assert.Equal(t, before, f.read(t))
+			}
+		})
+	}
+}
+
+func TestInitialVolumeSourceDigestMatchesAcrossSparseAllocation(t *testing.T) {
+	root := t.TempDir()
+	sparse, err := os.Create(filepath.Join(root, "sparse.raw"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sparse.Close()) })
+	dense, err := os.Create(filepath.Join(root, "dense.raw"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dense.Close()) })
+
+	contents := make([]byte, (3<<20)+11)
+	contents[5], contents[len(contents)-1] = 'a', 'z'
+	require.NoError(t, sparse.Truncate(int64(len(contents))))
+	_, err = sparse.WriteAt([]byte{'a'}, 5)
+	require.NoError(t, err)
+	_, err = sparse.WriteAt([]byte{'z'}, int64(len(contents)-1))
+	require.NoError(t, err)
+	_, err = dense.Write(contents)
+	require.NoError(t, err)
+
+	digest := func(file *os.File) string {
+		fd, deps := int(file.Fd()), realManagedFirecrackerConfigDeps()
+		stat, err := stableManagedVMConfigStat(t.Context(), deps, fd)
+		require.NoError(t, err)
+		got, err := digestInitialVolumeSource(t.Context(), deps, fd, stat)
+		require.NoError(t, err)
+		return got
+	}
+	want := digest(dense)
+	require.Equal(t, want, digest(sparse))
+	_, err = sparse.WriteAt([]byte{'b'}, 1<<20)
+	require.NoError(t, err)
+	require.NotEqual(t, want, digest(sparse))
 }
 
 func TestProtectedBranchOldOrMissingAuthorityRefusesBeforeRetirement(t *testing.T) {
@@ -598,10 +718,14 @@ func TestProtectedBranchOldOrMissingAuthorityRefusesBeforeRetirement(t *testing.
 	}
 }
 
-func TestProtectedBranchFreshStorePublishesExactLockAuthority(t *testing.T) {
-	f := newProtectedCacheCleanupFixture(t)
-	cachePath := filepath.Join(f.root, "fresh-cache")
-	anchorPath := filepath.Join(f.root, "fresh-anchor")
+func openFreshProtectedBranchTestCache(t *testing.T) (string, *managedCacheLease, int) {
+	t.Helper()
+	if os.Geteuid() != 0 || os.Getegid() != 0 {
+		t.Skip("fresh protected store effects require the disposable root-test VM")
+	}
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "fresh-cache")
+	anchorPath := filepath.Join(root, "fresh-anchor")
 	require.NoError(t, os.Mkdir(cachePath, 0700))
 	require.NoError(t, os.Chown(cachePath, 1000, 1000))
 	require.NoError(t, os.Mkdir(anchorPath, 0700))
@@ -622,10 +746,18 @@ func TestProtectedBranchFreshStorePublishesExactLockAuthority(t *testing.T) {
 	lock, err := acquireProtectedLock(t.Context(), anchorFD)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, unix.Close(lock)) })
+	return root, cache, anchorFD
+}
+
+func TestProtectedBranchFreshStorePublishesExactLockAuthority(t *testing.T) {
+	root, cache, anchorFD := openFreshProtectedBranchTestCache(t)
+	cachePath := filepath.Join(root, "fresh-cache")
+	anchorPath := filepath.Join(root, "fresh-anchor")
 	store, err := pinProtectedStore(t.Context(), cache, anchorFD, true)
 	require.NoError(t, err)
 	require.NoError(t, unix.Close(store))
-	var storeStat, lockStat unix.Stat_t
+	var cacheStat, storeStat, lockStat unix.Stat_t
+	require.NoError(t, unix.Lstat(cachePath, &cacheStat))
 	require.NoError(t, unix.Lstat(filepath.Join(cachePath, protectedBackingDirectory), &storeStat))
 	require.NoError(t, unix.Lstat(filepath.Join(anchorPath, protectedSnapshotLockDirectory), &lockStat))
 	data, err := os.ReadFile(filepath.Join(anchorPath, "store.json"))
@@ -653,14 +785,40 @@ func TestProtectedBranchFreshStorePublishesExactLockAuthority(t *testing.T) {
 		t,
 		os.Rename(
 			filepath.Join(anchorPath, protectedSnapshotLockDirectory),
-			filepath.Join(f.root, "retained-authority"),
+			filepath.Join(root, "retained-authority"),
 		),
 	)
-	before := protectedCacheTestTree(t, f.root)
+	before := protectedCacheTestTree(t, root)
 	_, err = pinProtectedStore(t.Context(), cache, anchorFD, true)
 	require.Error(t, err)
-	if diff := cmp.Diff(before, protectedCacheTestTree(t, f.root)); diff != "" {
+	if diff := cmp.Diff(before, protectedCacheTestTree(t, root)); diff != "" {
 		t.Errorf("populated layout recreated missing authority (-want +got):\n%s", diff)
+	}
+}
+
+func TestProtectedBranchFreshStoreDoesNotPublishBeforeParentSync(t *testing.T) {
+	for _, parent := range []string{"cache", "anchor"} {
+		t.Run(parent, func(t *testing.T) {
+			root, cache, anchorFD := openFreshProtectedBranchTestCache(t)
+			failFD := cache.cacheFD
+			if parent == "anchor" {
+				failFD = anchorFD
+			}
+			failure := errors.New("parent sync failed")
+			syncDirectory := func(ctx context.Context, fd int) error {
+				if fd == failFD {
+					return failure
+				}
+				return syncProtectedCacheDirectory(ctx, fd)
+			}
+			store, err := createFreshProtectedStore(t.Context(), cache, anchorFD, syncDirectory)
+			require.ErrorIs(t, err, failure)
+			require.Equal(t, -1, store)
+			for _, name := range []string{"store.json", "store.json.next"} {
+				_, err := os.Lstat(filepath.Join(root, "fresh-anchor", name))
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
 	}
 }
 

@@ -13,6 +13,12 @@ import (
 const snapshotProgressLeaf = "capture-progress.json"
 const snapshotProgressTemporaryLeaf = ".capture-progress.tmp"
 
+const (
+	snapshotResumeUnattempted = "unattempted"
+	snapshotResumeUnknown     = "attempted_unknown"
+	snapshotResumeConfirmed   = "confirmed"
+)
+
 type snapshotCaptureProgress struct {
 	SnapshotID       string `json:"snapshot_id"`
 	SourceVMID       string `json:"source_vm_id"`
@@ -20,6 +26,7 @@ type snapshotCaptureProgress struct {
 	LaunchGeneration uint64 `json:"launch_generation"`
 	Stage            string `json:"stage"`
 	VMState          string `json:"vm_state"`
+	ResumeOutcome    string `json:"resume_outcome,omitempty"`
 	Published        bool   `json:"published"`
 }
 
@@ -87,6 +94,11 @@ func (entry *snapshotStoreEntry) readProgress(ctx context.Context) (_ snapshotCa
 		progress.LaunchGeneration == 0 {
 		return progress, instanceValidationError("snapshot progress identity differs")
 	}
+	switch progress.ResumeOutcome {
+	case "", snapshotResumeUnattempted, snapshotResumeUnknown, snapshotResumeConfirmed:
+	default:
+		return progress, instanceValidationError("snapshot progress resume outcome is invalid")
+	}
 	return progress, nil
 }
 
@@ -98,9 +110,16 @@ func snapshotCaptureOutcomeError(progress snapshotCaptureProgress, cause error) 
 	if progress.Published {
 		publication = "published"
 	}
+	resumeOutcome := progress.ResumeOutcome
+	if resumeOutcome == "" {
+		resumeOutcome = snapshotResumeUnattempted
+		if progress.Stage == "resume_inflight" {
+			resumeOutcome = snapshotResumeUnknown
+		}
+	}
 	return errs.WrapMsg(
 		errs.CodeSnapshotCreateFailed,
-		"snapshot "+progress.SnapshotID+" capture did not complete; source VM state is "+progress.VMState+"; no automatic resume was attempted",
+		"snapshot "+progress.SnapshotID+" capture did not complete; source VM state is "+progress.VMState+"; resume outcome is "+resumeOutcome,
 		cause,
 		errs.WithDetails(map[string]any{
 			"publication_state":  publication,
@@ -108,6 +127,7 @@ func snapshotCaptureOutcomeError(progress snapshotCaptureProgress, cause error) 
 			"source_vm_id":       progress.SourceVMID,
 			"snapshot_stage":     progress.Stage,
 			"vm_state":           progress.VMState,
+			"resume_outcome":     resumeOutcome,
 			"snapshot_published": progress.Published,
 		}),
 	)

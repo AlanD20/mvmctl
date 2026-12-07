@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"syscall"
 	"time"
 
@@ -60,9 +59,12 @@ func (s *ReadyStep) Apply(ctx context.Context, state *workflow.SharedState, _ mo
 	write workflow.StateWriter, onProgress event.OnProgressCallback) error {
 	input := s.input
 	var err error
-	input.Identifier, err = resolveResourceReference(state, input.Identifier)
+	input.ExactVMID, err = exactReference(state, input.Identifier, "vm")
 	if err != nil {
 		return err
+	}
+	if input.ExactVMID != "" {
+		input.Identifier = ""
 	}
 	if err := input.Validate(); err != nil {
 		return err
@@ -111,7 +113,11 @@ func (s *ReadyStep) Apply(ctx context.Context, state *workflow.SharedState, _ mo
 		case <-timer.C:
 		}
 	}
-	s.saved = &ReadyState{Target: input.Identifier, Command: input.Command}
+	target := input.Identifier
+	if input.ExactVMID != "" {
+		target = string(input.ExactVMID)
+	}
+	s.saved = &ReadyState{Target: target, Command: input.Command}
 	s.meta = model.ResourceMeta{SpecHash: s.specHash}
 	state.Set(s.Name(), s.saved)
 	if err := write(ctx, s.StateData()); err != nil {
@@ -167,14 +173,9 @@ func newReadyStepFromSpec(stepType, name string, spec model.ResourceMap, op api.
 		return nil, err
 	}
 	validationInput := input
-	if strings.HasPrefix(input.Identifier, "@") {
-		name, isVMReference := strings.CutPrefix(input.Identifier, "@vm:")
-		if !isVMReference || name == "" || strings.ContainsAny(name, ":@ \t\r\n") {
-			return nil, errs.New(errs.CodeValidationFailed, "readiness target requires an @vm:step reference")
-		}
-		// The graph admits the raw reference and dependency path. Validate the remaining
-		// command fields now, then validate the real resolved identity before execution.
-		validationInput.Identifier = "00000000000000000000000000000000"
+	validationInput.Identifier, err = vmSelectorForValidation(input.Identifier)
+	if err != nil {
+		return nil, err
 	}
 	if err := validationInput.Validate(); err != nil {
 		return nil, err

@@ -3,6 +3,7 @@ package privileged
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"mvmctl/internal/lib/privilegedwire"
 	"mvmctl/internal/service/jailer"
@@ -15,7 +16,8 @@ type floatingIPDelegationHandlerEffects struct {
 		network.FloatingIPDelegationRemoveOwnedRequest) (network.FloatingIPDelegationResult, error)
 	grant func(context.Context, uint32, uint32,
 		network.FloatingIPDelegationGrantRequest) (network.FloatingIPDelegationResult, error)
-	revoke func(context.Context, uint32,
+	reconcileGrant func(context.Context, uint32, uint32, network.FloatingIPDelegationResult) error
+	revoke         func(context.Context, uint32,
 		network.FloatingIPDelegationRevokeRequest) (network.FloatingIPDelegationResult, error)
 	list func(context.Context, uint32,
 		network.FloatingIPDelegationListRequest) (network.FloatingIPDelegationPage, error)
@@ -72,7 +74,7 @@ func handleGrantFloatingIPDelegation(
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	if effects.grant == nil {
+	if effects.grant == nil || effects.reconcileGrant == nil {
 		return deliverOperationError(ctx, endpoint, action,
 			errs.New(errs.CodeInternal, "delegation handler is unavailable"), deps)
 	}
@@ -80,7 +82,14 @@ func handleGrantFloatingIPDelegation(
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	return deliverOperationSuccess(ctx, endpoint, action, result, deps)
+	// Grant publication has released its VM/network authority before worker reconciliation.
+	outcome := network.FloatingIPDelegationGrantOutcome{FloatingIPDelegationResult: result}
+	if err := effects.reconcileGrant(ctx, caller.uid, caller.gid, result); err != nil {
+		slog.Warn("Guest Control worker reconciliation failed after committing floating-IP delegation",
+			"grant_id", result.ID, "error", err)
+		outcome.WorkerReconciliationFailed = true
+	}
+	return deliverOperationSuccess(ctx, endpoint, action, outcome, deps)
 }
 
 func handleRevokeFloatingIPDelegation(

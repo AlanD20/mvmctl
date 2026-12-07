@@ -94,19 +94,34 @@ func (op *Operation) imagePrune(
 		return nil, err
 	}
 	var removed []string
+	var outcomes mutationOutcomes
 	for _, img := range allImages {
 		if snapshotRefs[img.ID] > 0 || (!includeAll && (img.ID == defaultID || len(vms[img.ID]) > 0)) {
 			continue
 		}
-		if !dryRun {
-			// Calls ImageRemove through the full remove pipeline (BatchResult, VM reference, etc.)
-			result := op.ImageRemove(ctx, inputs.ImageInput{Identifiers: []string{img.ID}}, includeAll)
-			for _, failure := range result.Errors() {
-				return removed, errs.WrapMsg(errs.CodeCacheCleanFailed, "prune image "+img.ID,
-					failure.ToError(), errs.WithEntity(img.ID))
+		if dryRun {
+			if len(vms[img.ID]) == 0 {
+				removed = append(removed, img.ID)
 			}
+			continue
 		}
-		removed = append(removed, img.ID)
+		selected := *img
+		selected.VMs = vms[img.ID]
+		hardRemoved, filesRetired, err := op.Repos.Image.RetireForPrune(ctx, &selected, includeAll, op.retireImageFiles)
+		if err != nil {
+			effect := results.MutationUnknown
+			if filesRetired {
+				effect = results.MutationAcknowledged
+			}
+			return removed, outcomes.failure(img.ID, effect, err)
+		}
+		if filesRetired {
+			op.auditImageRemoval(img.ID)
+			outcomes.record(img.ID, results.MutationAcknowledged, nil)
+		}
+		if hardRemoved {
+			removed = append(removed, img.ID)
+		}
 	}
 	return removed, nil
 }
@@ -227,7 +242,7 @@ func (op *Operation) ImagePullWithResult(
 				slog.Info("Image already exists", "path", existing.Path)
 				if input.SetDefault {
 					if err := op.Repos.Image.SetDefault(ctx, existing.ID); err != nil {
-						return &results.ImagePullResult{Image: existing, Created: false},
+						return &results.ImagePullResult{Image: existing, DefaultPending: true},
 							errs.WrapMsg(errs.CodeImagePullFailed, "failed to set default image", err)
 					}
 					existing.IsDefault = true
@@ -347,7 +362,7 @@ func (op *Operation) ImagePullWithResult(
 	}
 	if input.SetDefault || (existing != nil && existing.IsDefault) {
 		if err := op.Repos.Image.SetDefault(ctx, imageItem.ID); err != nil {
-			return &results.ImagePullResult{Image: imageItem, Created: created},
+			return &results.ImagePullResult{Image: imageItem, Created: created, DefaultPending: true},
 				errs.WrapMsg(errs.CodeImagePullFailed, "failed to set default image", err)
 		}
 		imageItem.IsDefault = true
@@ -426,7 +441,7 @@ func (op *Operation) ImageImportWithResult(
 			slog.Info("Image already exists", "path", existing.Path)
 			if resolved.SetDefault {
 				if err := op.Repos.Image.SetDefault(ctx, existing.ID); err != nil {
-					return &results.ImageImportResult{Image: existing, Created: false},
+					return &results.ImageImportResult{Image: existing, DefaultPending: true},
 						errs.WrapMsg(errs.CodeImageImportFailed, "failed to set default image", err)
 				}
 				existing.IsDefault = true
@@ -477,6 +492,22 @@ func (op *Operation) ImageImportWithResult(
 		}
 	}()
 	sourcePath := *resolved.Source
+	var local *image.LocalImport
+	if resolved.SourceVM == nil && op.ProvisionerType == provisioner.ProvisionerLoopMount {
+		options := image.LocalImportOptions{
+			Partition:         resolved.Partition,
+			DisabledDetectors: resolved.DisabledDetectors,
+			SkipOptimization:  resolved.SkipOptimization,
+			SetDefault:        resolved.SetDefault,
+		}
+		if existing != nil {
+			options.ReplacesImageID = existing.ID
+		}
+		local, err = image.PrepareLocalImport(ctx, *spec, options)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var exportClient *jailersvc.VMRootfsExportClient
 	var releasePending bool
 	releaseRequest := jailersvc.VMRootfsExportReleaseRequest{ImageID: imageID}
@@ -516,9 +547,12 @@ func (op *Operation) ImageImportWithResult(
 		})
 	}
 	var extractedPath string
-	if input.ResumeID != "" {
-		extractedPath, err = op.Services.Image.ResumeStagedImagePath(ctx, imageID)
-	} else if resolved.SourceVM != nil {
+	switch {
+	case input.ResumeID != "":
+		// Resume admits the retained extraction under the optimization lock below.
+	case local != nil:
+		extractedPath, err = op.Services.Image.ExtractLocalImport(ctx, imageID, resolved.OutputDir, local)
+	case resolved.SourceVM != nil:
 		extractedPath, err = op.Services.Image.ExtractVMRootfsImage(
 			ctx,
 			sourcePath,
@@ -528,7 +562,7 @@ func (op *Operation) ImageImportWithResult(
 			resolved.DisabledDetectors,
 			op.ProvisionerType,
 		)
-	} else {
+	default:
 		extractedPath, err = op.Services.Image.ExtractImage(
 			ctx,
 			sourcePath,
@@ -560,11 +594,18 @@ func (op *Operation) ImageImportWithResult(
 		})
 	}
 	var imageItem *model.ImageItem
-	if resolved.SourceVM != nil {
+	switch {
+	case input.ResumeID != "":
+		imageItem, _, err = op.Services.Image.ResumeLocalImport(ctx, imageID, local, importWarnings)
+	case local != nil:
+		imageItem, _, err = op.Services.Image.OptimizeLocalImport(
+			ctx, extractedPath, imageID, timestamp, local, importWarnings,
+		)
+	case resolved.SourceVM != nil:
 		imageItem, _, err = op.Services.Image.OptimizeVMRootfsImage(
 			ctx, extractedPath, imageID, spec, timestamp, input.SkipOptimization, op.ProvisionerType, importWarnings,
 		)
-	} else {
+	default:
 		imageItem, _, err = op.Services.Image.OptimizeImage(
 			ctx, extractedPath, imageID, spec, timestamp, input.SkipOptimization, op.ProvisionerType, importWarnings,
 		)
@@ -584,7 +625,7 @@ func (op *Operation) ImageImportWithResult(
 	}
 	if input.SetDefault || (existing != nil && existing.IsDefault) {
 		if err := op.Repos.Image.SetDefault(ctx, imageItem.ID); err != nil {
-			return &results.ImageImportResult{Image: imageItem, Created: created},
+			return &results.ImageImportResult{Image: imageItem, Created: created, DefaultPending: true},
 				errs.WrapMsg(errs.CodeImageImportFailed, "failed to set default image", err)
 		}
 		imageItem.IsDefault = true
@@ -658,16 +699,23 @@ func (op *Operation) ImageRemove(ctx context.Context, input inputs.ImageInput, f
 	results := make([]errs.OperationResult, 0)
 	images, err := input.Resolve(ctx, op.Repos.Image)
 	if err != nil {
-		return &errs.BatchResult{
-			Items: []errs.OperationResult{
-				{
-					Status:    "error",
-					Code:      string(errs.CodeImageNotFound),
-					Message:   fmt.Sprintf("Resolution failed: %v", err),
-					Exception: err,
-				},
-			},
+		domain := errs.AsDomainError(err)
+		if input.ExactID != "" && force && domain != nil && domain.Code == errs.CodeImageNotFound {
+			if exportErr := releasePresentVMImageExport(ctx, string(input.ExactID)); exportErr != nil {
+				err = errs.WrapMsg(errs.CodeImageImportFailed, "reconcile retained image export", exportErr)
+			}
 		}
+		failure := errs.OperationResult{
+			Status: "error", Code: string(errs.CodeImageNotFound),
+			Message: fmt.Sprintf("Resolution failed: %v", err), Exception: err,
+		}
+		if input.ExactID != "" {
+			failure.Item = string(input.ExactID)
+			if domain := errs.AsDomainError(err); domain != nil {
+				failure.Code = string(domain.Code)
+			}
+		}
+		return &errs.BatchResult{Items: []errs.OperationResult{failure}}
 	}
 	vms, snapshotRefs, refErr := op.imageReferences(ctx, images, nil)
 	for _, img := range images {
@@ -695,8 +743,7 @@ func (op *Operation) ImageRemove(ctx context.Context, input inputs.ImageInput, f
 			results = append(results, imageRemovalError(img, err))
 			continue
 		}
-		// Audit log AFTER successful removal
-		op.AuditLog.LogOperation("image.remove", map[string]any{"id": img.ID}, "")
+		op.auditImageRemoval(img.ID)
 		results = append(results, errs.OperationResult{
 			Status: "success",
 			Code:   "image.removed",
@@ -829,7 +876,10 @@ func (op *Operation) ImageSetDefault(ctx context.Context, input inputs.ImageInpu
 	}
 	img := images[0]
 	if err := op.Repos.Image.SetDefault(ctx, img.ID); err != nil {
-		return errs.WrapMsg(errs.CodeImageNotFound, fmt.Sprintf("Failed to set default: %v", err), err)
+		if errs.IsNotFound(err) {
+			return err
+		}
+		return errs.WrapMsg(errs.CodeImageError, fmt.Sprintf("Failed to set default: %v", err), err)
 	}
 	op.AuditLog.LogOperation("image.set_default", map[string]any{"id": img.ID}, "")
 	return nil

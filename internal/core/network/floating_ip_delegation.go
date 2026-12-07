@@ -9,20 +9,23 @@ import (
 	networkservice "mvmctl/internal/service/network"
 )
 
-// GrantFloatingIPDelegation returns root-persisted permission, not Guest Control readiness.
+// GrantFloatingIPDelegation returns the durable grant even if subsequent worker reconciliation fails.
 func (service *Service) GrantFloatingIPDelegation(
 	ctx context.Context,
 	id, networkID, resourceID, vmID, method string,
 	duration time.Duration,
 	expected *model.FloatingIPGrantIncarnation,
+	reuseMatching bool,
 ) (*model.FloatingIPDelegationItem, error) {
 	result, err := service.floating.GrantFloatingIPDelegation(ctx, networkservice.FloatingIPDelegationGrantRequest{
-		ID: id, NetworkID: networkID, ResourceID: resourceID, VMID: vmID, Method: method, LeaseDuration: duration, Expected: expected})
-	if err != nil {
+		ID: id, NetworkID: networkID, ResourceID: resourceID, VMID: vmID, Method: method,
+		LeaseDuration: duration, Expected: expected, ReuseMatching: reuseMatching,
+	})
+	if result.ID == "" {
 		slog.Error("failed to store floating-IP delegation", "error", err)
 		return nil, err
 	}
-	return &result, nil
+	return &result, err
 }
 
 // ListFloatingIPDelegations follows validated root pages, including revoked immutable lifetimes.

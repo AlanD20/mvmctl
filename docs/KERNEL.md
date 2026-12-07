@@ -253,6 +253,18 @@ mvm kernel import my-custom ~/vmlinux-6.1-x86_64 --default
 
 The `Def` column in `mvm kernel ls` shows the active default kernel. Imported kernels show `type: custom` in the listing.
 
+If a pull, build, or import reports that a protected kernel committed but its local record could not be written,
+you can retire that generation using the full ID and generation from the error. Run the command with the same
+operator and cache. The original source file is optional. Retirement still checks for VM and snapshot dependencies.
+
+```bash
+mvm kernel rm <full-kernel-id> --exact-id --generation <generation>
+```
+
+An unknown publication outcome can report the ready generation observed after the failure. That observation
+identifies the current kernel and can be used for exact retirement if you intend to remove it. Default selection
+is a separate step, available through `mvm kernel default <id>` after the kernel has a local record.
+
 ---
 
 ## Using a Custom Kernel with a VM

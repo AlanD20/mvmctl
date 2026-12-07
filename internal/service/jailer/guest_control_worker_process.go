@@ -169,7 +169,8 @@ func reopenGuestControlWorkerProcess(
 	if boot != record.BootID {
 		return -1, true, nil
 	} // A process from another boot cannot survive the reboot.
-	fd, err := unix.PidfdOpen(record.Process.PID, 0)
+	deps := realProcessRecoveryDeps()
+	fd, err := deps.pidfdOpen(ctx, record.Process.PID)
 	if errors.Is(err, unix.ESRCH) {
 		return -1, true, nil
 	}
@@ -179,17 +180,20 @@ func reopenGuestControlWorkerProcess(
 	accepted := false
 	defer func() {
 		if !accepted {
-			returnErr = errors.Join(returnErr, unix.Close(fd))
+			if err := deps.close(context.WithoutCancel(ctx), fd); err != nil {
+				absent = false
+				returnErr = errors.Join(returnErr, err)
+			}
 		}
 	}()
-	alive, err := processPIDFDAlive(ctx, fd)
+	locator := instanceProcessLocator{pid: record.Process.PID, startTimeTicks: record.Process.StartTimeTicks}
+	absent, err = recordedProcessAbsentFromNewPIDFD(ctx, deps, fd, locator)
 	if err != nil {
-		return -1, false, err
+		return -1, false, processVerificationError(record.VMID, "observe reopened Guest Control worker process", err)
 	}
-	if !alive {
+	if absent {
 		return -1, true, nil
 	}
-	locator := instanceProcessLocator{pid: record.Process.PID, startTimeTicks: record.Process.StartTimeTicks}
 	actual, err := observeGuestControlWorkerProcess(ctx, fd, locator, record.VMID, record.Process.Executable)
 	if err != nil {
 		return -1, false, err
@@ -213,11 +217,10 @@ func (process *GuestControlWorkerProcess) Release(ctx context.Context) error {
 	}
 	state.released = true
 	if state.bootstrap != nil {
+		closeErr := state.bootstrap.Close()
 		state.releaseErr = errors.Join(
-			state.releaseErr,
-			state.bootstrap.Close(),
-			terminateProcessThroughPIDFD(context.WithoutCancel(ctx), state.pidfd),
-			waitAndReapProcessThroughPIDFD(context.WithoutCancel(ctx), state.pidfd),
+			terminateAndReapProcessWithBudget(ctx, state.principal.VMID, "Guest Control worker", state.pidfd),
+			closeErr,
 		)
 		state.bootstrap = nil
 	}

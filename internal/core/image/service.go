@@ -4,6 +4,7 @@ package image
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -135,7 +136,7 @@ func (s *Service) OptimizeImage(
 	warnings []string,
 ) (*model.ImageItem, []string, error) {
 	return s.optimizeImage(ctx, imagePath, imageID, spec, timestamp, skipOptimization,
-		provisionerType, warnings, imageInspectionOrdinary)
+		provisionerType, warnings, imageInspectionOrdinary, nil, nil)
 }
 
 // OptimizeVMRootfsImage prepares only the disposable VM-export inspection copy for journal replay.
@@ -150,7 +151,7 @@ func (s *Service) OptimizeVMRootfsImage(
 	warnings []string,
 ) (*model.ImageItem, []string, error) {
 	return s.optimizeImage(ctx, imagePath, imageID, spec, timestamp, skipOptimization,
-		provisionerType, warnings, imageInspectionVMRootfs)
+		provisionerType, warnings, imageInspectionVMRootfs, nil, nil)
 }
 
 func (s *Service) optimizeImage(
@@ -162,13 +163,28 @@ func (s *Service) optimizeImage(
 	provisionerType provisioner.ProvisionerType,
 	warnings []string,
 	source imageInspectionSource,
-) (*model.ImageItem, []string, error) {
+	local *LocalImport,
+	retained *stagedImage,
+) (_ *model.ImageItem, _ []string, returnErr error) {
 	tl := timinglog.Start("optimize", "image_id", imageID)
 	defer tl.Complete()
+	defer func() {
+		if retained != nil {
+			returnErr = errors.Join(returnErr, retained.close(false))
+		}
+	}()
 
-	fsType, resolveErr := s.resolveFSType(ctx, imagePath)
-	if resolveErr != nil {
-		return nil, warnings, resolveErr
+	var fsType string
+	var preShrinkSize int64
+	if retained != nil {
+		fsType = string(retained.recovery.SourceFilesystem)
+		preShrinkSize = retained.recovery.Source.Size
+	} else {
+		var err error
+		fsType, err = s.resolveFSType(ctx, imagePath)
+		if err != nil {
+			return nil, warnings, err
+		}
 	}
 	fsUUID := system.DetectFilesystemUUID(ctx, imagePath)
 	tl.Stage("fs_detect")
@@ -186,14 +202,24 @@ func (s *Service) optimizeImage(
 	detectedOS := ""
 	if typedOptimization {
 		var inspectErr error
-		if source == imageInspectionVMRootfs {
+		switch {
+		case retained != nil:
+			detectedOS = retained.recovery.OSType
+		case local != nil:
+			detectedOS, inspectErr = inspectStagedImageSource(ctx, imagePath, imageID, fsType, source, stagingCreate)
+		case source == imageInspectionVMRootfs:
 			detectedOS, inspectErr = inspectVMRootfsStagedImage(ctx, imagePath, imageID, fsType)
-		} else {
+		default:
 			detectedOS, inspectErr = inspectStagedImage(ctx, imagePath, imageID, fsType)
 		}
 		if inspectErr != nil {
 			slog.Error("managed image inspection failed", "image_id", imageID, "error", inspectErr)
 			return nil, warnings, inspectErr
+		}
+		if detectedOS == "" {
+			// Imported image types can be arbitrary names. Keep the declared type on the image
+			// and select generic deblob behavior when inspection did not identify a distro.
+			detectedOS = "unknown"
 		}
 	} else {
 		osResult, osErr := p.DetectOS(ctx)
@@ -211,8 +237,13 @@ func (s *Service) optimizeImage(
 		fsType = "ext4"
 	}
 
-	preShrinkInfo, _ := os.Stat(imagePath)
-	preShrinkSize := preShrinkInfo.Size()
+	if retained == nil {
+		info, err := os.Stat(imagePath)
+		if err != nil {
+			return nil, warnings, errs.WrapMsg(errs.CodeImageError, "inspect original image size", err)
+		}
+		preShrinkSize = info.Size()
+	}
 
 	if !skipOptimization && !typedOptimization {
 		p.Deblob()
@@ -220,11 +251,24 @@ func (s *Service) optimizeImage(
 	if FSCanShrink[fsType] && !typedOptimization {
 		p.Shrink()
 	}
+	var binding *localImportRecovery
+	if local != nil {
+		if err := local.intent.checkSource(); err != nil {
+			return nil, warnings, err
+		}
+		binding = &localImportRecovery{
+			Intent:           local.intent,
+			Timestamp:        timestamp,
+			StandaloneSource: local.standaloneSource,
+		}
+	}
 	optimized := false
-	if typedOptimization && (!skipOptimization || FSCanShrink[fsType] || fsType == "btrfs") {
+	if typedOptimization && (retained != nil || !skipOptimization || FSCanShrink[fsType] || fsType == "btrfs") {
 		// Conversion and shrink have separate durable intents. The staging consumer first
 		// converts Btrfs, then binds cleanup/shrink to the exact returned ext4 size.
 		shrink := FSCanShrink[fsType] || fsType == "btrfs"
+		stage := retained
+		retained = nil // The optimizer now owns staging cleanup.
 		if err := optimizeStagedImage(
 			ctx,
 			imagePath,
@@ -233,6 +277,8 @@ func (s *Service) optimizeImage(
 			detectedOS,
 			!skipOptimization,
 			shrink,
+			binding,
+			stage,
 		); err != nil {
 			slog.Error("managed image optimization failed", "image_id", imageID, "error", err)
 			return nil, warnings, err
@@ -272,6 +318,11 @@ func (s *Service) optimizeImage(
 		slog.Warn("Image shrinking not performed (filesystem type may be unsupported or detection failed)")
 	}
 
+	if local != nil {
+		if err := local.intent.checkSource(); err != nil {
+			return nil, warnings, err
+		}
+	}
 	compressedPath, compErr := s.compress(imagePath, CompressionLevel, false)
 	if compErr != nil {
 		return nil, warnings, compErr

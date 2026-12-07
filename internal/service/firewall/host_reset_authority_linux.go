@@ -11,6 +11,7 @@ import (
 
 type hostResetStoreAbsence struct {
 	deps     generationRecordStoreDeps
+	policy   generationRecordStorePolicy
 	retained []int
 	name     string
 	device   uint64
@@ -75,6 +76,7 @@ func openHostResetRecordStoreWithDeps(
 			}
 			return nil, &hostResetStoreAbsence{
 				deps:     deps,
+				policy:   policy,
 				retained: retained,
 				name:     name,
 				device:   uint64(stat.Dev),
@@ -98,7 +100,7 @@ func openHostResetRecordStoreWithDeps(
 }
 
 func (absence *hostResetStoreAbsence) recheck(ctx context.Context) (returnErr error) {
-	store, current, err := openHostResetRecordStore(ctx)
+	store, current, err := openHostResetRecordStoreWithDeps(ctx, absence.deps, absence.policy)
 	if err != nil {
 		return err
 	}
@@ -126,7 +128,7 @@ func (absence *hostResetStoreAbsence) recheck(ctx context.Context) (returnErr er
 }
 
 func recheckHostResetStore(ctx context.Context, expected *generationRecordStore) (returnErr error) {
-	store, absence, err := openHostResetRecordStore(ctx)
+	store, absence, err := openHostResetRecordStoreWithDeps(ctx, expected.state.deps, expected.state.policy)
 	if err != nil {
 		return err
 	}

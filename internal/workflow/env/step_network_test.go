@@ -295,6 +295,9 @@ func TestNetworkStep_Destroy(t *testing.T) {
 		"recovers_saved_state_from_param_and_attempts_destroy": {
 			setupAPI: func(_ *testing.T) api.NetworkAPI {
 				return &testutil.MockNetworkAPI{
+					NetworkGetFunc: func(context.Context, inputs.NetworkInput) (*model.NetworkItem, error) {
+						return &model.NetworkItem{ID: "net-456"}, nil
+					},
 					NetworkRemoveFunc: func(_ context.Context, _ inputs.NetworkInput, _ bool) error {
 						// NetworkRemove succeeded (no panic)
 						return nil
@@ -416,7 +419,7 @@ func TestNetworkStep_Destroy_NetworkInputParams(t *testing.T) {
 	require.Len(t, *writes, 1, "state must be written exactly once")
 
 	// Verify the NetworkInput passed to NetworkRemove.
-	assert.Equal(t, []string{"net-destroy-test"}, capturedInput.Identifiers,
+	assert.Equal(t, inputs.ExactResourceID("net-destroy-test"), capturedInput.ExactID,
 		"NetworkRemove must be called with the correct network ID")
 	assert.True(t, capturedInput.IncludeDeleted,
 		"NetworkRemove must be called with IncludeDeleted: true")
@@ -462,7 +465,7 @@ func TestNetworkStep_Destroy_SoftDeletedOrphan(t *testing.T) {
 	require.Len(t, *writes, 1, "state must be written exactly once")
 
 	assert.False(t, networkGetCalled, "foreign resources need no cleanup lookup")
-	assert.Empty(t, capturedInput.Identifiers, "foreign soft-deleted network must not be removed")
+	assert.Empty(t, capturedInput.ExactID, "foreign soft-deleted network must not be removed")
 }
 
 func TestNetworkStep_Destroy_SkipActivePreExisting(t *testing.T) {

@@ -25,12 +25,14 @@ type refusingProtectedCacheCleaner struct {
 	err     error
 	called  bool
 	onClean func()
+	request jailer.ProtectedCacheCleanRequest
 }
 
 func (cleaner *refusingProtectedCacheCleaner) Clean(
-	_ context.Context, _ jailer.ProtectedCacheCleanRequest,
+	_ context.Context, request jailer.ProtectedCacheCleanRequest,
 ) (jailer.ProtectedCacheCleanResult, error) {
 	cleaner.called = true
+	cleaner.request = request
 	if cleaner.onClean != nil {
 		cleaner.onClean()
 	}
@@ -197,8 +199,12 @@ func TestCacheCleanupConfirmedRetirementAllowsOrdinaryRemoval(t *testing.T) {
 	require.NoError(t, os.Symlink(outside, filepath.Join(nested, "link")))
 	op := &Operation{CacheDir: cache}
 	cleaner := &refusingProtectedCacheCleaner{ack: jailer.ProtectedCacheCleanResult{Cleaned: true}}
-	got, err := op.completeCacheClean(t.Context(), false, nil, openCleanupTestCache(t, cache), cleaner)
+	selected := openCleanupTestCache(t, cache)
+	expected, err := selected.Identity(t.Context())
 	require.NoError(t, err)
+	got, err := op.completeCacheClean(t.Context(), false, nil, selected, cleaner)
+	require.NoError(t, err)
+	assert.Equal(t, jailer.ProtectedCacheCleanRequest{CacheRoot: cache, ExpectedIdentity: expected}, cleaner.request)
 	assert.True(t, got.CacheDirRemoved)
 	assert.NoDirExists(t, cache)
 	assert.FileExists(t, outside)

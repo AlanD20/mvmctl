@@ -301,7 +301,7 @@ func TestRuntimeStatusCancellationReleasesIndex(t *testing.T) {
 	require.NoError(t, err)
 	uid, err := treeAuthority.openUID(t.Context(), testAuthorityUID)
 	require.NoError(t, err)
-	lock, err := uid.acquireVM(t.Context(), key)
+	lock, err := uid.acquireVM(t.Context(), key, true)
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()

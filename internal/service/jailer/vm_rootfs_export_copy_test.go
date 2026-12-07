@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,6 +68,12 @@ func TestVMRootfsExportCopyPreservesSparseBytesExtentAndDescriptorOffsets(t *tes
 	require.NoError(t, err, "fixture filesystem must support the sparse-copy contract")
 	_, err = source.Seek(37, io.SeekStart)
 	require.NoError(t, err)
+	// Both separated data extents fall within the first destination accounting block.
+	fs := unix.Statfs_t{Frsize: 16 << 20, Bavail: 1}
+	assert.NoError(t, requireVMRootfsExportBlocks(t.Context(), int(source.Fd()), length, false, fs))
+	assert.ErrorIs(t, requireVMRootfsExportBlocks(t.Context(), int(source.Fd()), length, true, fs), unix.ENOSPC)
+	fs.Bavail = 0
+	assert.ErrorIs(t, requireVMRootfsExportBlocks(t.Context(), int(source.Fd()), length, false, fs), unix.ENOSPC)
 	target, err := os.Create(filepath.Join(directory, "target"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, target.Close()) })
@@ -142,6 +149,39 @@ func TestVMRootfsExportCopyRefusesWrongExtentAndCancellationBeforeMutation(t *te
 	}
 }
 
+func TestVMRootfsExportCapacityRoundsUpWithoutMultiplyingAvailableBlocks(t *testing.T) {
+	tests := map[string]struct {
+		length uint64
+		fs     unix.Statfs_t
+		err    error
+	}{
+		"one_byte_over": {
+			length: 4097,
+			fs:     unix.Statfs_t{Bsize: 65536, Frsize: 4096, Bavail: 1, Bfree: 16},
+			err:    unix.ENOSPC,
+		},
+		"exact_blocks": {
+			length: 4096,
+			fs:     unix.Statfs_t{Bsize: 4096, Bavail: 1},
+		},
+		"large_statfs_capacity": {
+			length: math.MaxInt64,
+			fs:     unix.Statfs_t{Frsize: 4096, Bavail: 1 << 52},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := requireVMRootfsExportBlocks(t.Context(), -1, test.length, true, test.fs)
+			if test.err != nil {
+				assert.ErrorIs(t, err, test.err)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+	assert.ErrorIs(t, admitVMRootfsExportSpace(t.Context(), -1, -1, 4096, true), unix.EBADF)
+}
+
 // The real root namespace is confined by the existing instance-authority policy.
 func newVMRootfsExportOutputFixture(t *testing.T) (*instanceUIDDirectories, *vmRootfsExportOutput, string) {
 	t.Helper()
@@ -162,7 +202,22 @@ func exportFixtureServer(dirs *instanceUIDDirectories) *VMRootfsExportServer {
 	return &VMRootfsExportServer{instances: newInstanceAuthorityWithPolicy(dirs.deps, dirs.policy, nil)}
 }
 
-func TestVMRootfsExportRootSentinelPrecedesNamedBytesAndSurvivesReceiverDeath(t *testing.T) {
+func TestVMRootfsExportRootConcurrentAllocationIsBusyUntilCandidateRetirement(t *testing.T) {
+	dirs, output, _ := newVMRootfsExportOutputFixture(t)
+	other := rootfsExportTestProgress("Stopped", "prepared")
+	other.ImageID = strings.Repeat("d", 64)
+	_, err := prepareVMRootfsExportOutput(t.Context(), dirs, other)
+	require.ErrorIs(t, err, unix.EWOULDBLOCK)
+
+	require.NoError(t, output.discard(t.Context()))
+	require.NoError(t, output.close(t.Context()))
+	retry, err := prepareVMRootfsExportOutput(t.Context(), dirs, other)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, retry.close(t.Context())) }()
+	assert.NoError(t, retry.discard(t.Context()))
+}
+
+func TestVMRootfsExportRootSentinelSurvivesReceiverDeathUntilRelease(t *testing.T) {
 	dirs, output, leaf := newVMRootfsExportOutputFixture(t)
 	marker := filepath.Dir(leaf) + ".copy"
 	got, err := os.ReadFile(marker)
@@ -175,17 +230,18 @@ func TestVMRootfsExportRootSentinelPrecedesNamedBytesAndSurvivesReceiverDeath(t 
 	assert.Zero(t, anonymous.Nlink)
 	// Receiver death loses the candidate FD, not the durable release authority.
 	require.NoError(t, output.close(t.Context()))
+	assert.FileExists(t, marker)
 	result, err := exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
 		VMRootfsExportReleaseRequest{ImageID: strings.Repeat("c", 64)})
 	require.NoError(t, err)
 	assert.True(t, result.Found)
 	assert.True(t, result.Released)
+	assert.False(t, result.SourceRecoveryPending)
 	_, err = os.Lstat(filepath.Dir(leaf))
 	assert.ErrorIs(t, err, os.ErrNotExist)
-	got, err = os.ReadFile(marker)
-	require.NoError(t, err)
-	assert.Equal(t, strings.Repeat("c", 64), string(got))
-	// The sentinel keeps a supported tombstone retry reachable; it grants no adoption.
+	_, err = os.Lstat(marker)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	// Named release can still replay the root-owned tombstone after the public hint disappears.
 	result, err = exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
 		VMRootfsExportReleaseRequest{ImageID: strings.Repeat("c", 64)})
 	require.NoError(t, err)
@@ -226,6 +282,8 @@ func TestVMRootfsExportRootPublicationReleasePreservesReaderAndSourceIntent(t *t
 	assert.Equal(t, testVMID, released.SourceVMID)
 	_, err = os.Lstat(leaf)
 	assert.ErrorIs(t, err, os.ErrNotExist)
+	marker := filepath.Dir(leaf) + ".copy"
+	assert.FileExists(t, marker)
 	got := make([]byte, len(want))
 	_, err = reader.ReadAt(got, 0)
 	require.NoError(t, err)
@@ -241,6 +299,39 @@ func TestVMRootfsExportRootPublicationReleasePreservesReaderAndSourceIntent(t *t
 	); diff != "" {
 		t.Errorf("release changed source recovery authority (-want +got):\n%s", diff)
 	}
+	intent.Stage = "complete"
+	require.NoError(t, journal.write(t.Context(), intent))
+	released, err = exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
+		VMRootfsExportReleaseRequest{ImageID: result.ImageID})
+	require.NoError(t, err)
+	assert.False(t, released.SourceRecoveryPending)
+	_, err = os.Lstat(marker)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestVMRootfsExportRootReleasePreservesReplacementMarker(t *testing.T) {
+	dirs, output, leaf := newVMRootfsExportOutputFixture(t)
+	marker := filepath.Dir(leaf) + ".copy"
+	require.NoError(t, output.close(t.Context()))
+	// Even a root-owned replacement with the same bytes and mode cannot inherit deletion authority.
+	require.NoError(t, os.Rename(marker, marker+".original"))
+	want := []byte(strings.Repeat("c", 64))
+	require.NoError(t, os.WriteFile(marker, want, 0600))
+	require.NoError(t, os.Chmod(marker, 0440))
+	_, err := exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
+		VMRootfsExportReleaseRequest{ImageID: string(want)})
+	require.Error(t, err)
+	_, err = os.Lstat(filepath.Dir(leaf))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	got, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+	require.NoError(t, os.Rename(marker+".original", marker))
+	_, err = exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
+		VMRootfsExportReleaseRequest{ImageID: string(want)})
+	require.NoError(t, err)
+	_, err = os.Lstat(marker)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestVMRootfsExportRootDuplicateIDAndAncestorReplacementCannotRedirectCleanup(t *testing.T) {
@@ -394,7 +485,7 @@ func TestVMRootfsExportRootFilesystemFailurePublishesNoFallback(t *testing.T) {
 	assert.True(t, result.Found)
 	assert.True(t, result.Released)
 	_, err = os.Lstat(filepath.Dir(leaf) + ".copy")
-	require.NoError(t, err)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestVMRootfsExportRootReleaseRetiresDataWithoutClaimingUnknownSourceRestored(t *testing.T) {
@@ -414,14 +505,15 @@ func TestVMRootfsExportRootReleaseRetiresDataWithoutClaimingUnknownSourceRestore
 	assert.True(t, result.SourceRecoveryPending)
 	_, err = os.Lstat(filepath.Dir(leaf))
 	assert.ErrorIs(t, err, os.ErrNotExist)
+	assert.FileExists(t, filepath.Dir(leaf)+".copy")
 	info, err := os.Stat(path)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0666), info.Mode().Perm(), "copy release must not rewrite source recovery authority")
 }
 
 func TestVMRootfsExportRootNeverAdoptsUnrecordedDirectory(t *testing.T) {
-	// Rationale: neither EEXIST nor an interrupted mkdir proves the exact
-	// deletion authority needed to remove even an empty root-owned directory.
+	// Older receivers could leave a final name without a receipt. That name
+	// remains ambiguous even when it contains an empty root-owned directory.
 	for name, interrupted := range map[string]bool{"preexisting_empty": false, "crash_before_identity": true} {
 		t.Run(name, func(t *testing.T) {
 			dirs, _ := newVMRootfsExportJournalFixture(t)
@@ -461,9 +553,131 @@ func TestVMRootfsExportRootNeverAdoptsUnrecordedDirectory(t *testing.T) {
 			require.NoError(t, unix.Lstat(path, &after), "a later receiver must not guess missing directory identity")
 			assert.Equal(t, before.Ino, after.Ino)
 			assert.Equal(t, before.Dev, after.Dev)
+			if interrupted {
+				assert.FileExists(t, path+".copy")
+			}
 			names, err := os.ReadDir(path)
 			require.NoError(t, err)
 			assert.Empty(t, names, "no output may be published in an unadopted directory")
+		})
+	}
+}
+
+func TestVMRootfsExportRootPreservesUnreservedStagingName(t *testing.T) {
+	dirs, _ := newVMRootfsExportJournalFixture(t)
+	progress := rootfsExportTestProgress("Running", "prepared")
+	entry, err := lockVMRootfsExportStoreEntry(t.Context(), dirs, progress.ImageID)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, entry.close(context.Background())) })
+	require.NoError(t, entry.openDataParents(t.Context(), true))
+	stage := progress.ImageID + vmRootfsExportStagingSuffix
+	require.NoError(t, unix.Mkdirat(entry.uidDirectory, stage, 0700))
+	var before unix.Stat_t
+	require.NoError(t, unix.Fstatat(entry.uidDirectory, stage, &before, unix.AT_SYMLINK_NOFOLLOW))
+	require.NoError(t, entry.close(t.Context()))
+
+	_, err = prepareVMRootfsExportOutput(t.Context(), dirs, progress)
+	require.Error(t, err)
+	result, err := exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
+		VMRootfsExportReleaseRequest{ImageID: progress.ImageID})
+	require.Error(t, err)
+	assert.False(t, result.Released)
+	base := filepath.Join(dirs.policy.rootPath, "var/lib/mvmctl/vm-rootfs-export-data/1000")
+	var after unix.Stat_t
+	require.NoError(t, unix.Lstat(filepath.Join(base, stage), &after))
+	assert.Equal(t, before.Ino, after.Ino)
+	for _, name := range []string{progress.ImageID, progress.ImageID + ".copy"} {
+		_, err := os.Lstat(filepath.Join(base, name))
+		assert.ErrorIs(t, err, os.ErrNotExist, name)
+	}
+}
+
+func TestVMRootfsExportRootReleasesInterruptedStagedAllocation(t *testing.T) {
+	tests := map[string]struct {
+		receipt     bool
+		rename      bool
+		unexpected  bool
+		replacement bool
+	}{
+		"before_directory_receipt": {},
+		"before_final_rename":      {receipt: true},
+		"after_final_rename":       {receipt: true, rename: true},
+		"unexpected_staged_leaf":   {unexpected: true},
+		"replaced_staged_inode":    {receipt: true, replacement: true},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			dirs, journal := newVMRootfsExportJournalFixture(t)
+			progress := rootfsExportTestProgress("Running", "prepared")
+			entry, err := lockVMRootfsExportStoreEntry(t.Context(), dirs, progress.ImageID)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, entry.close(context.Background())) })
+			require.NoError(t, entry.openDataParents(t.Context(), true))
+			root, err := exportNode(entry.dataRoot)
+			require.NoError(t, err)
+			uid, err := exportNode(entry.uidDirectory)
+			require.NoError(t, err)
+			entry.record = &vmRootfsExportCopyRecord{
+				Schema: 1, Source: progress, Phase: "staging", DataRoot: root, UIDDirectory: uid,
+			}
+			require.NoError(t, entry.writeRecord(t.Context()))
+			require.NoError(t, entry.createPresenceMarker(t.Context()))
+
+			base := filepath.Join(dirs.policy.rootPath, "var/lib/mvmctl/vm-rootfs-export-data/1000")
+			final := filepath.Join(base, progress.ImageID)
+			stage := final + vmRootfsExportStagingSuffix
+			require.NoError(t, os.Mkdir(stage, 0700))
+			require.NoError(t, unix.Fsync(entry.uidDirectory))
+			var staged unix.Stat_t
+			require.NoError(t, unix.Lstat(stage, &staged))
+			if test.receipt {
+				entry.record.Directory = vmRootfsExportNode{Device: uint64(staged.Dev), Inode: staged.Ino}
+				require.NoError(t, entry.writeRecord(t.Context()))
+			}
+			if test.rename {
+				require.NoError(t, os.Rename(stage, final))
+			}
+			if test.replacement {
+				require.NoError(t, os.Rename(stage, stage+".original"))
+				require.NoError(t, os.Mkdir(stage, 0700))
+				require.NoError(t, unix.Lstat(stage, &staged))
+			}
+			if test.unexpected {
+				require.NoError(t, os.WriteFile(filepath.Join(stage, "disk.raw"), []byte("unexplained"), 0600))
+			}
+			require.NoError(t, unix.Fsync(entry.uidDirectory))
+			require.NoError(t, entry.close(t.Context()))
+
+			server := exportFixtureServer(dirs)
+			request := VMRootfsExportReleaseRequest{ImageID: progress.ImageID}
+			result, err := server.Release(t.Context(), 1000, 1000, request)
+			if test.unexpected || test.replacement {
+				require.Error(t, err)
+				var after unix.Stat_t
+				require.NoError(t, unix.Lstat(stage, &after))
+				assert.Equal(t, staged.Ino, after.Ino)
+				if test.unexpected {
+					got, err := os.ReadFile(filepath.Join(stage, "disk.raw"))
+					require.NoError(t, err)
+					assert.Equal(t, "unexplained", string(got))
+				}
+				assert.FileExists(t, final+".copy")
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, result.Found)
+			assert.True(t, result.Released)
+			assert.False(t, result.SourceRecoveryPending)
+			for _, path := range []string{final, stage, final + ".copy"} {
+				_, err := os.Lstat(path)
+				assert.ErrorIs(t, err, os.ErrNotExist, path)
+			}
+			intent, err := journal.read(t.Context())
+			require.NoError(t, err)
+			assert.Nil(t, intent, "allocation recovery must not start source recovery")
+			replay, err := server.Release(t.Context(), 1000, 1000, request)
+			require.NoError(t, err)
+			assert.Equal(t, result, replay)
 		})
 	}
 }

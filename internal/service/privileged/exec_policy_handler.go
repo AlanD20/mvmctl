@@ -93,15 +93,16 @@ func handleListExecPolicies(
 	const action = jailer.VMExecPolicyListAction
 	deadline := boundedReadDeadline(ctx, deps.now(), requestHeaderReadTimeout)
 	reader := newRequestReader(ctx, int(endpoint.Fd()), deadline, deps)
-	if _, err := privilegedwire.DecodeRequest[jailer.VMExecPolicyListRequest](ctx, reader, action, 0); err != nil {
+	request, err := privilegedwire.DecodeRequest[jailer.VMExecPolicyListRequest](ctx, reader, action, 0)
+	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	policies, err := firewall.ListVMExecPolicies(ctx, caller.uid)
+	page, err := firewall.ListVMExecPolicies(ctx, caller.uid, request.Body)
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	return deliverOperationSuccess(ctx, endpoint, action, jailer.VMExecPolicyListResult{Policies: policies}, deps)
+	return deliverOperationSuccess(ctx, endpoint, action, page, deps)
 }

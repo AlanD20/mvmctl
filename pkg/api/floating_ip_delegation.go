@@ -42,13 +42,20 @@ func (op *Operation) FloatingIPDelegationGrant(
 		return nil, err
 	}
 	input.Network, input.Resource, input.VM = resource.NetworkID, resource.ID, target.ID
-	return op.FloatingIPDelegationEnsure(ctx, inputs.FloatingIPDelegationEnsureInput{
-		FloatingIPDelegationGrantInput: input, ID: strings.ReplaceAll(crypto.UUIDV4(), "-", "")})
+	return op.ensureFloatingIPDelegation(ctx, inputs.FloatingIPDelegationEnsureInput{
+		FloatingIPDelegationGrantInput: input, ID: strings.ReplaceAll(crypto.UUIDV4(), "-", ""),
+	}, true)
 }
 
 // FloatingIPDelegationEnsure uses a persisted exact creation identity for crash-safe immutable-intent retries.
 func (op *Operation) FloatingIPDelegationEnsure(
 	ctx context.Context, input inputs.FloatingIPDelegationEnsureInput,
+) (*model.FloatingIPDelegationItem, error) {
+	return op.ensureFloatingIPDelegation(ctx, input, false)
+}
+
+func (op *Operation) ensureFloatingIPDelegation(
+	ctx context.Context, input inputs.FloatingIPDelegationEnsureInput, reuseMatching bool,
 ) (*model.FloatingIPDelegationItem, error) {
 	if err := input.Validate(); err != nil {
 		return nil, err
@@ -75,13 +82,12 @@ func (op *Operation) FloatingIPDelegationEnsure(
 		return nil, err
 	}
 	result, err := op.floatingIPAuthority.GrantFloatingIPDelegation(ctx, input.ID, input.Network, input.Resource,
-		input.VM, input.Method, duration, input.Expected)
-	if err != nil {
-		return nil, err
+		input.VM, input.Method, duration, input.Expected, reuseMatching)
+	if result != nil {
+		op.AuditLog.LogOperation("floating_ip.delegation.grant", map[string]any{
+			"id": result.ID, "resource_id": result.ResourceID, "vm_id": result.VMID, "method": result.Method}, "")
 	}
-	op.AuditLog.LogOperation("floating_ip.delegation.grant", map[string]any{
-		"id": result.ID, "resource_id": result.ResourceID, "vm_id": result.VMID, "method": result.Method}, "")
-	return result, nil
+	return result, err
 }
 
 func (op *Operation) FloatingIPDelegationList(
@@ -100,11 +106,11 @@ func (op *Operation) FloatingIPDelegationGet(
 	if err := input.Validate(); err != nil {
 		return nil, err
 	}
-	network, err := (inputs.FloatingIPNetworkInput{Network: input.Network}).Resolve(ctx, op.Repos.Network)
+	networkID, err := op.floatingIPInputNetworkID(ctx, input.Network, input.ExactNetworkID)
 	if err != nil {
 		return nil, err
 	}
-	return op.Services.Network.GetFloatingIPDelegation(ctx, network.ID, input.ID)
+	return op.Services.Network.GetFloatingIPDelegation(ctx, networkID, input.ID)
 }
 
 func (op *Operation) FloatingIPDelegationRevoke(

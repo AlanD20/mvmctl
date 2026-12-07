@@ -38,10 +38,7 @@ type EnvSpec struct {
 	Steps     map[string]map[string]model.ResourceMap `yaml:",inline"`
 }
 
-// stripRefPrefix strips the "@" sigil from a single value. In v2 format,
-// all cross-resource references use "@type:name" (e.g. "@network:default").
-// This normalizes them to "type:name" for internal use. Dependencies and
-// removals keep the full "type:name" format.
+// stripRefPrefix converts declared graph step names from "@type:name" to "type:name".
 func stripRefPrefix(v any) any {
 	switch val := v.(type) {
 	case string:
@@ -57,9 +54,7 @@ func stripRefPrefix(v any) any {
 	return v
 }
 
-// stripSpecRefs applies stripRefPrefix to every value in a ResourceMap.
-// This is called on each entry in resolveSpecV1 so factories never see the
-// "@" sigil — they work with bare "type:name" references throughout.
+// stripSpecRefs normalizes only the graph fields. Resource selectors and command text retain their original syntax.
 func stripSpecRefs(spec model.ResourceMap) {
 	for _, k := range []string{"depends_on", "removes"} {
 		if v, ok := spec[k]; ok {
@@ -152,10 +147,6 @@ func resolveSpecV1(spec EnvSpec, op api.API) ([]workflow.Step, error) {
 			if name == "" {
 				return nil, fmt.Errorf("env spec %q entry has empty name key", resourceKey)
 			}
-			// Strip the "@" sigil prefix from all string values in the entry.
-			// In v2 format, cross-resource references use "@type:name" (e.g.
-			// "@network:default", "@key:main-key"). Internally the system
-			// uses "type:name" without the sigil.
 			stripSpecRefs(entry)
 			step, err := factory.FromSpec(factory.StepType, name, entry, op)
 			if err != nil {

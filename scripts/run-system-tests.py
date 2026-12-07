@@ -57,6 +57,7 @@ import xml.etree.ElementTree as ET
 import qualification_vm
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable
 
@@ -87,6 +88,7 @@ if os.environ.get("MVM_ASSET_MIRROR"):
     ASSET_MIRROR_HOST = os.environ["MVM_ASSET_MIRROR"]
 MVM_BINARY = os.environ.get("MVM_BINARY", "/usr/local/bin/mvm")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+_RUNNER_INTENT_ROOT = _REPO_ROOT / ".tmp"
 MVM_CANDIDATE_CONFIGURED = Path(
     os.environ.get("MVM_CANDIDATE_BINARY", _REPO_ROOT / "dist" / "mvm")
 ).expanduser()
@@ -127,7 +129,9 @@ class ImportedRunnerKernelBinding:
     build_id: str = ""
 
 
-def _runner_binding_json(stdout: str, *, expected_data: type = dict) -> Any:
+def _runner_binding_json(
+    stdout: str, *, expected_data: type = dict, require_envelope: bool = False,
+) -> Any:
     """Decode bounded binding evidence, refusing ambiguous JSON and envelopes."""
 
     def unique_fields(pairs):
@@ -140,6 +144,8 @@ def _runner_binding_json(stdout: str, *, expected_data: type = dict) -> Any:
             result[key] = value
         return result
 
+    if not isinstance(stdout, str):
+        raise RuntimeError("runner binding JSON was not captured as text")
     if len(stdout.encode()) > MAX_RUNNER_BINDING_JSON_BYTES:
         raise RuntimeError("runner binding JSON exceeds size limit")
     try:
@@ -149,7 +155,7 @@ def _runner_binding_json(stdout: str, *, expected_data: type = dict) -> Any:
     if not isinstance(info, dict):
         raise RuntimeError("runner binding JSON must be an object")
     fields = {"schema_version", "status", "data", "error"}
-    if fields.intersection(info):
+    if require_envelope or fields.intersection(info):
         if set(info) != fields:
             raise RuntimeError(
                 "runner binding JSON has incomplete or unknown envelope fields"
@@ -1009,12 +1015,16 @@ _PYTEST_KILL_GRACE = 10
 
 
 class _PytestTimeout(subprocess.TimeoutExpired):
-    """A local pytest deadline always retains the host for reconciliation."""
+    """An interrupted local run retains the host for reconciliation."""
 
-    def __init__(self, cmd, timeout, result, shutdown):
+    def __init__(self, cmd, timeout, result, shutdown, *, interruption=None, group_stopped=False, reason=None):
         super().__init__(cmd, timeout, output=result.stdout, stderr=result.stderr)
+        self.result = result
         self.returncode = result.returncode
         self.shutdown = shutdown
+        self.interruption = interruption
+        self.group_stopped = group_stopped
+        self.reason = reason
         self.report_errors = []
 
     def __str__(self):
@@ -1029,7 +1039,10 @@ class _PytestTimeout(subprocess.TimeoutExpired):
             remaining = BUILDER_PULL_OUTPUT_LIMIT - len(marker)
             head = remaining // 2
             output = output[:head] + marker + output[-(remaining - head):]
-        return (f"{super().__str__()}\n{output}\n"
+        reason = self.reason or super().__str__()
+        if self.interruption is not None:
+            reason = f"Host-direct pytest interrupted by {self.interruption.name}"
+        return (f"{reason}\n{output}\n"
                 f"pytest caller rc: {self.returncode}; shutdown: {'; '.join(self.shutdown)}\n"
                 "Host retained for reconciliation; ordinary group shutdown does not prove privileged quiescence."
                 + ("\n" + "; ".join(self.report_errors) if self.report_errors else ""))
@@ -1064,6 +1077,8 @@ def _pytest_group_members(identity, deadline):
             continue
         if int(fields[3]) != pid or int(fields[19]) < started:
             raise RuntimeError(f"pytest group identity mismatch at PID {entry.name}")
+        if fields[0] in ("Z", "X"):
+            continue
         members.append((int(entry.name), int(fields[19]), fields[0]))
         if len(members) >= 64:
             raise RuntimeError(f"pytest group membership exceeds observation bound: {members}")
@@ -1095,14 +1110,11 @@ def _stop_timed_out_pytest(process, identity, startup_error):
             if sig == signal.SIGINT:
                 time.sleep(_PYTEST_INTERRUPT_GRACE)
     deadline = time.monotonic() + _PYTEST_KILL_GRACE
-    try:
-        process.wait(timeout=max(0, deadline - time.monotonic()))
-        shutdown.append(f"caller reaped: {process.returncode}")
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        shutdown.append(f"containment uncertain: bounded caller reap failed: {exc}")
+    group_stopped = False
     if identity is not None:
         members = None
         try:
+            # Keep the group number anchored until there are no live members.
             members = _pytest_group_members(identity, deadline)
             while members and time.monotonic() < deadline:
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
@@ -1110,10 +1122,30 @@ def _stop_timed_out_pytest(process, identity, startup_error):
             if members:
                 shutdown.append(f"containment uncertain: remaining group members: {members}")
             else:
-                shutdown.append("ordinary group observed absent")
+                shutdown.append("no live ordinary group members observed")
+                group_stopped = True
         except (OSError, ValueError, IndexError, RuntimeError) as exc:
             shutdown.append(f"containment uncertain: group observation unavailable: {exc}; last members: {members}")
-    return shutdown
+    try:
+        process.wait(timeout=max(0, deadline - time.monotonic()))
+        shutdown.append(f"caller reaped: {process.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        shutdown.append(f"containment uncertain: bounded caller reap failed: {exc}")
+        group_stopped = False
+    return shutdown, group_stopped
+
+
+def _wait_unreaped_pytest(process, timeout, cancelled):
+    deadline = time.monotonic() + timeout
+    while not cancelled():
+        completed = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if completed is not None:
+            return not cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+    return False
 
 
 def _run_pytest(
@@ -1136,40 +1168,76 @@ def _run_pytest(
     env.setdefault("MVM_ASSET_MIRROR", ASSET_MIRROR_HOST)
     if extra_env:
         env.update(extra_env)
-    # Files permit bounded snapshots even if a detached descendant keeps an fd.
-    with tempfile.TemporaryFile(mode="w+") as stdout, tempfile.TemporaryFile(mode="w+") as stderr:
-        process = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=True, env=env, start_new_session=True)
-        identity = startup_error = None
-        try:
-            identity = _pytest_process_identity(process.pid)
-        except (OSError, ValueError, IndexError, RuntimeError) as exc:
-            startup_error = exc
-        shutdown = None
-        try:
-            process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            shutdown = _stop_timed_out_pytest(process, identity, startup_error)
-        captured = []
-        for stream in (stdout, stderr):
+    interruption = None
+
+    def cancel(signum, _frame):
+        nonlocal interruption
+        if interruption is None:
+            interruption = signal.Signals(signum)
+
+    previous = {}
+    try:
+        # Tier 3 runs on the orchestrator main thread. Latch cancellation from
+        # before launch through reaping so a second signal cannot interrupt cleanup.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, cancel)
+        if interruption is not None:
+            result = subprocess.CompletedProcess(cmd, None, "", "")
+            raise _PytestTimeout(cmd, timeout, result, [], interruption=interruption, group_stopped=True)
+
+        # Files permit bounded snapshots even if a detached descendant keeps an fd.
+        with tempfile.TemporaryFile(mode="w+") as stdout, tempfile.TemporaryFile(mode="w+") as stderr:
+            process = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=True, env=env, start_new_session=True)
+            identity = startup_error = None
             try:
-                size = os.fstat(stream.fileno()).st_size
-                if shutdown is not None and size > 2 * BUILDER_PULL_OUTPUT_LIMIT:
-                    raw = (os.pread(stream.fileno(), BUILDER_PULL_OUTPUT_LIMIT, 0)
-                           + b"\n... local pytest timeout output truncated ...\n"
-                           + os.pread(stream.fileno(), BUILDER_PULL_OUTPUT_LIMIT, size - BUILDER_PULL_OUTPUT_LIMIT))
-                else:
-                    raw = os.pread(stream.fileno(), size, 0)
-            except OSError as exc:
-                if shutdown is None:
-                    raise
-                shutdown.append(f"timeout output snapshot failed: {exc}")
-                raw = b""
-            captured.append(raw.decode(stream.encoding, errors="replace" if shutdown is not None else stream.errors)
-                            .replace("\r\n", "\n").replace("\r", "\n"))
-        result = subprocess.CompletedProcess(cmd, process.returncode, *captured)
-    if shutdown is not None:
-        raise _PytestTimeout(cmd, timeout, result, shutdown)
-    return result
+                identity = _pytest_process_identity(process.pid)
+            except (OSError, ValueError, IndexError, RuntimeError) as exc:
+                startup_error = exc
+            shutdown, group_stopped, reason = None, False, None
+            try:
+                finished = _wait_unreaped_pytest(process, timeout, lambda: interruption is not None)
+                if finished:
+                    if identity is None:
+                        raise RuntimeError(f"startup identity unavailable: {startup_error}")
+                    finished = not _pytest_group_members(identity, time.monotonic() + _PYTEST_KILL_GRACE)
+                    if not finished:
+                        reason = "Host-direct pytest exited with live ordinary group members"
+            except (OSError, ValueError, IndexError, RuntimeError) as exc:
+                finished = False
+                reason = f"Host-direct pytest supervision failed: {exc}"
+            if finished and interruption is None:
+                process.wait()
+                group_stopped = True
+            else:
+                shutdown, group_stopped = _stop_timed_out_pytest(process, identity, startup_error)
+            captured = []
+            for stream in (stdout, stderr):
+                try:
+                    size = os.fstat(stream.fileno()).st_size
+                    if (shutdown is not None or interruption is not None) and size > 2 * BUILDER_PULL_OUTPUT_LIMIT:
+                        raw = (os.pread(stream.fileno(), BUILDER_PULL_OUTPUT_LIMIT, 0)
+                               + b"\n... local pytest timeout output truncated ...\n"
+                               + os.pread(stream.fileno(), BUILDER_PULL_OUTPUT_LIMIT, size - BUILDER_PULL_OUTPUT_LIMIT))
+                    else:
+                        raw = os.pread(stream.fileno(), size, 0)
+                except OSError as exc:
+                    if shutdown is None:
+                        raise
+                    shutdown.append(f"timeout output snapshot failed: {exc}")
+                    raw = b""
+                captured.append(raw.decode(stream.encoding, errors="replace")
+                                .replace("\r\n", "\n").replace("\r", "\n"))
+            result = subprocess.CompletedProcess(cmd, process.returncode, *captured)
+        if shutdown is not None or interruption is not None:
+            if shutdown is None:
+                shutdown = ["no live ordinary group members observed before normal reap"]
+            raise _PytestTimeout(
+                cmd, timeout, result, shutdown, interruption=interruption, group_stopped=group_stopped, reason=reason,
+            )
+        return result
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 # ============================================================================
@@ -1720,10 +1788,161 @@ def _ensure_builder_key() -> None:
         )
 
 
+_RUNNER_OWNER_LABEL = "mvmctl-qa-runner"
+
+
+class _RunnerCreationFailed(RuntimeError):
+    """The create deadline or failure remains a failed domain after owned cleanup."""
+
+
+class _RunnerReconciliationRequired(RuntimeError):
+    """The host cannot safely run further domains with unresolved runner creation."""
+
+
+def _runner_vm_id(row: Any, name: str) -> str:
+    vm_id = row.get("id") if isinstance(row, dict) and row.get("name") == name else None
+    if not isinstance(vm_id, str) or re.fullmatch(r"[0-9a-f]{32}", vm_id) is None:
+        raise RuntimeError(f"invalid native VM identity for runner {name}")
+    return vm_id
+
+
+@dataclass
+class _DisposableRunner:
+    name: str
+    task: Path
+    token: str
+    vm_id: str | None = None
+
+    def retain(self, file: str, record: dict[str, Any]) -> None:
+        _write_durable_private_file(self.task, file, (json.dumps(record, sort_keys=True) + "\n").encode())
+
+    def require_owner(self) -> str:
+        vm_id = self.vm_id
+        if vm_id is None:
+            raise RuntimeError(f"runner {self.name} has no observed VM identity")
+        # This command reads the committed label through the controller's owner-scoped authority.
+        result = mvm("vm", "labels", "inspect", vm_id, "--json", timeout=15)
+        labels = _runner_binding_json(result.stdout, require_envelope=True)
+        if (labels.get("vm_id") != vm_id or not isinstance(labels.get("labels"), dict)
+                or labels["labels"].get(_RUNNER_OWNER_LABEL) != self.token):
+            raise RuntimeError(f"outer controller could not verify runner ownership for {vm_id}")
+        return vm_id
+
+    def unresolved(self, reason: Exception) -> _RunnerReconciliationRequired:
+        detail = f"{reason}\nRunner {self.name} requires reconciliation. Intent retained at {self.task}."
+        try:
+            self.retain("reconciliation.json", {
+                "observed_vm_id": self.vm_id,
+                "reason": str(reason)[-2 * BUILDER_PULL_OUTPUT_LIMIT:],
+            })
+        except OSError as exc:
+            detail += f"\nCould not write reconciliation note: {exc}"
+        return _RunnerReconciliationRequired(detail)
+
+    def destroy(self, *, record_identity: bool = False) -> None:
+        vm_id = self.require_owner()
+        if record_identity:
+            self.retain("identity.json", dict(vm_id=vm_id))
+        destroy_vm(vm_id, self.name)
+        shutil.rmtree(self.task)
+
+
+def destroy_vm(vm_id: str, name: str) -> None:
+    if re.fullmatch(r"[0-9a-f]{32}", vm_id) is None:
+        raise RuntimeError(f"invalid exact VM ID for runner {name}")
+    result = mvm("vm", "rm", vm_id, "--exact-id", "--force", "--json", timeout=60, check=True)
+    data = _runner_binding_json(result.stdout, require_envelope=True)
+    items = data.get("items")
+    reply = items[0] if isinstance(items, list) and len(items) == 1 else None
+    row = reply.get("result") if isinstance(reply, dict) and "error" in reply and reply["error"] is None else None
+    if (not isinstance(row, dict) or row.get("status") != "success" or row.get("code") != "vm.removed"
+            or _runner_vm_id(row.get("item"), name) != vm_id):
+        raise RuntimeError(f"outer controller did not acknowledge removal of runner {vm_id}")
+
+
+def _create_disposable_runner(name: str, *args: str, timeout: int) -> _DisposableRunner:
+    """Record intent, then use native identity and owner proof to reconcile creation."""
+    token = uuid.uuid4().hex
+    cmd = ("vm", "create", name, *args, "--label", f"{_RUNNER_OWNER_LABEL}={token}", "--json")
+    root = _RUNNER_INTENT_ROOT
+    parent_fd = _open_directory_without_symlinks(root.parent)
+    try:
+        try:
+            os.mkdir(root.name, mode=0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+    root_fd = _open_directory_without_symlinks(root)
+    try:
+        runner = _DisposableRunner(name, Path(tempfile.mkdtemp(prefix="mvm-runner-intent-", dir=root)), token)
+        os.fsync(root_fd)
+    finally:
+        os.close(root_fd)
+    runner.retain("intent.json", dict(
+        schema_version=1, name=name, label={_RUNNER_OWNER_LABEL: token}, owner_uid=os.geteuid(),
+        owner_gid=os.getegid(), boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        controller=shlex.split(MVM_BINARY), args=cmd, timeout_seconds=timeout, workdir=os.getcwd(),
+        state_overrides={key: os.environ[key] for key in ("MVM_CACHE_DIR", "MVM_CONFIG_DIR") if key in os.environ},
+    ))
+    try:
+        result = mvm(*cmd, check=False, timeout=timeout)
+    except _MvmCommandTimeout as exc:
+        # A reaped caller can still leave privileged effects. Never infer absence from the caller alone.
+        _reconcile_runner_creation(runner, exc, exc.stdout, caller_reaped=exc.returncode is not None)
+        raise _RunnerCreationFailed(f"{exc}\nRemoved the owned runner {runner.vm_id} after the deadline.") from exc
+    except Exception as exc:
+        raise runner.unresolved(exc) from exc
+
+    try:
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"runner create failed (rc={result.returncode})\n"
+                f"{_bounded_builder_pull_output(result)}"
+            )
+        runner.vm_id = _runner_created_vm_id(result.stdout, name)
+        runner.retain("identity.json", dict(vm_id=runner.vm_id))
+    except Exception as exc:
+        _reconcile_runner_creation(runner, exc, result.stdout, caller_reaped=True)
+        raise _RunnerCreationFailed(f"{exc}\nRemoved the owned runner {runner.vm_id} after failed creation.") from exc
+    return runner
+
+
+def _runner_created_vm_id(stdout: str, name: str) -> str:
+    rows = _runner_binding_json(stdout, expected_data=list, require_envelope=True)
+    if len(rows) != 1:
+        raise RuntimeError(f"runner create did not report one VM for {name}")
+    return _runner_vm_id(rows[0], name)
+
+
+def _reconcile_runner_creation(
+    runner: _DisposableRunner, primary: Exception, stdout: str, *, caller_reaped: bool,
+) -> None:
+    try:
+        if runner.vm_id is None:
+            try:
+                runner.vm_id = _runner_created_vm_id(stdout, runner.name)
+            except RuntimeError:
+                pass
+        if not caller_reaped:
+            raise RuntimeError("outer create caller did not exit")
+        if runner.vm_id is None:
+            inventory = mvm("vm", "ls", "--json", timeout=15)
+            rows = _parse_release_host_vm_list(inventory.stdout)
+            matches = [row for row in rows if row["name"] == runner.name]
+            if len(matches) != 1:
+                raise RuntimeError(f"outer inventory did not report one exact runner named {runner.name}")
+            runner.vm_id = _runner_vm_id(matches[0], runner.name)
+        runner.destroy(record_identity=True)
+    except Exception as exc:
+        raise runner.unresolved(RuntimeError(f"{primary}\nCreation reconciliation failed: {exc}")) from primary
+
+
 def provision_t1(
     vm_name: str,
     mvm_version: str,
-    on_created: Callable[[], None],
+    on_created: Callable[[_DisposableRunner], None],
     *,
     disk_size: str = "9G",
     binding: ImportedRunnerKernelBinding | None = None,
@@ -1739,9 +1958,7 @@ def provision_t1(
     log(
         f"  Creating T1 VM '{vm_name}' (from {BASE_IMAGE_NAME}:{mvm_version} + volume)..."
     )
-    mvm(
-        "vm",
-        "create",
+    runner = _create_disposable_runner(
         vm_name,
         "--image",
         _runner_image_key(mvm_version, binding),
@@ -1764,7 +1981,7 @@ def provision_t1(
         SHARED_VOLUME_NAME,
         timeout=1800,
     )
-    on_created()
+    on_created(runner)
     if binding is not None:
         _require_runner_base_receipt(vm_name, mvm_version, binding)
     _install_system_binary_in_runner(vm_name)
@@ -1823,7 +2040,7 @@ def _ensure_official_kernel_on_host(vm_name: str) -> None:
 def provision_t2(
     vm_name: str,
     mvm_version: str,
-    on_created: Callable[[], None],
+    on_created: Callable[[_DisposableRunner], None],
     *,
     binding: ImportedRunnerKernelBinding | None = None,
 ) -> None:
@@ -1838,9 +2055,7 @@ def provision_t2(
     log(
         f"  Creating T2 VM '{vm_name}' (from {BASE_IMAGE_NAME}:{mvm_version} + shared volume)..."
     )
-    mvm(
-        "vm",
-        "create",
+    runner = _create_disposable_runner(
         vm_name,
         "--image",
         _runner_image_key(mvm_version, binding),
@@ -1863,7 +2078,7 @@ def provision_t2(
         SHARED_VOLUME_NAME,
         timeout=1800,
     )
-    on_created()
+    on_created(runner)
     if binding is not None:
         _require_runner_base_receipt(vm_name, mvm_version, binding)
     _install_system_binary_in_runner(vm_name)
@@ -1962,26 +2177,22 @@ def provision_t2(
         _register_imported_runner_kernel(vm_name, binding)
 
 
-def destroy_vm(vm_name: str, *, check: bool = True) -> None:
-    """Destroy a runner VM."""
-    mvm("vm", "rm", vm_name, "--force", timeout=60, check=check)
-
-
 def _record_runner_destruction(
     result: dict[str, Any],
-    vm_name: str,
+    runner: _DisposableRunner,
     evidence: DomainEvidence | None = None,
 ) -> None:
     """Make mandatory runner destruction part of the domain result."""
     try:
-        destroy_vm(vm_name)
+        runner.destroy()
         if evidence is not None:
             evidence.runner_cleanup = True
     except Exception as exc:
         if evidence is not None:
             evidence.runner_cleanup = False
         result["passed"] = False
-        cleanup_failure = f"runner VM destruction failed for {vm_name}: {exc}"
+        result["requires_reconciliation"] = True
+        cleanup_failure = f"runner VM destruction failed: {runner.unresolved(exc)}"
         primary_output = result["output"].rstrip()
         result["output"] = (
             f"{primary_output}\n{cleanup_failure}"
@@ -1990,12 +2201,25 @@ def _record_runner_destruction(
         )
 
 
-def _destroy_prepared_vm(vm_name: str, primary: BaseException | None) -> None:
+def _destroy_prepared_vm(runner: _DisposableRunner, primary: BaseException | None) -> None:
     """Retain smoke failure output if destruction of its owned runner also fails."""
     result = {"passed": True, "output": str(primary) if primary is not None else ""}
-    _record_runner_destruction(result, vm_name)
+    _record_runner_destruction(result, runner)
     if not result["passed"]:
         raise RuntimeError(result["output"]) from primary
+
+
+def _finish_remote_domain(
+    result: dict[str, Any], runner: _DisposableRunner | None, evidence: DomainEvidence | None,
+) -> None:
+    if runner is not None:
+        _record_runner_destruction(result, runner, evidence)
+    if evidence is not None:
+        try:
+            evidence.close(result)
+        except Exception as exc:
+            result["passed"] = False
+            result["output"] += f"\nCould not retain domain result: {exc}"
 
 
 def _bounded_builder_pull_output(
@@ -2189,6 +2413,9 @@ def _build_base_image(
     as a custom image, then destroys the builder VM.
     Returns the image version tag used.
     """
+    memory_mib = os.environ.get("MVM_QA_BUILDER_MEMORY_MIB", "3072")
+    if not re.fullmatch(r"[1-9][0-9]*", memory_mib):
+        raise ValueError("MVM_QA_BUILDER_MEMORY_MIB must be a positive integer in MiB")
     img_tag = mvm_version
     image_key = _runner_image_key(img_tag, binding)
     if binding is not None:
@@ -2203,16 +2430,14 @@ def _build_base_image(
             log(f"  Base image '{image_key}' already exists, skipping")
             return img_tag
 
-    log(f"  Creating builder VM '{BASE_VM_NAME}'...")
+    log(f"  Creating builder VM '{BASE_VM_NAME}' with {memory_mib} MiB RAM...")
     kernel_args = []
     if binding is not None:
         _validate_imported_runner_kernel(binding)
         kernel_args = ["--kernel", binding.id]
-    mvm(
-        "vm",
-        "create",
-        "--writeback",
+    builder = _create_disposable_runner(
         BASE_VM_NAME,
+        "--writeback",
         "--image",
         "ubuntu-minimal:noble",
         *kernel_args,
@@ -2221,7 +2446,7 @@ def _build_base_image(
         "--vcpu",
         "4",
         "--mem",
-        "3G",
+        memory_mib,
         "--disk-size",
         BASE_VM_DISK,
         "--nested-virt",
@@ -2254,7 +2479,8 @@ def _build_base_image(
                 f"expected candidate and system sizes {[expected, expected]}, "
                 f"got {installed_sizes}"
             )
-        mvm("cp", "tests/system", f"{BASE_VM_NAME}:/tests/", timeout=60)
+        # Keep pytest's conftest import identical to tests.system.conftest imports.
+        mvm("cp", "tests/system", "tests/__init__.py", f"{BASE_VM_NAME}:/tests/", timeout=60)
 
         log(f"  Installing test dependencies in '{BASE_VM_NAME}'...")
         mvm(
@@ -2275,6 +2501,7 @@ def _build_base_image(
             "libguestfs-tools supermin qemu-system-x86 file e2fsprogs "
             "linux-image-generic && "
             "sudo apt-get clean",
+            capture=False,
             timeout=1800,
         )
         # Ubuntu packages kernels as 0600; unprivileged supermin must read them.
@@ -2413,7 +2640,7 @@ test "$count" -gt 0
         )
         log(f"  Base image '{image_key}' built successfully")
     finally:
-        destroy_vm(BASE_VM_NAME)
+        _destroy_prepared_vm(builder, sys.exc_info()[1])
 
     return img_tag
 
@@ -2421,6 +2648,113 @@ test "$count" -gt 0
 # ============================================================================
 # Test Execution per Domain
 # ============================================================================
+
+_WORKER_STALL_DOMAIN = "floating_ip_worker_fault"
+_WORKER_STALL_TOOL = "scripts/qualification/worker_observer_fixture.py"
+_WORKER_STALL_SOURCE = "tests/system/network/floating_ip_worker_fault.py"
+
+
+@dataclass(frozen=True)
+class _RunnerWorkerObserver:
+    vm_id: str
+    runner_name: str
+    boot_id: str
+    uid: int
+    gid: int
+    source_sha: str
+    tool_sha: str
+
+    @property
+    def stage(self) -> str:
+        return f"{RUNNER_SYSTEM_CANDIDATE_DIR}/worker-stall-admin-{self.boot_id}"
+
+    @property
+    def tool(self) -> str:
+        return self.stage + "/worker_observer_fixture.py"
+
+    def run(self, command: str) -> subprocess.CompletedProcess[str]:
+        checks = (
+            f'test "$(/usr/bin/hostname)" = {shlex.quote(self.runner_name)} && '
+            f'test "$(/usr/bin/cat /proc/sys/kernel/random/boot_id)" = {shlex.quote(self.boot_id)}'
+        )
+        return mvm("exec", self.vm_id, "--user", "root", "--timeout", "10", "--",
+                   f"{checks} && {command}", timeout=60)
+
+    def apply(self, action: str) -> None:
+        tool = shlex.quote(self.tool)
+        stage = shlex.quote(self.stage)
+        expected = shlex.quote(self.tool_sha + "  " + self.tool)
+        # Check the upload before executing it as root. The private root
+        # directory prevents operator substitution between digest and execution.
+        checks = (
+            f'test ! -L {stage} && test "$(/usr/bin/stat -c %u:%g:%a {stage})" = 0:0:700 && '
+            f'test -f {tool} && test ! -L {tool} && '
+            f'test "$(/usr/bin/sha256sum -- {tool})" = {expected}'
+        )
+        source = ["--source", "/" + _WORKER_STALL_SOURCE] if action == "install" else []
+        command = shlex.join([
+            "/usr/bin/python3", "-I", self.tool, action,
+            "--disposable-runner", self.runner_name, "--boot-id", self.boot_id,
+            "--operator-user", "runner", "--operator-uid", str(self.uid),
+            "--operator-gid", str(self.gid), "--operator-home", "/home/runner",
+            "--source-sha256", self.source_sha, "--tool-sha256", self.tool_sha,
+            *source,
+        ])
+        self.run(f"{checks} && {command}")
+
+
+def _prepare_runner_worker_observer(
+    runner: _DisposableRunner, evidence: DomainEvidence | None,
+) -> _RunnerWorkerObserver:
+    """Stage reviewed QA code inside the exact owned runner, with its current boot pinned."""
+    if re.fullmatch(r"t2-floating-ip-worker-fault-[0-9a-f]{8}", runner.name) is None:
+        raise RuntimeError("worker-stall observer requires the named disposable Tier 2 runner")
+    vm_id = runner.require_owner()
+    tool_path = _REPO_ROOT / _WORKER_STALL_TOOL
+    tool_sha = _sha256_runner_input(tool_path)
+    source_sha = _sha256_runner_input(_REPO_ROOT / _WORKER_STALL_SOURCE)
+    if evidence is not None and (
+        evidence.source_payload.get(_WORKER_STALL_TOOL) != tool_sha
+        or evidence.source_payload.get(_WORKER_STALL_SOURCE) != source_sha
+    ):
+        raise RuntimeError("worker-stall observer differs from the qualified source")
+
+    probe = """
+import json
+from pathlib import Path
+import pwd
+import socket
+
+account = pwd.getpwnam("runner")
+print(json.dumps(dict(hostname=socket.gethostname(),
+                      boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                      uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir)))
+"""
+    observed = mvm("exec", vm_id, "--user", "root", "--timeout", "10", "--",
+                   shlex.join(["/usr/bin/python3", "-I", "-c", probe]), timeout=30)
+    namespace = _runner_binding_json(observed.stdout)
+    if (
+        set(namespace) != {"hostname", "boot_id", "uid", "gid", "home"}
+        or namespace["hostname"] != runner.name
+        or namespace["home"] != "/home/runner"
+        or any(type(namespace[key]) is not int or namespace[key] <= 0 for key in ("uid", "gid"))
+        or not isinstance(namespace["boot_id"], str)
+        or re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", namespace["boot_id"]) is None
+    ):
+        raise RuntimeError("worker-stall observer runner, boot or operator identity differs")
+
+    fixture = _RunnerWorkerObserver(
+        vm_id, runner.name, namespace["boot_id"], namespace["uid"], namespace["gid"], source_sha, tool_sha,
+    )
+    # The candidate installer establishes this root-owned parent before any domain runs.
+    parent = shlex.quote(RUNNER_SYSTEM_CANDIDATE_DIR)
+    stage = shlex.quote(fixture.stage)
+    fixture.run(
+        f'test ! -L {parent} && test "$(/usr/bin/stat -c %u:%g:%a {parent})" = 0:0:755 && '
+        f'/usr/bin/mkdir -m 0700 -- {stage}'
+    )
+    mvm("cp", str(tool_path), f"{vm_id}:{fixture.tool}", timeout=30)
+    return fixture
 
 
 def _remote_pytest_report_path(vm_name: str) -> str:
@@ -2468,8 +2802,10 @@ def _run_remote_pytest(
     *,
     timeout: int,
     evidence: DomainEvidence | None = None,
+    runner_id: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str | None]:
     """Run pytest in a runner VM and validate its bounded outcome report."""
+    target = runner_id if runner_id is not None else vm_name
     report_path = _remote_pytest_report_path(vm_name)
     node_directory = f"/home/runner/.cache/mvmctl-node-evidence-{vm_name}" if evidence is not None else None
     pytest_directory = node_directory or f"/home/runner/.cache/mvmctl-pytest-{vm_name}"
@@ -2477,15 +2813,15 @@ def _run_remote_pytest(
     validation_failures: list[str] = []
     execution_error: Exception | None = None
     try:
-        mvm("exec", vm_name, "--user", "runner", "--timeout", "10", "--",
+        mvm("exec", target, "--user", "runner", "--timeout", "10", "--",
             f"umask 077; mkdir -p -- /home/runner/.cache && mkdir -- {shlex.quote(pytest_directory)} && mkdir -- {shlex.quote(pytest_directory + '/tmp')}", timeout=30)
         if evidence is not None:
             for name in ("system_test_evidence.py", "system_test_outcomes.py"):
-                mvm("cp", str(_REPO_ROOT / "scripts" / name), f"{vm_name}:{node_directory}/{name}", timeout=30)
+                mvm("cp", str(_REPO_ROOT / "scripts" / name), f"{target}:{node_directory}/{name}", timeout=30)
             # The root guest agent applies source modes under its own umask.
             # Keep the directory private while making only these helpers readable by runner.
             mvm(
-                "exec", vm_name, "--user", "root", "--timeout", "10", "--",
+                "exec", target, "--user", "root", "--timeout", "10", "--",
                 shlex.join([
                     "chmod", "0644", "--",
                     node_directory + "/system_test_evidence.py",
@@ -2497,12 +2833,12 @@ def _run_remote_pytest(
                         if path.startswith("tests/system/") or path in ("scripts/system_test_evidence.py", "scripts/system_test_outcomes.py")}
             actual_paths = {path: (node_directory + "/" + Path(path).name if path.startswith("scripts/") else "/" + path) for path in expected}
             probe = "import hashlib,json;from pathlib import Path;print(json.dumps({p:hashlib.sha256(Path(actual).read_bytes()).hexdigest() for p,actual in " + repr(actual_paths) + ".items()},sort_keys=True))"
-            observed = mvm("exec", vm_name, "--user", "runner", "--timeout", "10", "--",
+            observed = mvm("exec", target, "--user", "runner", "--timeout", "10", "--",
                            shlex.join(["python3", "-c", probe]), timeout=30)
             evidence.record_runtime_source(observed.stdout.encode(), expected)
         pytest_result = mvm(
             "exec",
-            vm_name,
+            target,
             "--user",
             "runner",
             "--timeout",
@@ -2512,50 +2848,36 @@ def _run_remote_pytest(
             check=False,
             timeout=timeout,
         )
-        if evidence is not None:
-            evidence.record_native(pytest_result)
-        retrieve_result = mvm(
-            "exec",
-            vm_name,
-            "--user",
-            "runner",
-            "--timeout",
-            "10",
-            "--",
-            f"head -c {MAX_PYTEST_OUTCOME_REPORT_BYTES + 1} -- "
-            f"{shlex.quote(report_path)}",
-            check=False,
-            timeout=30,
-        )
-        if retrieve_result.returncode != 0:
-            detail = (retrieve_result.stderr or "").strip() or "report read failed"
-            raise RuntimeError(
-                f"remote pytest outcome report is missing: {detail}"
+
+        def read_report(name):
+            if name == "outcomes.json":
+                path, limit = report_path, MAX_PYTEST_OUTCOME_REPORT_BYTES
+            else:
+                path, limit = node_directory + "/" + name, MAX_OUTPUT_BYTES
+            retrieved = mvm(
+                "exec", target, "--user", "runner", "--timeout", "10", "--",
+                f"head -c {limit + 1} -- {shlex.quote(path)}", check=False, timeout=30,
             )
+            if retrieved.returncode != 0:
+                detail = (retrieved.stderr or "").strip() or "report read failed"
+                kind = "outcome report" if name == "outcomes.json" else "literal node/JUnit report"
+                raise RuntimeError(f"remote pytest {kind} is missing: {detail}")
+            return retrieved.stdout.encode()
+
         if evidence is not None:
-            evidence.record_outcomes(retrieve_result.stdout.encode())
-        raw_nodes = None
-        if evidence is not None:
-            for name, retain in (("nodes.json", evidence.record_nodes), ("pytest.xml", evidence.record_junit)):
-                retrieved = mvm("exec", vm_name, "--user", "runner", "--timeout", "10", "--",
-                                f"head -c {MAX_OUTPUT_BYTES + 1} -- {shlex.quote(node_directory + '/' + name)}", check=False, timeout=30)
-                if retrieved.returncode != 0:
-                    raise RuntimeError(f"remote literal node/JUnit report is missing: {name}")
-                retain(retrieved.stdout.encode())
-                if name == "nodes.json":
-                    raw_nodes = retrieved.stdout.encode()
-        outcomes = require_complete_pytest_outcomes(
-            retrieve_result.stdout.encode(), process_returncode=pytest_result.returncode,
-        )
-        if evidence is not None:
-            evidence.require_nodes(raw_nodes, pytest_result.returncode, outcomes)
+            reports = evidence.retain_reports(pytest_result, read_report)
+            evidence.require_reports(pytest_result.returncode, reports)
+        else:
+            require_complete_pytest_outcomes(
+                read_report("outcomes.json"), process_returncode=pytest_result.returncode,
+            )
     except Exception as exc:
         execution_error = exc
     finally:
         try:
             mvm(
                 "exec",
-                vm_name,
+                target,
                 "--user",
                 "runner",
                 "--timeout",
@@ -2610,61 +2932,63 @@ def _run_local_pytest(
     evidence: DomainEvidence | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str | None]:
     """Run host-direct pytest with a private report and checked cleanup."""
-    report_directory = tempfile.TemporaryDirectory(
-        prefix=f"mvmctl-pytest-{domain}-",
-        **({"dir": evidence.task} if evidence is not None else {}),
-    )
-    report_path = Path(report_directory.name) / "outcomes.json"
+    # Retained reconciliation scratch must stay outside the sealed evidence task.
+    report_directory = Path(tempfile.mkdtemp(prefix=f"mvmctl-pytest-{domain}-"))
+    report_path = report_directory / "outcomes.json"
     pytest_result: subprocess.CompletedProcess[str] | None = None
     validation_failures: list[str] = []
     execution_error: Exception | None = None
     try:
+        extra_env = {PYTEST_OUTCOME_REPORT_ENV: str(report_path), "TMPDIR": str(report_directory / "tmp")}
+        (report_directory / "tmp").mkdir(mode=0o700)
+        node_path = None
         if evidence is not None:
             expected = {path: digest for path, digest in evidence.source_payload.items()
                         if path.startswith("tests/system/") or path in ("scripts/system_test_evidence.py", "scripts/system_test_outcomes.py")}
             observed = {path: _sha256_runner_input(_REPO_ROOT / path) for path in expected}
             evidence.record_runtime_source(json.dumps(observed, sort_keys=True).encode(), expected)
-        node_path = Path(report_directory.name) / "nodes.json" if evidence is not None else None
-        if node_path is not None:
-            (node_path.parent / "tmp").mkdir(mode=0o700)
+            node_path = report_directory / "nodes.json"
+            extra_env.update({NODE_REPORT_ENV: str(node_path), "PYTHONPATH": str(_REPO_ROOT / "scripts"),
+                              "PYTHONDONTWRITEBYTECODE": "1"})
         pytest_result = _run_pytest(
-            test_files,
-            timeout=timeout,
-            extra_env={PYTEST_OUTCOME_REPORT_ENV: str(report_path), **({NODE_REPORT_ENV: str(node_path),
-                "PYTHONPATH": str(_REPO_ROOT / "scripts"), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(node_path.parent / "tmp")} if evidence is not None else {})},
-            **({"node_report": node_path} if evidence is not None else {}),
+            test_files, timeout=timeout, extra_env=extra_env,
+            **({"node_report": node_path} if node_path is not None else {}),
         )
         if evidence is not None:
-            evidence.record_native(pytest_result)
-        payload = read_pytest_outcome_report(report_path)
-        if evidence is not None:
-            evidence.record_outcomes(payload)
-            raw_nodes = evidence.record_local_node_reports(node_path)
-        outcomes = require_complete_pytest_outcomes(
-            payload,
-            process_returncode=pytest_result.returncode,
-        )
-        if evidence is not None:
-            evidence.require_nodes(raw_nodes, pytest_result.returncode, outcomes)
+            reports = evidence.retain_local_reports(pytest_result, report_directory)
+            evidence.require_reports(pytest_result.returncode, reports)
+        else:
+            require_complete_pytest_outcomes(
+                read_pytest_outcome_report(report_path), process_returncode=pytest_result.returncode,
+            )
     except subprocess.TimeoutExpired as exc:
         execution_error = exc if isinstance(exc, _PytestTimeout) else _PytestTimeout(
             exc.cmd, exc.timeout,
             subprocess.CompletedProcess(exc.cmd, None, exc.stdout, exc.stderr),
             ["containment uncertain: no owned group shutdown receipt"],
         )
+        if evidence is not None:
+            native = exc.result if isinstance(exc, _PytestTimeout) else None
+            try:
+                evidence.retain_local_reports(native, report_directory)
+            except Exception as error:
+                validation_failures.append(f"local interrupted report retention incomplete: {error}")
     except Exception as exc:
         execution_error = exc
     finally:
-        try:
-            report_directory.cleanup()
-            if evidence is not None:
-                evidence.report_cleanup = True
-        except Exception as exc:
+        if isinstance(execution_error, _PytestTimeout) and not execution_error.group_stopped:
             if evidence is not None:
                 evidence.report_cleanup = False
-            validation_failures.append(
-                f"local outcome report cleanup failed: {exc}"
-            )
+            validation_failures.append(f"local pytest scratch retained for reconciliation: {report_directory}")
+        else:
+            try:
+                shutil.rmtree(report_directory)
+                if evidence is not None:
+                    evidence.report_cleanup = True
+            except Exception as exc:
+                if evidence is not None:
+                    evidence.report_cleanup = False
+                validation_failures.append(f"local outcome report cleanup failed: {exc}")
 
     if isinstance(execution_error, _PytestTimeout):
         execution_error.report_errors.extend(validation_failures)
@@ -2734,6 +3058,10 @@ def _host_reboot_read(path: Path) -> bytes:
 def _host_reboot_write(task: Path, name: str, raw: bytes) -> None:
     if len(raw) > _HOST_REBOOT_LIMIT:
         raise RuntimeError("host_reboot retained output exceeds bound")
+    _write_durable_private_file(task, name, raw)
+
+
+def _write_durable_private_file(task: Path, name: str, raw: bytes) -> None:
     fd = os.open(task / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(raw)
@@ -3420,12 +3748,12 @@ def run_tier1_domain(
         "passed": False,
         "output": "",
     }
-    created = False
+    runner = None
     capture = evidence.domain(domain, 1, test_files) if evidence is not None else None
 
-    def mark_created() -> None:
-        nonlocal created
-        created = True
+    def mark_created(owned: _DisposableRunner) -> None:
+        nonlocal runner
+        runner = owned
 
     try:
         provision_t1(
@@ -3441,7 +3769,7 @@ def run_tier1_domain(
         )
         if push:
             log(f"  Pushing test files into '{vm_name}'...")
-            mvm("cp", "-f", "tests/system", f"{vm_name}:/tests/", timeout=60)
+            mvm("cp", "-f", "tests/system", "tests/__init__.py", f"{vm_name}:/tests/", timeout=60)
             # Clear Python bytecode cache so updated .py files are used
             mvm(
                 "exec",
@@ -3467,13 +3795,19 @@ def run_tier1_domain(
             pytest_result,
             validation_failure,
         )
+    except _RunnerCreationFailed as e:
+        result["output"] = str(e)
+        if capture is not None:
+            capture.runner_cleanup = True
+    except _RunnerReconciliationRequired as e:
+        result["requires_reconciliation"] = True
+        result["output"] = str(e)
+        if capture is not None:
+            capture.runner_cleanup = False
     except Exception as e:
         result["output"] = str(e)
     finally:
-        if created:
-            _record_runner_destruction(result, vm_name, capture)
-        if capture is not None:
-            capture.close(result)
+        _finish_remote_domain(result, runner, capture)
 
     return result
 
@@ -3498,12 +3832,13 @@ def run_tier2_domain(
         "passed": False,
         "output": "",
     }
-    created = False
+    runner = None
+    worker_fixture = None
     capture = evidence.domain(domain, 2, test_files) if evidence is not None else None
 
-    def mark_created() -> None:
-        nonlocal created
-        created = True
+    def mark_created(owned: _DisposableRunner) -> None:
+        nonlocal runner
+        runner = owned
 
     try:
         provision_t2(
@@ -3514,7 +3849,7 @@ def run_tier2_domain(
         )
         if push:
             log(f"  Pushing test files into '{vm_name}'...")
-            mvm("cp", "-f", "tests/system", f"{vm_name}:/tests/", timeout=60)
+            mvm("cp", "-f", "tests/system", "tests/__init__.py", f"{vm_name}:/tests/", timeout=60)
             # Clear Python bytecode cache so updated .py files are used
             mvm(
                 "exec",
@@ -3528,11 +3863,15 @@ def run_tier2_domain(
                 check=False,
                 timeout=30,
             )
+        if domain == _WORKER_STALL_DOMAIN:
+            worker_fixture = _prepare_runner_worker_observer(runner, capture)
+            worker_fixture.apply("install")
         log(f"  Running {domain} tests...")
         pytest_result, validation_failure = _run_remote_pytest(
             vm_name,
             test_files,
             timeout=960,
+            **({"runner_id": worker_fixture.vm_id} if worker_fixture is not None else {}),
             **({"evidence": capture} if capture is not None else {}),
         )
         result["passed"] = validation_failure is None
@@ -3540,13 +3879,27 @@ def run_tier2_domain(
             pytest_result,
             validation_failure,
         )
+    except _RunnerCreationFailed as e:
+        result["output"] = str(e)
+        if capture is not None:
+            capture.runner_cleanup = True
+    except _RunnerReconciliationRequired as e:
+        result["requires_reconciliation"] = True
+        result["output"] = str(e)
+        if capture is not None:
+            capture.runner_cleanup = False
     except Exception as e:
         result["output"] = str(e)
     finally:
-        if created:
-            _record_runner_destruction(result, vm_name, capture)
-        if capture is not None:
-            capture.close(result)
+        if worker_fixture is not None:
+            try:
+                if runner.require_owner() != worker_fixture.vm_id:
+                    raise RuntimeError("worker-stall observer runner ownership changed")
+                worker_fixture.apply("remove")
+            except Exception as exc:
+                result["passed"] = False
+                result["output"] += f"\nWorker-stall observer cleanup failed: {exc}"
+        _finish_remote_domain(result, runner, capture)
 
     return result
 
@@ -3599,14 +3952,17 @@ def _timed_out_domain_result(
 ) -> dict[str, Any]:
     """Build one failed result after the timed-out worker is contained."""
     output = [f"Domain timed out after {timeout}s"]
+    requires_reconciliation = False
     if future.cancelled():
         output.append("Worker was canceled before it started")
     else:
         try:
             late_result = future.result()
         except Exception as exc:
+            requires_reconciliation = isinstance(exc, _RunnerReconciliationRequired)
             output.append(f"Late worker error: {exc}")
         else:
+            requires_reconciliation = late_result.get("requires_reconciliation", False)
             late_output = str(late_result.get("output", "")).rstrip()
             if late_output:
                 output.append(f"Late worker output:\n{late_output}")
@@ -3616,6 +3972,7 @@ def _timed_out_domain_result(
         "tier": tier,
         "passed": False,
         "output": "\n".join(output),
+        **({"requires_reconciliation": True} if requires_reconciliation else {}),
     }
 
 
@@ -3644,61 +4001,62 @@ def run_domains(
         domain_timeout = 6000
     timed_out: dict[Future[dict[str, Any]], str] = {}
 
-    pool = ThreadPoolExecutor(max_workers=workers)
-    try:
-        future_map = {
-            pool.submit(
-                runner_fn,
-                domain,
-                files,
-                mvm_version,
-                push,
-                **({"binding": binding} if binding is not None else {}),
-                **({"evidence": evidence} if evidence is not None else {}),
-            ): domain
-            for domain, files in domains.items()
-        }
-        import concurrent.futures
+    # Admit only one worker wave at a time. Every create and its reconciliation
+    # must finish before another wave can start on the same host.
+    from concurrent.futures import FIRST_COMPLETED, wait
 
-        remaining = set(future_map.keys())
-        while remaining:
-            done, remaining = concurrent.futures.wait(
-                remaining,
-                timeout=domain_timeout,
-                return_when=concurrent.futures.FIRST_COMPLETED,
-            )
-            if not done:
-                # Running threads cannot be force-canceled safely. Cancel work
-                # that has not started, then join active workers before moving on.
-                log(
-                    f"  [TIMEOUT] {len(remaining)} domain(s) timed out after "
-                    f"{domain_timeout}s — containing workers before continuing"
+    pending = iter(domains.items())
+    halted = False
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while not halted and (wave := list(islice(pending, workers))):
+            future_map = {
+                pool.submit(
+                    runner_fn,
+                    domain,
+                    files,
+                    mvm_version,
+                    push,
+                    **({"binding": binding} if binding is not None else {}),
+                    **({"evidence": evidence} if evidence is not None else {}),
+                ): domain
+                for domain, files in wave
+            }
+            remaining = set(future_map)
+            while remaining:
+                done, remaining = wait(
+                    remaining, timeout=domain_timeout, return_when=FIRST_COMPLETED,
                 )
-                for future in remaining:
-                    future.cancel()
-                    timed_out[future] = future_map[future]
-                break
-            for future in done:
-                domain = future_map[future]
-                try:
-                    domain_result = future.result()
+                if not done:
+                    # Join active workers so their cleanup and retained evidence can finish.
+                    log(
+                        f"  [TIMEOUT] {len(remaining)} domain(s) timed out after "
+                        f"{domain_timeout}s — containing workers before continuing"
+                    )
+                    for future in remaining:
+                        future.cancel()
+                        timed_out[future] = future_map[future]
+                    halted = True
+                    break
+                for future in done:
+                    domain = future_map[future]
+                    try:
+                        domain_result = future.result()
+                    except Exception as exc:
+                        domain_result = dict(domain=domain, tier=tier, passed=False, output=str(exc))
+                        if isinstance(exc, _RunnerReconciliationRequired):
+                            domain_result["requires_reconciliation"] = True
                     results.append(domain_result)
+                    halted |= bool(domain_result.get("requires_reconciliation"))
                     status = "PASS" if domain_result["passed"] else "FAIL"
-                    log(f"  [{status}] {domain} (tier {domain_result['tier']})")
+                    log(f"  [{status}] {domain} (tier {tier})")
                     if not domain_result["passed"]:
                         _print_failure(domain, domain_result)
-                except Exception as e:
-                    results.append(
-                        {
-                            "domain": domain,
-                            "tier": tier,
-                            "passed": False,
-                            "output": str(e),
-                        }
-                    )
-                    log(f"  [ERROR] {domain}: {e}")
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+
+    for domain, _files in pending:
+        output = "Domain canceled before it started due to unresolved runner creation or cleanup"
+        if timed_out:
+            output = f"Domain timed out after {domain_timeout}s\nWorker was canceled before it started"
+        results.append(dict(domain=domain, tier=tier, passed=False, output=output))
 
     for future, domain in sorted(timed_out.items(), key=lambda item: item[1]):
         domain_result = _timed_out_domain_result(
@@ -4259,9 +4617,7 @@ def run_prepare(
     log(f"[5/8] Creating T1 VM '{t1}' from {BASE_IMAGE_NAME}:{mvm_version} + volume...")
     if binding is not None:
         _validate_imported_runner_kernel(binding)
-    mvm(
-        "vm",
-        "create",
+    runner = _create_disposable_runner(
         t1,
         "--image",
         image_key,
@@ -4289,7 +4645,7 @@ def run_prepare(
         if binding is not None:
             _require_imported_runner_smoke(t1, binding)
     finally:
-        _destroy_prepared_vm(t1, sys.exc_info()[1])
+        _destroy_prepared_vm(runner, sys.exc_info()[1])
 
     # --- Step 5: Create T2 VM from custom image + shared volume ---
     t2 = _unique_name("prep-t2")
@@ -4298,9 +4654,7 @@ def run_prepare(
     )
     if binding is not None:
         _validate_imported_runner_kernel(binding)
-    mvm(
-        "vm",
-        "create",
+    runner = _create_disposable_runner(
         t2,
         "--image",
         image_key,
@@ -4348,15 +4702,15 @@ def run_prepare(
         volume = _volume_inspect_record(vol_check.stdout, SHARED_VOLUME_NAME)
         vol_status = volume.get("status", "unknown")
 
-        log("=== Prepare: ALL STEPS PASSED ===")
-        log(f"  Base image: {image_key}")
-        log(f"  T1: '{t1}' — created, binary copied, init completed")
-        log(f"  T2: '{t2}' — created, volume attached, cache hit verified")
-        log(f"  Volume status: {vol_status} (correctly 'available')")
-        log("  Environment is ready for running tests.")
-
     finally:
-        _destroy_prepared_vm(t2, sys.exc_info()[1])
+        _destroy_prepared_vm(runner, sys.exc_info()[1])
+
+    log("=== Prepare: ALL STEPS PASSED ===")
+    log(f"  Base image: {image_key}")
+    log(f"  T1: '{t1}' — created, binary copied, init completed")
+    log(f"  T2: '{t2}' — created, volume attached, cache hit verified")
+    log(f"  Volume status: {vol_status} (correctly 'available')")
+    log("  Environment is ready for running tests.")
 
 
 def _evidence_registry() -> dict[str, Any]:
@@ -4718,13 +5072,15 @@ def main() -> None:
                 if result.get("requires_reconciliation"):
                     requires_reconciliation = True
                     break
+        if tier in (1, 2):
+            requires_reconciliation = any(result.get("requires_reconciliation") for result in all_results)
         if requires_reconciliation:
             break
 
     if evidence is not None:
         evidence.close(all_results, source_identity(_REPO_ROOT))
     if requires_reconciliation:
-        log("HOST RETAINED FOR RECONCILIATION / RELEASE VERDICT INCOMPLETE: pytest timed out; scheduling stopped")
+        log("HOST RETAINED FOR RECONCILIATION / RELEASE VERDICT INCOMPLETE: scheduling stopped")
         print_summary(all_results)
         sys.exit(1)
     if args.release_qualification:

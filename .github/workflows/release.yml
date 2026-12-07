@@ -19,6 +19,30 @@ jobs:
           go-version: "1.26.3"
           cache: true
 
+      - name: Verify tagged changelog
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! awk -v heading="## [$version]" '
+            /^##[[:space:]]/ {
+              suffix = substr($0, length(heading) + 1)
+              active = index($0, heading) == 1 &&
+                (suffix == "" || suffix ~ /^ - [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][[:space:]]*$/)
+              if (active) {
+                matches++
+                print
+              }
+              next
+            }
+            active {
+              print
+              if ($0 ~ /[^[:space:]]/ && $0 !~ /^### /) notes = 1
+            }
+            END { if (matches != 1 || !notes) exit 1 }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"; then
+            echo "Expected exactly one nonempty changelog section for $version" >&2
+            exit 1
+          fi
+
       - name: Generate embed placeholders
         run: go generate ./internal/service/agent/...
 
@@ -40,62 +64,81 @@ jobs:
       - name: Smoke test
         run: ./dist/mvm --version
 
-      - name: Build release body
-        env:
-          TAG: ${{ github.ref_name }}
+      - name: Verify artifacts and build release body
+        id: assets
+        shell: bash
+        working-directory: dist/packages
         run: |
-          version="${TAG#v}"
+          version="${GITHUB_REF_NAME#v}"
+          deb_amd64="mvmctl_${version}-1_amd64.deb"
+          deb_arm64="mvmctl_${version}-1_arm64.deb"
+          arch_x86_64="mvmctl-bin-${version}-1-x86_64.pkg.tar.zst"
+          shopt -s nullglob
+          rpm_x86_64=(mvmctl-"${version}"-1*.x86_64.rpm)
+          rpm_aarch64=(mvmctl-"${version}"-1*.aarch64.rpm)
+          if [[ ${#rpm_x86_64[@]} -ne 1 || ${#rpm_aarch64[@]} -ne 1 ]]; then
+            echo "Expected one RPM for $version on x86_64 and aarch64" >&2
+            exit 1
+          fi
 
-          # Write install instructions
-          cat > /tmp/release-body.md << EOF
-          ## mvmctl $TAG
+          for rpm in "${rpm_x86_64[0]}" "${rpm_aarch64[0]}"; do
+            if [[ "$rpm" != "mvmctl-${version}-1."* ]]; then
+              echo "Unexpected RPM revision in $rpm" >&2
+              exit 1
+            fi
+          done
+
+          artifacts=("$deb_amd64" "$deb_arm64" "${rpm_x86_64[0]}" "${rpm_aarch64[0]}" "$arch_x86_64" mvm mvm-arm64)
+          for file in "${artifacts[@]}" checksums.sha256; do
+            if [[ ! -s "$file" ]]; then
+              echo "Missing or empty release artifact $file" >&2
+              exit 1
+            fi
+          done
+          sha256sum "${artifacts[@]}" | diff -u checksums.sha256 -
+
+          body="$RUNNER_TEMP/release-body.md"
+          cat "$RUNNER_TEMP/release-notes.md" > "$body"
+          cat >> "$body" <<EOF
+
+          ## mvmctl $GITHUB_REF_NAME
+
+          ### Install on a clean host
+
+          The standalone installer is the supported release installation route.
+          Package-managed host initialization remains unqualified.
+
+          \`\`\`bash
+          curl -fsSL https://mvmctl.aland20.com/install.sh | bash -s -- --version $version
+          sudo /usr/local/bin/mvm host init
+          /usr/local/bin/mvm --version
+          \`\`\`
 
           ### Debian/Ubuntu (.deb)
-          - \`mvmctl_${TAG}_amd64.deb\` — x86_64
-          - \`mvmctl_${TAG}_arm64.deb\` — ARM64
+          - \`$deb_amd64\` — x86_64
+          - \`$deb_arm64\` — ARM64
 
           ### Fedora/RHEL (.rpm)
-          - \`mvmctl-${TAG}-1.x86_64.rpm\` — x86_64
-          - \`mvmctl-${TAG}-1.aarch64.rpm\` — ARM64
+          - \`${rpm_x86_64[0]}\` — x86_64
+          - \`${rpm_aarch64[0]}\` — ARM64
 
           ### Arch Linux
-          - \`mvmctl-bin-${TAG}-1-x86_64.pkg.tar.zst\` — x86_64
-          - Also available on AUR as \`mvmctl-bin\`
+          - \`$arch_x86_64\` — x86_64
 
           ### Standalone binaries
           - \`mvm\` — x86_64
           - \`mvm-arm64\` — ARM64
-
-          ### Install
-          \`\`\`bash
-          # Debian/Ubuntu
-          sudo dpkg -i mvmctl_*_amd64.deb
-
-          # Fedora/RHEL
-          sudo dnf install mvmctl-*.x86_64.rpm
-
-          # Arch
-          sudo pacman -U mvmctl-bin-*.pkg.tar.zst
-          \`\`\`
           EOF
-
-          # Extract changelog section for this version
-          awk -v ver="$version" '
-            index($0, "## [" ver "]") == 1 { found=1; print; next }
-            /^## \[/ && found { exit }
-            found { print }
-          ' CHANGELOG.md > /tmp/changelog-body.md
-
-          # Combine: changelog first, then install instructions
-          if [ -s /tmp/changelog-body.md ]; then
-            cat /tmp/changelog-body.md /tmp/release-body.md > /tmp/combined-body.md
-          else
-            cp /tmp/release-body.md /tmp/combined-body.md
-          fi
+          {
+            echo 'files<<EOF'
+            printf 'dist/packages/%s\n' "${artifacts[@]}" checksums.sha256
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/packages/*
+          files: ${{ steps.assets.outputs.files }}
+          fail_on_unmatched_files: true
           name: ${{ github.ref_name }}
-          body_path: /tmp/combined-body.md
+          body_path: ${{ runner.temp }}/release-body.md

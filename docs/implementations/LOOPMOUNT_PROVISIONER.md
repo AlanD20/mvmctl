@@ -3,6 +3,7 @@
 > **Historical implementation record (pre-0.3.0):** The `mvm run provision`, sudo-spawn, and raw wire-operation paths
 > below are removed from current production code. For the current architecture, see the Provisioner Backend section
 > in [CONTEXT.md](../../CONTEXT.md) and [ADR-0016](../adr/0016-root-owned-single-binary-privileged-dispatch.md).
+> The [runtime guide](../RUNTIME.md) covers typed LoopMount provisioning and NoCloud NET on gateway TCP port 8000.
 
 ## Problem
 

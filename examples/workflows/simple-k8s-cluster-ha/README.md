@@ -24,11 +24,10 @@ The one-second loop uses authenticated `kubectl --server=https://PRIMARY:6443 ge
 admin kubeconfig. It never uses the VIP to decide whether the local API is healthy. Missing kubeconfig during bootstrap
 means unhealthy; the service starts before `kubeadm init` and claims only when the local API becomes ready.
 
-A healthy controller associates an unowned IP using the inspected generation, renews its own ownership, and waits
-when another controller owns it. A failed probe stops renewal and attempts release. Every iteration inspects again;
-conflicts, timeouts and unknown outcomes are never retried using stale mutation arguments. Recovery does not preempt
-a healthy owner. Automation manages finite ownership only: it neither renews nor releases a manual persistent
-assignment, including during teardown. Zero remaining milliseconds does not make a persistent assignment expired.
+A healthy controller associates an unowned IP, renews its own finite lease, and waits while another controller owns it.
+If inspection reports a retained expired lease for this controller, it renews using the inspected generation.
+A failed probe stops renewal and attempts release of an active finite lease. Each iteration inspects again, including
+after a conflict, timeout, or unknown outcome. Manual persistent assignments stay under operator control.
 The host kernel's timed key fences expired ownership even if a guest or worker stops running.
 The loop selects ownership; it is not the fencing authority. There is no keepalived or VRRP exception.
 

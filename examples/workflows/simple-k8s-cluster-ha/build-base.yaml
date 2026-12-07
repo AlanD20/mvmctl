@@ -19,7 +19,7 @@ kernel:
 binary:
   fc-binary:
     type: firecracker
-    version: 1.16.0
+    version: 1.17.0
 vm:
   builder:
     network: '@network:k8s'

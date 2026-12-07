@@ -116,6 +116,8 @@ func installSystemBinaryWithPolicy(
 			)
 			if changed {
 				returnErr = annotateSystemBinaryReplacement(returnErr, durabilityUncertain)
+			} else if durabilityUncertain {
+				errs.AsDomainError(returnErr).Details = map[string]any{"durability_uncertain": true}
 			}
 		}
 	}()
@@ -139,17 +141,17 @@ func installSystemBinaryWithPolicy(
 		return false, err
 	}
 
-	usrFD, err := openSystemBinaryInstallDirectory(deps, rootFD, "usr", false, policy)
+	usrFD, err := openSystemBinaryInstallDirectory(ctx, deps, rootFD, "usr", false, policy)
 	if err != nil {
 		return false, err
 	}
 	retainedFDs = append(retainedFDs, usrFD)
-	localFD, err := openSystemBinaryInstallDirectory(deps, usrFD, "local", true, policy)
+	localFD, err := openSystemBinaryInstallDirectory(ctx, deps, usrFD, "local", true, policy)
 	if err != nil {
 		return false, err
 	}
 	retainedFDs = append(retainedFDs, localFD)
-	binFD, err := openSystemBinaryInstallDirectory(deps, localFD, "bin", true, policy)
+	binFD, err := openSystemBinaryInstallDirectory(ctx, deps, localFD, "bin", true, policy)
 	if err != nil {
 		return false, err
 	}
@@ -164,6 +166,15 @@ func installSystemBinaryWithPolicy(
 		if sourceStat.Dev == targetStat.Dev && sourceStat.Ino == targetStat.Ino &&
 			targetStat.Uid == policy.expectedUID && targetStat.Gid == policy.expectedGID &&
 			targetStat.Mode&07777 == infra.ExecutablePerm {
+			// The previous rename may have succeeded before its directory sync failed.
+			if err := ctx.Err(); err != nil {
+				return false, systemBinaryInstallError("confirm existing system binary directory durability", err)
+			}
+			if err := deps.fsync(binFD); err != nil {
+				replayErr := systemBinaryInstallError("confirm existing system binary directory durability", err)
+				replayErr.Details = map[string]any{"durability_uncertain": true}
+				return false, replayErr
+			}
 			return false, nil
 		}
 	}
@@ -222,66 +233,71 @@ func installSystemBinaryWithPolicy(
 }
 
 func openSystemBinaryInstallDirectory(
+	ctx context.Context,
 	deps systemBinaryInstallDeps,
 	parentFD int,
 	name string,
 	allowCreate bool,
 	policy systemBinaryInstallPolicy,
 ) (int, error) {
-	fd, err := deps.openAt(parentFD, name, directoryInstallFlags, 0)
-	if err == nil {
-		if verifyErr := verifySystemBinaryInstallDirectory(deps, fd, name, policy); verifyErr != nil {
-			return -1, closeRejectedSystemBinaryDescriptor(deps, fd, verifyErr)
-		}
-		return fd, nil
-	}
-	if !errors.Is(err, unix.ENOENT) || !allowCreate {
+	if err := ctx.Err(); err != nil {
 		return -1, systemBinaryInstallError("open trusted system binary directory "+name, err)
 	}
-	mkdirErr := deps.mkdirAt(parentFD, name, uint32(infra.DirPerm))
-	created := mkdirErr == nil
-	if mkdirErr != nil && !errors.Is(mkdirErr, unix.EEXIST) {
-		return -1, systemBinaryInstallError("create trusted system binary directory "+name, mkdirErr)
-	}
-	fd, err = deps.openAt(parentFD, name, directoryInstallFlags, 0)
-	if err != nil {
-		return -1, systemBinaryInstallError("open created system binary directory "+name, err)
-	}
-	if !created {
-		if verifyErr := verifySystemBinaryInstallDirectory(deps, fd, name, policy); verifyErr != nil {
-			return -1, closeRejectedSystemBinaryDescriptor(deps, fd, verifyErr)
+	fd, err := deps.openAt(parentFD, name, directoryInstallFlags, 0)
+	created := false
+	if errors.Is(err, unix.ENOENT) && allowCreate {
+		mkdirErr := deps.mkdirAt(parentFD, name, uint32(infra.DirPerm))
+		created = mkdirErr == nil
+		if mkdirErr != nil && !errors.Is(mkdirErr, unix.EEXIST) {
+			return -1, systemBinaryInstallError("create trusted system binary directory "+name, mkdirErr)
 		}
-		return fd, nil
+		fd, err = deps.openAt(parentFD, name, directoryInstallFlags, 0)
 	}
-	if err := deps.fchown(fd, int(policy.expectedUID), int(policy.expectedGID)); err != nil {
-		return -1, closeRejectedSystemBinaryDescriptor(
-			deps,
-			fd,
-			systemBinaryInstallError("set created system binary directory owner "+name, err),
-		)
+	if err != nil {
+		return -1, systemBinaryInstallError("open trusted system binary directory "+name, err)
 	}
-	if err := deps.fchmod(fd, uint32(infra.DirPerm)); err != nil {
-		return -1, closeRejectedSystemBinaryDescriptor(
-			deps,
-			fd,
-			systemBinaryInstallError("set created system binary directory mode "+name, err),
-		)
-	}
-	if err := verifyCreatedSystemBinaryInstallDirectory(deps, fd, name, policy); err != nil {
+	if created {
+		if err := deps.fchown(fd, int(policy.expectedUID), int(policy.expectedGID)); err != nil {
+			return -1, closeRejectedSystemBinaryDescriptor(
+				deps,
+				fd,
+				systemBinaryInstallError("set created system binary directory owner "+name, err),
+			)
+		}
+		if err := deps.fchmod(fd, uint32(infra.DirPerm)); err != nil {
+			return -1, closeRejectedSystemBinaryDescriptor(
+				deps,
+				fd,
+				systemBinaryInstallError("set created system binary directory mode "+name, err),
+			)
+		}
+		if err := verifyCreatedSystemBinaryInstallDirectory(deps, fd, name, policy); err != nil {
+			return -1, closeRejectedSystemBinaryDescriptor(deps, fd, err)
+		}
+	} else if err := verifySystemBinaryInstallDirectory(deps, fd, name, policy); err != nil {
 		return -1, closeRejectedSystemBinaryDescriptor(deps, fd, err)
 	}
+	if !allowCreate {
+		return fd, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return -1, closeRejectedSystemBinaryDescriptor(
+			deps, fd, systemBinaryInstallError("sync trusted system binary directory "+name, err),
+		)
+	}
+	// A visible local or bin directory may be left over from an interrupted install.
 	if err := deps.fsync(fd); err != nil {
 		return -1, closeRejectedSystemBinaryDescriptor(
 			deps,
 			fd,
-			systemBinaryInstallError("sync created system binary directory "+name, err),
+			systemBinaryInstallError("sync trusted system binary directory "+name, err),
 		)
 	}
 	if err := deps.fsync(parentFD); err != nil {
 		return -1, closeRejectedSystemBinaryDescriptor(
 			deps,
 			fd,
-			systemBinaryInstallError("sync parent of created system binary directory "+name, err),
+			systemBinaryInstallError("sync parent of trusted system binary directory "+name, err),
 		)
 	}
 	return fd, nil

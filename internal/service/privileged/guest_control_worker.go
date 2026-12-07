@@ -122,8 +122,11 @@ func guestControlWorkerResponse(
 		response.Failure = &guestcontrolwire.Failure{Code: guestcontrolwire.FailureInternal}
 		return response
 	}
-	response.Result = &guestcontrolwire.FloatingIPResult{ResourceID: result.ResourceID, IPv4: result.IPv4,
-		Generation: result.Generation, Ownership: ownership, LeaseRemainingMillis: result.LeaseRemainingMillis, Lifetime: guestcontrolwire.Lifetime(result.Lifetime)}
+	response.Result = &guestcontrolwire.FloatingIPResult{
+		ResourceID: result.ResourceID, IPv4: result.IPv4, Generation: result.Generation, Ownership: ownership,
+		LeaseRemainingMillis: result.LeaseRemainingMillis, Lifetime: guestcontrolwire.Lifetime(result.Lifetime),
+		ExpiredSelf: request.Operation == guestcontrolwire.Inspect && result.ExpiredSelf,
+	}
 	if err := response.ValidateFor(request); err != nil {
 		response.Result = nil
 		response.Failure = &guestcontrolwire.Failure{Code: guestcontrolwire.FailureInternal}

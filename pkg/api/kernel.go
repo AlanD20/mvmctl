@@ -37,8 +37,9 @@ type KernelAPI interface {
 		onProgress event.OnProgressCallback,
 	) ([]*model.KernelItem, []model.VersionInfo, error)
 	KernelGet(ctx context.Context, identifier string) (*model.KernelItem, error)
+	KernelGetExact(ctx context.Context, id inputs.ExactResourceID) (*model.KernelItem, error)
 	KernelInspect(ctx context.Context, identifier string) (*results.KernelInspect, error)
-	KernelSetDefault(ctx context.Context, identifier string) error
+	KernelSetDefault(ctx context.Context, input inputs.KernelInput) error
 }
 
 // KernelPrune prunes unused kernels. With includeAll, referenced kernels are
@@ -65,12 +66,13 @@ func (op *Operation) kernelPrune(
 		}
 	}
 	var removed []string
+	var outcomes mutationOutcomes
 	for _, item := range allKernels {
 		if item.ID == defaultID {
 			continue
 		}
 		if err := op.loadKernelRemovalReferences(ctx, item); err != nil {
-			return removed, err
+			return removed, outcomes.failure(item.ID, results.MutationUnattempted, err)
 		}
 		retainedSnapshot := slices.ContainsFunc(item.Snapshots, func(snapshot *model.SnapshotItem) bool {
 			return !plannedSnapshots.includes(snapshot)
@@ -79,12 +81,21 @@ func (op *Operation) kernelPrune(
 			continue
 		}
 		if !dryRun {
+			if err := ctx.Err(); err != nil {
+				return removed, outcomes.failure(item.ID, results.MutationUnattempted, err)
+			}
 			result := op.removeKernel(ctx, item, includeAll)
 			if result.IsError() {
-				failure := result.ToError()
-				failure.Entity = item.ID
-				return removed, failure
+				cause := operationFailure(result)
+				effect := remoteMutationFailure(cause)
+				if result.EffectAcknowledged {
+					effect = results.MutationAcknowledged
+				} else if result.Item == nil {
+					effect = results.MutationUnattempted
+				}
+				return removed, outcomes.failure(item.ID, effect, cause)
 			}
+			outcomes.record(item.ID, results.MutationAcknowledged, nil)
 		}
 		removed = append(removed, item.ID)
 	}
@@ -253,7 +264,11 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 	}
 	kernelItem, err = op.Services.Kernel.PublishPulledKernel(ctx, fetchResult.Path, kernelItem, resolved.SetDefault)
 	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeKernelPullFailed, "publish pulled kernel", err)
+		if domain := errs.AsDomainError(err); domain != nil && domain.Code == errs.CodeKernelImportFailed {
+			return kernelItem, errs.WrapMsg(errs.CodeKernelPullFailed, domain.Message, err,
+				errs.WithEntity(domain.Entity), errs.WithDetails(domain.Details))
+		}
+		return kernelItem, errs.WrapMsg(errs.CodeKernelPullFailed, "publish pulled kernel", err)
 	}
 	op.AuditLog.LogOperation("kernel.pull", map[string]any{
 		"id": kernelItem.ID, "type": kernelItem.Type,
@@ -282,9 +297,9 @@ func (op *Operation) KernelImport(ctx context.Context, input inputs.KernelImport
 	)
 	if err != nil {
 		if domainErr := errs.AsDomainError(err); domainErr != nil && domainErr.Code == errs.CodeKernelImportFailed {
-			return nil, err
+			return kernelItem, err
 		}
-		return nil, errs.WrapMsg(errs.CodeKernelImportFailed, fmt.Sprintf("Kernel import failed: %v", err), err)
+		return kernelItem, errs.WrapMsg(errs.CodeKernelImportFailed, fmt.Sprintf("Kernel import failed: %v", err), err)
 	}
 	op.AuditLog.LogOperation("kernel.import", map[string]any{
 		"name": kernelItem.Name, "version": kernelItem.Version, "arch": kernelItem.Arch,
@@ -295,6 +310,11 @@ func (op *Operation) KernelImport(ctx context.Context, input inputs.KernelImport
 // KernelRemove removes kernels by identifiers.
 func (op *Operation) KernelRemove(ctx context.Context, input inputs.KernelInput) *errs.BatchResult {
 	kernels, err := input.Resolve(ctx, op.Repos.Kernel)
+	if domain := errs.AsDomainError(err); input.Generation != 0 && domain != nil &&
+		domain.Code == errs.CodeKernelNotFound {
+		id := string(input.ExactID)
+		kernels, err = []*model.KernelItem{{ID: id, Name: id}}, nil
+	}
 	if err != nil {
 		return &errs.BatchResult{
 			Items: []errs.OperationResult{
@@ -315,7 +335,7 @@ func (op *Operation) KernelRemove(ctx context.Context, input inputs.KernelInput)
 			})
 			continue
 		}
-		items = append(items, op.removeKernel(ctx, item, input.Force))
+		items = append(items, op.removeKernelGeneration(ctx, item, input.Force, input.Generation))
 	}
 	return &errs.BatchResult{Items: items}
 }
@@ -344,6 +364,12 @@ func (op *Operation) loadKernelRemovalReferences(ctx context.Context, item *mode
 }
 
 func (op *Operation) removeKernel(ctx context.Context, item *model.KernelItem, force bool) errs.OperationResult {
+	return op.removeKernelGeneration(ctx, item, force, 0)
+}
+
+func (op *Operation) removeKernelGeneration(
+	ctx context.Context, item *model.KernelItem, force bool, generation uint64,
+) errs.OperationResult {
 	if !force && (len(item.VMs) > 0 || len(item.Snapshots) > 0) {
 		var refs []string
 		if len(item.VMs) > 0 {
@@ -359,13 +385,21 @@ func (op *Operation) removeKernel(ctx context.Context, item *model.KernelItem, f
 			Exception: fmt.Errorf("kernel in use by %s", strings.Join(refs, ", ")),
 		}
 	}
-	if _, err := op.Services.Kernel.Remove(ctx, item, force); err != nil {
+	var acknowledged bool
+	var err error
+	if generation == 0 {
+		_, acknowledged, err = op.Services.Kernel.RemoveWithResult(ctx, item, force)
+	} else {
+		_, acknowledged, err = op.Services.Kernel.RemoveGeneration(ctx, item, generation)
+	}
+	if err != nil {
 		return errs.OperationResult{
-			Status:    "error",
-			Code:      "kernel.remove_failed",
-			Message:   fmt.Sprintf("Failed to remove kernel %s: %v", item.Name, err),
-			Exception: err,
-			Item:      item,
+			Status:             "error",
+			Code:               "kernel.remove_failed",
+			Message:            fmt.Sprintf("Failed to remove kernel %s: %v", item.Name, err),
+			Exception:          err,
+			Item:               item,
+			EffectAcknowledged: acknowledged,
 		}
 	}
 	op.AuditLog.LogOperation("kernel.remove", map[string]any{
@@ -451,6 +485,16 @@ func (op *Operation) KernelGet(ctx context.Context, identifier string) (*model.K
 	return kernels[0], nil
 }
 
+// KernelGetExact looks up a saved kernel by repository equality.
+func (op *Operation) KernelGetExact(ctx context.Context, id inputs.ExactResourceID) (*model.KernelItem, error) {
+	input := inputs.KernelInput{ExactID: id}
+	items, err := input.Resolve(ctx, op.Repos.Kernel)
+	if err != nil {
+		return nil, err
+	}
+	return items[0], nil
+}
+
 // KernelInspect returns detailed kernel information.
 func (op *Operation) KernelInspect(ctx context.Context, identifier string) (*results.KernelInspect, error) {
 	k, err := op.KernelGet(ctx, identifier)
@@ -472,20 +516,20 @@ func (op *Operation) KernelInspect(ctx context.Context, identifier string) (*res
 }
 
 // KernelSetDefault sets a kernel as default.
-func (op *Operation) KernelSetDefault(ctx context.Context, identifier string) error {
-	kernelInput := inputs.KernelInput{
-		Identifiers: []string{identifier},
-	}
-	kernels, err := kernelInput.Resolve(ctx, op.Repos.Kernel)
+func (op *Operation) KernelSetDefault(ctx context.Context, input inputs.KernelInput) error {
+	kernels, err := input.Resolve(ctx, op.Repos.Kernel)
 	if err != nil {
-		return errs.NotFound(errs.CodeKernelNotFound, fmt.Sprintf("Kernel not found: %s", identifier))
+		return err
 	}
 	if len(kernels) != 1 {
-		return errs.NotFound(errs.CodeKernelNotFound, fmt.Sprintf("Kernel not found: %s", identifier))
+		return errs.New(errs.CodeValidationFailed, "default selection requires exactly one kernel")
 	}
 	kItem := kernels[0]
 	ctrl := kernel.NewController(kItem, op.Repos.Kernel)
 	if err := ctrl.SetDefault(ctx); err != nil {
+		if errs.IsNotFound(err) {
+			return err
+		}
 		return errs.WrapMsg(errs.CodeKernelDefaultSetFailed, fmt.Sprintf("Failed to set default kernel: %v", err), err)
 	}
 	op.AuditLog.LogOperation("kernel.set_default", map[string]any{"name": kItem.Name}, "")

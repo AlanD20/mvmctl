@@ -165,12 +165,20 @@ type Intent struct {
 }
 
 func (intent Intent) compile() (compiledGeneration, error) {
-	if err := intent.validateDurablePolicies(); err != nil {
+	resolved, err := intent.resolveGenerationIntent()
+	if err != nil {
 		return compiledGeneration{}, err
+	}
+	return compileGeneration(resolved)
+}
+
+func (intent Intent) resolveGenerationIntent() (generationIntent, error) {
+	if err := intent.validateDurablePolicies(); err != nil {
+		return generationIntent{}, err
 	}
 	memberships, err := intent.materializeLabelTraffic()
 	if err != nil {
-		return compiledGeneration{}, err
+		return generationIntent{}, err
 	}
 	resolved := generationIntent{labelTraffic: memberships}
 	active := make(map[string]struct{}, len(intent.Endpoints))
@@ -180,7 +188,7 @@ func (intent Intent) compile() (compiledGeneration, error) {
 	}
 	for _, endpoint := range intent.Endpoints {
 		if err := validateEndpointBinding(endpoint, false); err != nil {
-			return compiledGeneration{}, err
+			return generationIntent{}, err
 		}
 		resolved.endpoints = append(resolved.endpoints, endpointIntent{
 			id: endpoint.VMID, networkID: endpoint.NetworkID, hostVeth: endpoint.HostVeth.Name,
@@ -267,7 +275,7 @@ func (intent Intent) compile() (compiledGeneration, error) {
 		resolved.floatingIPs = append(resolved.floatingIPs, binding)
 	}
 	intent.resolveFloatingIPGrants(&resolved, active, activeNetworks)
-	return compileGeneration(resolved)
+	return resolved, nil
 }
 
 func endpointReservation(binding EndpointBinding) EndpointReservation {

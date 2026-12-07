@@ -14,6 +14,8 @@ import (
 
 // SSHInput specifies SSH input.
 type SSHInput struct {
+	ExactVMID  ExactResourceID   `json:"-" yaml:"-"`
+	ExactKeyID ExactResourceID   `json:"-" yaml:"-"`
 	Identifier string            `json:"target"            yaml:"target"`
 	User       *string           `json:"user,omitempty"    yaml:"user,omitempty"`
 	Key        *string           `json:"key,omitempty"     yaml:"key,omitempty"`
@@ -33,7 +35,13 @@ type ResolvedSSHInput struct {
 
 // Validate checks that the SSH input has a target identifier.
 func (i *SSHInput) Validate() error {
-	if i.Identifier == "" {
+	if err := i.ExactVMID.validate(i.Identifier != ""); err != nil {
+		return err
+	}
+	if err := i.ExactKeyID.validate(i.Key != nil); err != nil {
+		return err
+	}
+	if i.Identifier == "" && i.ExactVMID == "" {
 		return errs.New(
 			errs.CodeSSHError,
 			"Provide a VM identifier (name, ID prefix, IP, or MAC address)",
@@ -54,7 +62,7 @@ func (i *SSHInput) Resolve(
 	if err := i.Validate(); err != nil {
 		return nil, err
 	}
-	targetIP, vmEntity, err := resolveTarget(ctx, i.Identifier, vmRepo)
+	targetIP, vmEntity, err := resolveTarget(ctx, i.Identifier, i.ExactVMID, vmRepo)
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +70,7 @@ func (i *SSHInput) Resolve(
 	if err != nil {
 		return nil, err
 	}
-	sshKey, err := resolveSSHKey(ctx, i.Key, vmEntity, keyRepo)
+	sshKey, err := resolveSSHKey(ctx, i.Key, i.ExactKeyID, vmEntity, keyRepo)
 	if err != nil {
 		return nil, err
 	}
@@ -93,9 +101,13 @@ func (i *SSHInput) Resolve(
 
 // resolveTarget resolves the target to an IP address and optionally a VM entity.
 // Tries VM resolver first, falls back to raw identifier (e.g., IP for a VM not in DB).
-func resolveTarget(ctx context.Context, identifier string, vmRepo vm.Repository) (string, *model.VMItem, error) {
-	vmResolver := vm.NewResolver(vmRepo)
-	vmEntity, err := vmResolver.Resolve(ctx, identifier)
+func resolveTarget(
+	ctx context.Context, identifier string, exactID ExactResourceID, vmRepo vm.Repository,
+) (string, *model.VMItem, error) {
+	vmEntity, err := resolveVMTarget(ctx, vmRepo, identifier, exactID)
+	if err != nil && exactID != "" {
+		return "", nil, err
+	}
 	if err == nil && vmEntity != nil {
 		if vmEntity.NetworkPlacement == model.VMNetworkPlacementNetworkless {
 			return "", nil, errs.New(errs.CodeSSHError,
@@ -105,6 +117,9 @@ func resolveTarget(ctx context.Context, identifier string, vmRepo vm.Repository)
 		if vmEntity.IPv4 != "" {
 			return vmEntity.IPv4, vmEntity, nil
 		}
+	}
+	if exactID != "" {
+		return "", nil, errs.New(errs.CodeSSHError, "selected VM has no SSH address")
 	}
 	// Fallback: use raw identifier
 	return identifier, nil, nil
@@ -126,9 +141,20 @@ func resolveUser(ctx context.Context, inputUser *string, vmEntity *model.VMItem,
 func resolveSSHKey(
 	ctx context.Context,
 	inputKey *string,
+	exactID ExactResourceID,
 	vmEntity *model.VMItem,
 	keyRepo key.Repository,
 ) (*string, error) {
+	if exactID != "" {
+		item, err := readExact(ctx, exactID, keyRepo.Get, errs.CodeKeyNotFound)
+		if err != nil {
+			return nil, err
+		}
+		if item.PrivateKeyPath == nil || *item.PrivateKeyPath == "" {
+			return nil, errs.NotFound(errs.CodeKeyNotFound, string(exactID))
+		}
+		return item.PrivateKeyPath, nil
+	}
 	keyResolver := key.NewResolver(keyRepo)
 	if inputKey != nil && *inputKey != "" {
 		keyStr := *inputKey
@@ -152,13 +178,14 @@ func resolveSSHKey(
 			errs.WithClass(errs.ClassValidation),
 		)
 	}
-	// 2. No key provided — check VM's stored ssh_keys
-	// SSHKeys stores key NAMES; use the key resolver which handles
-	// resolution by name, ID, or .pub file path.
+	// 2. Try the persisted fingerprints before falling back to defaults.
 	if vmEntity != nil {
-		for _, keyName := range vmEntity.SSHKeys {
-			keyItem, err := keyResolver.Resolve(ctx, keyName)
-			if err == nil && keyItem.PrivateKeyPath != nil && *keyItem.PrivateKeyPath != "" {
+		for _, keyID := range vmEntity.SSHKeys {
+			keyItem, err := keyRepo.Get(ctx, keyID)
+			if err != nil {
+				return nil, err
+			}
+			if keyItem != nil && keyItem.PrivateKeyPath != nil && *keyItem.PrivateKeyPath != "" {
 				if _, err := os.Stat(*keyItem.PrivateKeyPath); err == nil {
 					return keyItem.PrivateKeyPath, nil
 				}

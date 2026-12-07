@@ -11,6 +11,7 @@ import (
 	"mvmctl/internal/core/network"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/testutil"
+	"mvmctl/pkg/errs"
 )
 
 func TestNetworkL1_ListAll(t *testing.T) {
@@ -60,4 +61,39 @@ func TestNetworkL1_ListAll(t *testing.T) {
 	assert.Equal(t, "10.0.1.0/24", items[1].Subnet)
 	assert.Equal(t, "mvm-br1", items[1].Bridge)
 	assert.Equal(t, "10.0.1.1", items[1].IPv4Gateway)
+}
+
+func TestNetworkL1_SetDefaultPreservesSelectionWhenTargetIsUnavailable(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []string{"unavailable", "retired", "removed"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := t.Context()
+			repo := network.NewRepository(testutil.NewInMemoryDB(t))
+			for _, id := range []string{"previous", "target"} {
+				require.NoError(t, repo.Upsert(ctx, &model.NetworkItem{
+					ID: id, Name: id, Subnet: "10.0.0.0/24", IPv4Gateway: "10.0.0.1", IsPresent: true,
+				}))
+			}
+			require.NoError(t, repo.SetDefault(ctx, "previous"))
+
+			selected, err := repo.Get(ctx, "target")
+			require.NoError(t, err)
+			require.NotNil(t, selected)
+			switch tc {
+			case "unavailable":
+				require.NoError(t, repo.UpdateManyIsPresent(ctx, []string{selected.ID}, false))
+			case "retired":
+				require.NoError(t, repo.SoftDelete(ctx, selected.ID))
+			case "removed":
+				require.NoError(t, repo.Delete(ctx, selected.ID))
+			}
+			var domainErr *errs.DomainError
+			require.ErrorAs(t, repo.SetDefault(ctx, selected.ID), &domainErr)
+			assert.Equal(t, errs.CodeNetworkNotFound, domainErr.Code)
+			stored, err := repo.GetDefault(ctx)
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			assert.Equal(t, "previous", stored.ID)
+		})
+	}
 }

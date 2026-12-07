@@ -139,8 +139,9 @@ func (plan namedRoutingPlan) inspect(ctx context.Context, adapter *directRouteNe
 	routes, err := adapter.execute(ctx, fd, netlink.Message{
 		Header: netlink.Header{Type: unix.RTM_GETROUTE, Flags: netlink.Request | netlink.Dump}, Data: data,
 	})
-	// A previously unused table does not exist in the kernel.
-	if errors.Is(err, unix.ENOENT) {
+	// A previously unused table does not exist in the kernel. A joined transport or close error
+	// also makes the absence unproven.
+	if err == unix.ENOENT {
 		return state, nil
 	}
 	if err != nil {

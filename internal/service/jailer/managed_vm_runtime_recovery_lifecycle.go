@@ -22,19 +22,8 @@ func resolveCleanupManagedVMRuntimeLocked(ctx context.Context, state *cleanupLea
 	}
 	privateRuntime, err := openPrivateVMRuntime(ctx, state.record, false)
 	if err != nil {
-		if privateRuntime != nil {
-			err = appendInstanceOperationError(
-				err,
-				"close rejected private runtime",
-				closeManagedVMRuntimeFDs(
-					context.WithoutCancel(ctx),
-					privateRuntime.state.deps,
-					privateRuntime.state.retained,
-				),
-			)
-		}
 		if runtimeDirectory != nil {
-			// Reopen is read-only; close its retained descriptors without removing live output.
+			// Release the reopened descriptors without removing the final runtime directory.
 			err = appendInstanceOperationError(
 				err,
 				"close operator runtime after private recovery error",

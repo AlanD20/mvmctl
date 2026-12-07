@@ -24,6 +24,11 @@ func (op *Operation) VMToHostTrafficPolicyEnsure(
 	}
 	request := vmHostTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyVMHostTrafficPolicy(ctx, request)
 	if err != nil {
 		return nil, err
@@ -53,6 +58,11 @@ func (op *Operation) VMToHostTrafficPolicyRemoveOwned(
 	}
 	request := vmHostTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := op.trafficPolicyClient.RemoveVMHostTrafficPolicy(ctx, request); err != nil {
 		return err
 	}
@@ -68,15 +78,15 @@ func (op *Operation) VMToHostTrafficPolicyRemoveOwned(
 func (op *Operation) environmentVMToHostIntent(
 	ctx context.Context, input inputs.VMToHostTrafficPolicyCreateInput,
 ) (*model.VMToHostTrafficAllowIntent, error) {
-	source, err := input.ResolveSourceVM(ctx, op.Repos.VM)
+	protocol, first, last, err := input.ResolvedTraffic()
+	if err != nil {
+		return nil, err
+	}
+	source, err := op.trafficPolicyVM(ctx, input.SourceVM)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := op.trafficPolicyNetwork(ctx, string(source.NetworkID)); err != nil {
-		return nil, err
-	}
-	protocol, first, last, err := input.ResolvedTraffic()
-	if err != nil {
 		return nil, err
 	}
 	timestamp := time.Now().UTC().Format(time.RFC3339)
@@ -102,6 +112,11 @@ func (op *Operation) NetworkToHostTrafficPolicyEnsure(
 	}
 	request := networkHostTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyNetworkHostTrafficPolicy(ctx, request)
 	if err != nil {
 		return nil, err
@@ -131,6 +146,11 @@ func (op *Operation) NetworkToHostTrafficPolicyRemoveOwned(
 	}
 	request := networkHostTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := op.trafficPolicyClient.RemoveNetworkHostTrafficPolicy(ctx, request); err != nil {
 		return err
 	}
@@ -146,15 +166,15 @@ func (op *Operation) NetworkToHostTrafficPolicyRemoveOwned(
 func (op *Operation) environmentNetworkToHostIntent(
 	ctx context.Context, input inputs.NetworkToHostTrafficPolicyCreateInput,
 ) (*model.NetworkToHostTrafficAllowIntent, error) {
-	source, err := input.ResolveSourceNetwork(ctx, op.Repos.Network)
-	if err != nil {
-		return nil, err
-	}
-
 	protocol, first, last, err := input.ResolvedTraffic()
 	if err != nil {
 		return nil, err
 	}
+	source, err := op.trafficPolicyNetwork(ctx, input.SourceNetwork)
+	if err != nil {
+		return nil, err
+	}
+
 	timestamp := time.Now().UTC().Format(time.RFC3339)
 	intent := &model.NetworkToHostTrafficAllowIntent{
 		SourceNetworkID: source.ID, Protocol: protocol, DestinationPortStart: first, DestinationPortEnd: last,

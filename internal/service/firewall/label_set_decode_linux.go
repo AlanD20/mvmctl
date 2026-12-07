@@ -145,7 +145,7 @@ func decodeStaticLabelSetElements(
 		}
 		raw := attrs[unix.NFTA_SET_ELEM_LIST_ELEMENTS].Data
 		for len(raw) != 0 {
-			if len(raw) < 4 || len(set.keys) >= maxKernelObservationRules {
+			if len(raw) < 4 || len(set.keys) >= maxKernelObservationSetElements {
 				return labelAddressSet{}, invalidKernelObservation("static label set elements exceed framing limits")
 			}
 			length := int(binary.NativeEndian.Uint16(raw[:2]))

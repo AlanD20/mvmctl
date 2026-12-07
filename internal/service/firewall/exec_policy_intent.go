@@ -40,6 +40,21 @@ func (policy ExecPolicyIntent) identity() (string, error) {
 }
 
 func (policy ExecPolicyIntent) validate(records vmLabelRecords) error {
+	if err := policy.validateIdentity(); err != nil {
+		return err
+	}
+	for _, endpoint := range []VMPolicyEndpoint{policy.Source, policy.Destination} {
+		if endpoint.VMID != "" {
+			record, found := records[endpoint.VMID]
+			if !found || record.OwnerUID != policy.OwnerUID || record.Retired {
+				return invalidGeneration("exec policy references an unowned or retired VM")
+			}
+		}
+	}
+	return nil
+}
+
+func (policy ExecPolicyIntent) validateIdentity() error {
 	if policy.OwnerUID == 0 || policy.Incarnation == "" || !validPolicyOwnership(policy.ClaimID, policy.Incarnation) {
 		return invalidGeneration("invalid exec policy ownership")
 	}
@@ -52,12 +67,6 @@ func (policy ExecPolicyIntent) validate(records vmLabelRecords) error {
 	for _, endpoint := range []VMPolicyEndpoint{policy.Source, policy.Destination} {
 		if err := validateLabelPolicyEndpoint(endpoint, policy.OwnerUID); err != nil {
 			return err
-		}
-		if endpoint.VMID != "" {
-			record, found := records[endpoint.VMID]
-			if !found || record.OwnerUID != policy.OwnerUID || record.Retired {
-				return invalidGeneration("exec policy references an unowned or retired VM")
-			}
 		}
 	}
 	expected, err := policy.identity()

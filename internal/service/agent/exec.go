@@ -195,26 +195,30 @@ func handleExecCommand(
 	}
 
 	var cmd *exec.Cmd
+	var commandErr error
+	sourcePIDFD := -1
 	if req.Type == requestTypeReady {
-		var err error
-		cmd, err = newReadyCommand(ctx, req.Command, req.User)
-		if err != nil {
-			connMu.Lock()
-			_ = writeFrame(conn, &execResponse{
-				ID: req.ID, Type: responseTypeResult, Status: -1, Error: err.Error(),
-			})
-			connMu.Unlock()
-			return
-		}
+		cmd, commandErr = newReadyCommand(ctx, req.Command, req.User)
+	} else if binding != nil {
+		cmd, commandErr = newSourceCommand(ctx, req.Command, req.User, binding.account, &sourcePIDFD)
 	} else if req.User != "" && req.User != "root" {
 		// Run as a different user via su.
 		cmd = exec.CommandContext(ctx, "su", "-", req.User, "-c", req.Command)
 	} else {
 		cmd = exec.CommandContext(ctx, "sh", "-c", req.Command)
 	}
-	sourcePIDFD := -1
-	if binding != nil {
-		configureSourceCommand(cmd, &sourcePIDFD)
+	if commandErr != nil {
+		message := commandErr.Error()
+		if binding != nil {
+			slog.Error("source command setup failed", "id", req.ID, "error", commandErr)
+			message = "source session unavailable"
+		}
+		connMu.Lock()
+		_ = writeFrame(conn, &execResponse{
+			ID: req.ID, Type: responseTypeResult, Status: -1, Error: message,
+		})
+		connMu.Unlock()
+		return
 	}
 
 	// Use streaming writers that emit JSON frames in real time.
@@ -350,7 +354,11 @@ func handleExecCommand(
 func configureSourceCommand(cmd *exec.Cmd, pidFD *int) {
 	// CRITICAL: The new session is the stable root of the only process tree
 	// allowed to claim this source transport.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, PidFD: pidFD}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setsid = true
+	cmd.SysProcAttr.PidFD = pidFD
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return os.ErrProcessDone

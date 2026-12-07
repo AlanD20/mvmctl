@@ -14,6 +14,7 @@ import (
 	"mvmctl/internal/lib/workflow"
 	"mvmctl/pkg/api"
 	"mvmctl/pkg/api/inputs"
+	"mvmctl/pkg/errs"
 )
 
 // CPState is the persisted state for a copy step.
@@ -57,20 +58,33 @@ func (s *CopyStep) Apply(
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "copying files"})
 	stepProgress := func(e event.Progress) { e.Phase = s.Name(); onProgress(e) }
 	input := s.input
-	input.Sources = append([]string(nil), s.input.Sources...)
-	var err error
-	for i, path := range input.Sources {
-		input.Sources[i], err = resolveCopyReference(state, path)
+	for _, path := range input.Sources {
+		endpoint, err := resolveCopyReference(state, path)
 		if err != nil {
 			return err
 		}
+		if endpoint != nil {
+			if len(input.Sources) != 1 {
+				return errs.New(errs.CodeCPError, "a VM source must be the only copy source")
+			}
+			input.ExactSource = endpoint
+			input.Sources = nil
+		}
 	}
-	input.Dest, err = resolveCopyReference(state, input.Dest)
+	var err error
+	input.ExactDest, err = resolveCopyReference(state, input.Dest)
 	if err != nil {
 		return err
 	}
-	if _, err := s.op.CPCopy(ctx, input, event.FormatProgress(stepProgress)); err != nil {
+	if input.ExactDest != nil {
+		input.Dest = ""
+	}
+	result, err := s.op.CPCopy(ctx, input, event.FormatProgress(stepProgress))
+	if err != nil {
 		return err
+	}
+	if result == nil {
+		return errs.New(errs.CodeInternal, "guest copy returned no result")
 	}
 
 	source := ""

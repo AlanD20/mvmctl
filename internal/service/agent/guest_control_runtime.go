@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -29,12 +28,11 @@ func (a *Agent) runGuestControl(ctx context.Context) {
 		slog.Warn("guest control unavailable: configured exec port conflicts with dedicated control port")
 		return
 	}
-	rawHost, err := listenVsock(infra.GuestControlVsockPort)
+	host, err := listenVsock(infra.GuestControlVsockPort)
 	if err != nil {
 		slog.Warn("guest control unavailable: dedicated vsock port cannot listen")
 		return
 	}
-	host := &guestControlVsockListener{listener: rawHost}
 	defer host.Close()
 	local, cleanup, err := listenGuestControlLocal()
 	if err != nil {
@@ -160,24 +158,4 @@ func listenGuestControlLocalAt(directory int) (*net.UnixListener, error) {
 		return nil, errors.New("control socket ownership differs")
 	}
 	return listener, nil
-}
-
-// guestControlVsockListener closes exactly once and wakes the raw blocking accept before releasing its descriptor.
-// The existing configurable exec listener remains unchanged.
-type guestControlVsockListener struct {
-	listener *vsockListener
-	once     sync.Once
-	closeErr error
-}
-
-func (listener *guestControlVsockListener) Accept() (net.Conn, error) {
-	return listener.listener.Accept()
-}
-func (listener *guestControlVsockListener) Addr() net.Addr { return listener.listener.Addr() }
-func (listener *guestControlVsockListener) Close() error {
-	listener.once.Do(func() {
-		_ = unix.Shutdown(listener.listener.fd, unix.SHUT_RDWR)
-		listener.closeErr = listener.listener.Close()
-	})
-	return listener.closeErr
 }

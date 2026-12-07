@@ -11,9 +11,10 @@ import (
 	"sort"
 	"strings"
 
+	"mvmctl/internal/lib/guestcontrolwire"
+
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
-	"mvmctl/internal/lib/guestcontrolwire"
 )
 
 const guestControlAliasRecordLimit = 4096
@@ -75,7 +76,10 @@ func decodeGuestControlAliasReceipt(raw []byte) (guestControlAliasReceipt, error
 	return record, nil
 }
 
-type guestControlAliasStore struct{ directory int }
+type guestControlAliasStore struct {
+	directory     int
+	syncDirectory func(int) error
+}
 
 func openGuestControlAliasStore() (*guestControlAliasStore, error) {
 	directory, err := unix.Openat2(unix.AT_FDCWD, "/run/mvm-agent", &unix.OpenHow{
@@ -104,7 +108,7 @@ func openGuestControlAliasStoreAt(parent int) (*guestControlAliasStore, error) {
 		_ = unix.Close(directory)
 		return nil, errors.New("guest alias directory is unsafe")
 	}
-	return &guestControlAliasStore{directory: directory}, nil
+	return &guestControlAliasStore{directory: directory, syncDirectory: unix.Fsync}, nil
 }
 func (store *guestControlAliasStore) close() error { return unix.Close(store.directory) }
 func (store *guestControlAliasStore) read(
@@ -220,55 +224,55 @@ func (store *guestControlAliasStore) list(ctx context.Context) ([]guestControlAl
 }
 func (store *guestControlAliasStore) put(
 	ctx context.Context, record guestControlAliasReceipt, previous *guestControlAliasReceipt,
-) error {
+) (bool, error) {
 	raw, err := encodeGuestControlAliasReceipt(record)
 	if err != nil {
-		return err
+		return false, err
 	}
 	before, evidence, found, err := store.read(ctx, record.Resource)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if previous == nil && found || previous != nil && (!found || before != *previous) {
-		return errors.New("guest alias receipt CAS changed")
+		return false, errors.New("guest alias receipt CAS changed")
 	}
 	id, err := uuid.NewRandom()
 	if err != nil {
-		return err
+		return false, err
 	}
 	name := "." + id.String() + ".tmp"
 	fd, err := unix.Openat(store.directory, name,
 		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unix.Unlinkat(store.directory, name, 0)
 	file := os.NewFile(uintptr(fd), "guest-alias-candidate")
 	if err := unix.Fchown(fd, 0, 0); err != nil {
 		_ = file.Close()
-		return err
+		return false, err
 	}
 	if err := unix.Fchmod(fd, 0600); err != nil {
 		_ = file.Close()
-		return err
+		return false, err
 	}
 	if written, err := file.Write(raw); err != nil || written != len(raw) {
 		_ = file.Close()
-		return errors.New("guest alias receipt write failed")
+		return false, errors.New("guest alias receipt write failed")
 	}
 	if err := file.Sync(); err != nil {
 		_ = file.Close()
-		return err
+		return false, err
 	}
 	if err := file.Close(); err != nil {
-		return err
+		return false, err
 	}
 	observed, stat, exists, err := store.read(ctx, record.Resource)
 	if err != nil || exists != found || found && (observed != before || !sameGuestControlAliasFile(evidence, stat)) {
-		return errors.New("guest alias receipt publication evidence changed")
+		return false, errors.New("guest alias receipt publication evidence changed")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	if !found {
 		err = unix.Renameat2(store.directory, name, store.directory, record.Resource+".json", unix.RENAME_NOREPLACE)
@@ -276,23 +280,48 @@ func (store *guestControlAliasStore) put(
 		err = unix.Renameat(store.directory, name, store.directory, record.Resource+".json")
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	return unix.Fsync(store.directory)
+	return true, store.syncDirectory(store.directory)
 }
-func (store *guestControlAliasStore) remove(ctx context.Context, record guestControlAliasReceipt) error {
-	observed, _, found, err := store.read(ctx, record.Resource)
+
+// seal checks the exact canonical state on both sides of the directory sync.
+func (store *guestControlAliasStore) seal(
+	ctx context.Context, resource string, expected *guestControlAliasReceipt,
+) error {
+	record, before, found, err := store.read(ctx, resource)
 	if err != nil {
 		return err
 	}
-	if !found {
-		return nil
+	if expected == nil && found || expected != nil && (!found || record != *expected) {
+		return errors.New("unsealed guest alias receipt changed")
 	}
-	if observed != record {
-		return errors.New("guest alias removal receipt changed")
-	}
-	if err := unix.Unlinkat(store.directory, record.Resource+".json", 0); err != nil {
+	if err := store.syncDirectory(store.directory); err != nil {
 		return err
 	}
-	return unix.Fsync(store.directory)
+	observed, after, exists, err := store.read(ctx, resource)
+	if err != nil {
+		return err
+	}
+	if found != exists || found && (observed != record || !sameGuestControlAliasFile(before, after)) {
+		return errors.New("guest alias receipt changed while sealing directory")
+	}
+	return nil
+}
+
+func (store *guestControlAliasStore) remove(ctx context.Context, record guestControlAliasReceipt) (bool, error) {
+	observed, _, found, err := store.read(ctx, record.Resource)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return true, store.seal(ctx, record.Resource, nil)
+	}
+	if observed != record {
+		return false, errors.New("guest alias removal receipt changed")
+	}
+	if err := unix.Unlinkat(store.directory, record.Resource+".json", 0); err != nil {
+		return false, err
+	}
+	return true, store.syncDirectory(store.directory)
 }

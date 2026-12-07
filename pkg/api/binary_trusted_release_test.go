@@ -15,11 +15,13 @@ import (
 
 	"mvmctl/internal/core/binary"
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/logging"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/system"
 	"mvmctl/internal/service/jailer"
 	"mvmctl/internal/testutil"
 	"mvmctl/pkg/api/inputs"
+	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
 )
 
@@ -610,8 +612,44 @@ func TestBinaryPruneStopsOnExactRootErrorAfterReconciledVersions(t *testing.T) {
 
 	removed, err := op.BinaryPrune(t.Context(), false, false)
 	assert.Equal(t, []string{"1.15.1"}, removed)
-	assert.Same(t, wantErr, err)
+	require.ErrorIs(t, err, wantErr)
+	var failure *results.MutationBatchError
+	require.ErrorAs(t, err, &failure)
+	require.Len(t, failure.Outcomes, 2)
+	assert.Equal(t, "1.16.1", failure.Outcomes[1].ID)
 	assert.Equal(t, 2, removeCalls)
+}
+
+func TestBinaryPruneRetainsConfirmedAbsenceOnProjectionFailure(t *testing.T) {
+	architecture := system.RuntimeArch()
+	const releaseVersion = "1.16.1"
+	baseRepo := testutil.NewBinaryRepo()
+	pair := binaryPairFromTrustedRelease(trustedReleaseResult(jailer.TrustedReleaseInstallRequest{
+		Slot: jailer.ReleaseSlot{Version: releaseVersion, Architecture: architecture},
+	}, jailer.TrustedReleaseInstalled))
+	require.NoError(t, baseRepo.ReplaceReleaseProjection(t.Context(), architecture, releaseVersion, pair, false))
+	projectionErr := errors.New("projection unavailable")
+	repo := &orderedBinaryProjectionRepo{Repository: baseRepo, removeErr: projectionErr}
+	root := &fakeTrustedReleaseClient{
+		remove: func(context.Context, jailer.TrustedReleaseRemoveRequest) (jailer.TrustedReleaseRemoveResult, error) {
+			return jailer.TrustedReleaseRemoveResult{Removed: false}, nil
+		},
+	}
+	op := &Operation{Repos: Repos{Binary: repo}, trustedReleaseClient: root}
+
+	removed, err := op.BinaryPrune(t.Context(), false, false)
+	require.ErrorIs(t, err, projectionErr)
+	assert.Empty(t, removed)
+	var batch *results.MutationBatchError
+	require.ErrorAs(t, err, &batch)
+	require.Len(t, batch.Outcomes, 1)
+	outcome := batch.Outcomes[0]
+	assert.Equal(t, releaseVersion, outcome.ID)
+	assert.Equal(t, results.MutationAbsent, outcome.Effect)
+	var domain *errs.DomainError
+	require.ErrorAs(t, outcome.Err, &domain)
+	assert.Equal(t, errs.CodeDatabaseError, domain.Code)
+	assert.Equal(t, map[string]any{"root_outcome": false, "state_repair_required": true}, domain.Details)
 }
 
 func TestBinaryPruneRemovesEachReleaseSlotOnce(t *testing.T) {
@@ -639,6 +677,77 @@ func TestBinaryPruneRemovesEachReleaseSlotOnce(t *testing.T) {
 	assert.Equal(t, 1, removeCalls)
 }
 
+func TestBinaryPruneSkipsRetainedAndAbsentSlotsAndContinues(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		t.Run(fmt.Sprintf("preview=%t", dryRun), func(t *testing.T) {
+			architecture := system.RuntimeArch()
+			repo := testutil.NewBinaryRepo()
+			manifest := make(map[string]jailer.TrustedReleaseManifestProjection)
+			for index, version := range []string{"1.15.1", "1.16.1", "1.17.1", "1.18.1"} {
+				claim := trustedReleaseResult(jailer.TrustedReleaseInstallRequest{
+					Slot: jailer.ReleaseSlot{Version: version, Architecture: architecture},
+				}, jailer.TrustedReleaseInstalled)
+				pair := binaryPairFromTrustedRelease(claim)
+				createdAt := fmt.Sprintf("2026-01-01T00:00:0%dZ", index)
+				pair.Firecracker.CreatedAt, pair.Jailer.CreatedAt = createdAt, createdAt
+				require.NoError(
+					t,
+					repo.ReplaceReleaseProjection(t.Context(), architecture, version, pair, version == "1.18.1"),
+				)
+				if version != "1.16.1" {
+					manifest[version] = jailer.TrustedReleaseManifestProjection{
+						ArchiveSHA256: claim.ArchiveSHA256, Firecracker: claim.Firecracker, Jailer: claim.Jailer,
+					}
+				}
+			}
+			root := &fakeTrustedReleaseClient{}
+			root.observe = func(_ context.Context, req jailer.TrustedReleaseObserveRequest) (jailer.TrustedReleaseObserveResult, error) {
+				var observations []jailer.TrustedReleaseObservation
+				for _, slot := range req.Slots {
+					entry := jailer.TrustedReleaseObservation{Slot: slot, State: "absent"}
+					if present, ok := manifest[slot.Version]; ok {
+						entry.State, entry.Manifest = "present", &present
+						if req.RemovalEligibility {
+							entry.Removal = jailer.TrustedReleaseRemovable
+							if slot.Version == "1.15.1" {
+								entry.Removal = jailer.TrustedReleaseRetained
+							}
+						}
+					}
+					observations = append(observations, entry)
+				}
+				return jailer.TrustedReleaseObserveResult{Releases: observations}, nil
+			}
+			root.remove = func(_ context.Context, req jailer.TrustedReleaseRemoveRequest) (jailer.TrustedReleaseRemoveResult, error) {
+				version := req.Slot.Version
+				if version == "1.15.1" {
+					return jailer.TrustedReleaseRemoveResult{}, errs.New(errs.CodeVMStateInvalid,
+						"release is referenced by privileged VM authority", errs.WithClass(errs.ClassConflict),
+						errs.WithDetails(map[string]any{"release_in_use": true}))
+				}
+				_, present := manifest[version]
+				delete(manifest, version)
+				return jailer.TrustedReleaseRemoveResult{Removed: present}, nil
+			}
+			op := &Operation{Repos: Repos{Binary: repo}, trustedReleaseClient: root}
+			removed, err := op.BinaryPrune(t.Context(), dryRun, true)
+			require.NoError(t, err)
+			testutil.AssertDiff(t, []string{"1.17.1"}, removed)
+			assert.Contains(t, manifest, "1.15.1")
+			assert.Contains(t, manifest, "1.18.1")
+			assert.NotContains(t, manifest, "1.16.1")
+			if dryRun {
+				assert.Contains(t, manifest, "1.17.1")
+				return
+			}
+			assert.NotContains(t, manifest, "1.17.1")
+			item, err := repo.GetByTypeAndVersion(t.Context(), "firecracker", architecture, "1.16.1")
+			require.NoError(t, err)
+			assert.Nil(t, item, "confirmed absence should reconcile the stale projection without counting as a removal")
+		})
+	}
+}
+
 func trustedReleaseResult(
 	request jailer.TrustedReleaseInstallRequest,
 	outcome jailer.TrustedReleaseInstallOutcome,
@@ -653,5 +762,64 @@ func trustedReleaseResult(
 		Jailer: jailer.TrustedReleaseExecutableResult{
 			SHA256: strings.Repeat("c", 64), SizeBytes: 1 << 20,
 		},
+	}
+}
+
+func TestBinarySetDefaultPublishesExactSelectionInItsScope(t *testing.T) {
+	ctx := t.Context()
+	repo := binary.NewRepository(testutil.NewInMemoryDB(t))
+	arch := system.RuntimeArch()
+	otherArch := "aarch64"
+	if arch == otherArch {
+		otherArch = "x86_64"
+	}
+	previous := model.BinaryItem{
+		ID:           "previous",
+		Type:         "firecracker",
+		Architecture: arch,
+		Version:      "1.0",
+		IsPresent:    true,
+	}
+	next := model.BinaryItem{ID: "selected", Type: "firecracker", Architecture: arch, Version: "1.1", IsPresent: true}
+	other := model.BinaryItem{
+		ID: "other-arch", Type: next.Type, Architecture: otherArch, Version: next.Version, IsPresent: true,
+	}
+	jailerBinary := model.BinaryItem{
+		ID: "jailer", Type: "jailer", Architecture: arch, Version: next.Version, IsPresent: true,
+	}
+	for _, item := range []*model.BinaryItem{&previous, &next, &other, &jailerBinary} {
+		require.NoError(t, repo.Upsert(ctx, item))
+	}
+	for _, item := range []model.BinaryItem{previous, other, jailerBinary} {
+		require.NoError(t, repo.SetDefault(ctx, item.Type, item.Architecture, item.ID))
+	}
+
+	require.NoError(t, repo.UpdateManyIsPresent(ctx, []string{next.ID}, false))
+	for _, unavailable := range []model.BinaryItem{next, other, jailerBinary} {
+		var domainErr *errs.DomainError
+		err := repo.SetDefault(ctx, previous.Type, previous.Architecture, unavailable.ID)
+		require.ErrorAs(t, err, &domainErr)
+		assert.Equal(t, errs.CodeBinaryNotFound, domainErr.Code)
+		stored, err := repo.GetDefault(ctx, previous.Type, previous.Architecture)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, previous.ID, stored.ID)
+	}
+	require.NoError(t, repo.UpdateManyIsPresent(ctx, []string{next.ID}, true))
+
+	op := &Operation{Repos: Repos{Binary: repo}, AuditLog: &logging.AuditLog{}}
+	input := inputs.BinaryInput{Identifiers: []string{next.Type + ":" + next.Version}}
+	for range 2 {
+		item, err := op.BinarySetDefault(ctx, input)
+		require.NoError(t, err)
+		require.NotNil(t, item)
+		assert.Equal(t, next.ID, item.ID)
+		assert.True(t, item.IsDefault)
+	}
+	for _, item := range []model.BinaryItem{next, other, jailerBinary} {
+		stored, err := repo.GetDefault(ctx, item.Type, item.Architecture)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, item.ID, stored.ID)
 	}
 }

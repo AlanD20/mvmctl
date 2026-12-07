@@ -44,6 +44,7 @@ func TestSnapshotRestorePreflightContention(t *testing.T) {
 					require.NoError(t, entry.Release(context.Background()))
 				})
 				source := testManagedLaunchDeviceAuthority()
+				source.CgroupLimits = testManagedVMCgroupLimits()
 				makeNetworklessLaunchDeviceAuthority(&source)
 				source.VMID, source.Rootfs.logicalID = f.prepared.targetVMID, f.prepared.targetVMID
 				source.KernelID = f.prepared.metadata.Source.KernelID
@@ -139,7 +140,7 @@ func TestSnapshotRestorePreflightContention(t *testing.T) {
 				} else {
 					require.NoError(t, result.err)
 					want := model.SnapshotCaptureResult{SnapshotID: id, SourceVMID: source.VMID,
-						Mode: "disks", VCPUCount: 1, MemSizeMiB: 256, RootfsBytes: managedVMRootfsMinBytes,
+						Mode: "disks", VCPUCount: 1, MemSizeMiB: 256, RootfsBytes: managedVMRootfsMinBytes, CgroupLimits: source.CgroupLimits,
 						NetworkPlacement: model.VMNetworkPlacementNetworkless,
 						ReleaseVersion:   infra.QualifiedVMLaunchFirecrackerVersion, ReleaseArchitecture: "x86_64",
 						FirecrackerSHA256: source.FirecrackerSHA256, JailerSHA256: source.JailerSHA256,
@@ -158,7 +159,49 @@ func TestSnapshotRestorePreflightContention(t *testing.T) {
 				if diff := cmp.Diff(before, after); diff != "" {
 					t.Errorf("immutable capture metadata changed (-want +got):\n%s", diff)
 				}
+				if stage == "entry" && !cancelWait {
+					require.NoError(t, entry.Release(t.Context()))
+					testSnapshotRestoreReferenceHandoff(t, f, request)
+				}
 			})
 		}
 	}
+}
+
+func testSnapshotRestoreReferenceHandoff(
+	t *testing.T, f *snapshotRestoreBackingFixture, request VMSnapshotRequest,
+) {
+	t.Helper()
+	ctx := t.Context()
+	prepared, err := prepareSnapshotRestore(ctx, f.cache, VMSnapshotRestoreRequest{
+		SnapshotID: request.SnapshotID, VMID: f.prepared.targetVMID,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, prepared.Release(context.Background())) })
+	record := instanceRecord{
+		vmID: prepared.targetVMID, ownerUID: prepared.ownerUID,
+		lifecycle: instanceLifecycleLaunching, launchGeneration: 1,
+		launch: &instanceLaunchRecord{snapshotID: request.SnapshotID, cacheIdentity: f.cache.identity},
+	}
+	require.ErrorContains(t, prepared.publishReference(ctx, f.cache, record), "requires its registered target")
+	refs := filepath.Join(f.cachePath, protectedBackingDirectory, "snapshots", request.SnapshotID, "refs")
+	names, err := os.ReadDir(refs)
+	require.NoError(t, err)
+	assert.Empty(t, names, "unregistered preparation leaves no durable reference")
+
+	prepared.registered = true
+	t.Cleanup(func() {
+		record.lifecycle = instanceLifecycleCleaning
+		require.NoError(t, releaseRestoredSnapshotReference(context.Background(), record))
+	})
+	require.NoError(t, prepared.publishReference(ctx, f.cache, record))
+	require.NoError(t, prepared.Release(ctx))
+	require.ErrorContains(t, removeSnapshotFromStore(ctx, f.store, request.SnapshotID), "retained by a restored VM")
+
+	record.lifecycle = instanceLifecycleCleaning
+	require.NoError(t, releaseRestoredSnapshotReference(ctx, record))
+	require.NoError(t, releaseRestoredSnapshotReference(ctx, record), "exact absence remains a valid cleanup suffix")
+	names, err = os.ReadDir(refs)
+	require.NoError(t, err)
+	assert.Empty(t, names, "registered cleanup retires the exact reference after preparation closes")
 }

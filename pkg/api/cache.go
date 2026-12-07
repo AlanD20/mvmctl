@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+
 	"mvmctl/internal/infra"
 	"mvmctl/internal/infra/event"
 	"mvmctl/internal/lib/authorityfs"
@@ -119,6 +120,81 @@ func (op *Operation) CachePruneVMs(ctx context.Context, dryRun bool, includeAll 
 	}
 }
 
+func (op *Operation) pruneVMs(
+	ctx context.Context, dryRun bool, includeAll bool,
+) ([]string, mutationOutcomes, error) {
+	allVMs, err := op.Repos.VM.ListAll(ctx)
+	if err != nil {
+		return nil, nil, errs.WrapMsg(errs.CodeDatabaseError, fmt.Sprintf("Failed to list VMs: %v", err), err)
+	}
+	if err := op.refreshVMRuntimeStatus(ctx, allVMs, false); err != nil {
+		return nil, nil, err
+	}
+	return pruneVMTargets(
+		ctx,
+		allVMs,
+		dryRun,
+		includeAll,
+		func(ctx context.Context, vm *model.VMItem) *errs.BatchResult {
+			return op.vmRemoveResolved(ctx, []*model.VMItem{vm}, true, nil, !includeAll)
+		},
+	)
+}
+
+func pruneVMTargets(
+	ctx context.Context,
+	vms []*model.VMItem,
+	dryRun, includeAll bool,
+	remove func(context.Context, *model.VMItem) *errs.BatchResult,
+) ([]string, mutationOutcomes, error) {
+	var removed []string
+	var outcomes mutationOutcomes
+	var failures []error
+	for _, vm := range vms {
+		if !includeAll && (vm.Status == model.VMStatusRunning || vm.Status == model.VMStatusStarting ||
+			vm.Status == model.VMStatusPaused) {
+			continue
+		}
+		if dryRun {
+			removed = append(removed, vm.Name)
+			continue
+		}
+		result := remove(ctx, vm)
+		if result.HasErrors() {
+			for _, failure := range result.Errors() {
+				cause := operationFailure(failure)
+				effect := remoteMutationFailure(cause)
+				if failure.EffectAcknowledged {
+					effect = results.MutationAcknowledged
+				} else if failure.Item == nil {
+					effect = results.MutationUnattempted
+				}
+				outcomes = append(outcomes, results.MutationOutcome{
+					ID: vm.ID, Name: vm.Name, Effect: effect, Err: cause,
+				})
+				failures = append(failures, cause)
+			}
+			continue
+		}
+		if len(result.Items) == 1 && result.Items[0].Status == string(errs.StatusSkipped) {
+			continue
+		}
+		outcomes = append(outcomes, results.MutationOutcome{
+			ID: vm.ID, Name: vm.Name, Effect: results.MutationAcknowledged,
+		})
+		removed = append(removed, vm.Name)
+	}
+	return removed, outcomes, errors.Join(failures...)
+}
+
+func operationFailure(failure errs.OperationResult) error {
+	var domain *errs.DomainError
+	if errors.As(failure.Exception, &domain) {
+		return failure.Exception
+	}
+	return failure.ToError()
+}
+
 // CachePruneNetworks prunes networks via NetworkOperation.Prune.
 func (op *Operation) CachePruneNetworks(ctx context.Context, dryRun bool, includeAll bool) ([]string, error) {
 	return op.NetworkPrune(ctx, dryRun, includeAll)
@@ -208,47 +284,18 @@ func (op *Operation) cachePruneAll(
 			}
 		}
 	}
-	// Prune each resource type — collect IDs from results.
-	var prunedIDs []string
-	var failedIDs []string
-	var failures []results.CachePruneFailure
-	var causes []error
-	collect := func(resource string, ids []string, err error) {
-		prunedIDs = append(prunedIDs, ids...)
-		if err == nil {
-			return
-		}
-		failure := results.CachePruneFailure{Resource: resource, Code: "cache.prune_failed",
-			Class: errs.ClassInternal, Message: err.Error()}
-		var de *errs.DomainError
-		if errors.As(err, &de) {
-			failure.Code, failure.Class, failure.Message = de.Code, de.Class, de.Message
-			failure.Op, failure.Entity, failure.Details = de.Op, de.Entity, de.Details
-			if de.Entity != "" {
-				failedIDs = append(failedIDs, de.Entity)
-			}
-		}
-		failures = append(failures, failure)
-		causes = append(causes, err)
-	}
-	result := func() *model.PruneAllResult {
-		return &model.PruneAllResult{PrunedIDs: prunedIDs, FailedIDs: failedIDs, HadRunningVMs: hadRunningVMs}
-	}
-	failed := func(message string) (*model.PruneAllResult, error) {
-		return result(), errs.WrapMsg(errs.CodeCacheCleanFailed, message, errors.Join(causes...),
-			errs.WithDetails(map[string]any{"failures": failures}))
-	}
-	vmIDs, err := op.VMPrune(ctx, dryRun, includeAll)
-	collect("vm", vmIDs, err)
+	report := cachePruneReport{PruneAllResult: model.PruneAllResult{HadRunningVMs: hadRunningVMs}}
+	vmIDs, vmOutcomes, err := op.pruneVMs(ctx, dryRun, includeAll)
+	report.collect("vm", vmIDs, vmOutcomes, err)
 	if err != nil {
-		return failed("VM prune failed before later cleanup")
+		return report.failure(dryRun, "VM prune failed before later cleanup")
 	}
 	var plannedSnapshots cacheSnapshotRetirements
 	if persistent != nil {
 		ids, err := op.retireCachePersistentData(ctx, persistent, dryRun)
-		collect("persistent data", ids, err)
+		report.collect("persistent data", ids, nil, err)
 		if err != nil {
-			return failed("snapshot or volume retirement failed before later cleanup")
+			return report.failure(dryRun, "snapshot or volume retirement failed before later cleanup")
 		}
 		if dryRun {
 			// Project retirement of the exact snapshots selected before pruning. Later
@@ -273,9 +320,14 @@ func (op *Operation) cachePruneAll(
 		{"binary", op.CachePruneBinaries},
 	} {
 		ids, err := stage.prune(ctx, dryRun, includeAll)
-		collect(stage.resource, ids, err)
+		var batch *results.MutationBatchError
+		if errors.As(err, &batch) {
+			report.collect(stage.resource, ids, batch.Outcomes, err)
+		} else {
+			report.collect(stage.resource, ids, nil, err)
+		}
 		if persistent != nil && err != nil {
-			return failed("cache cleanup stopped after failed " + stage.resource + " removal")
+			return report.failure(dryRun, "cache cleanup stopped after failed "+stage.resource+" removal")
 		}
 	}
 	var miscMap map[string]any
@@ -286,25 +338,83 @@ func (op *Operation) cachePruneAll(
 		// Exact image retirement already cleaned the selected cache's warm files.
 		miscMap, miscErr = op.cachePruneMisc(ctx, dryRun, cache, persistent == nil)
 	}
-	collect("misc", nil, miscErr)
+	report.collect("misc", nil, nil, miscErr)
 	if miscMap != nil {
 		if infra.IsTrue(miscMap["appliance"]) {
-			prunedIDs = append(prunedIDs, "appliance")
+			report.PrunedIDs = append(report.PrunedIDs, "appliance")
 		}
 		if infra.IsTrue(miscMap["warm_images"]) {
-			prunedIDs = append(prunedIDs, "warm_images")
+			report.PrunedIDs = append(report.PrunedIDs, "warm_images")
 		}
 		if infra.IsTrue(miscMap["guestfs_state"]) {
-			prunedIDs = append(prunedIDs, "guestfs_state")
+			report.PrunedIDs = append(report.PrunedIDs, "guestfs_state")
 		}
 		if infra.IsTrue(miscMap["stale_provision_mounts"]) {
-			prunedIDs = append(prunedIDs, "stale_provision_mounts")
+			report.PrunedIDs = append(report.PrunedIDs, "stale_provision_mounts")
 		}
 	}
-	if len(causes) > 0 {
-		return failed("one or more cache resources failed to prune")
+	if len(report.causes) > 0 {
+		return report.failure(dryRun, "one or more cache resources failed to prune")
 	}
-	return result(), nil
+	return &report.PruneAllResult, nil
+}
+
+type cachePruneReport struct {
+	model.PruneAllResult
+	failures     []results.CachePruneFailure
+	causes       []error
+	acknowledged bool
+}
+
+func (report *cachePruneReport) collectFailure(resource string, outcome results.MutationOutcome) {
+	if outcome.Effect == results.MutationAcknowledged {
+		report.acknowledged = true
+	}
+	if outcome.Err == nil {
+		return
+	}
+	failure := results.CachePruneFailure{Resource: resource, TargetID: outcome.ID, Effect: outcome.Effect,
+		Code: "cache.prune_failed", Class: errs.ClassInternal, Message: outcome.Err.Error()}
+	var de *errs.DomainError
+	if errors.As(outcome.Err, &de) {
+		failure.Code, failure.Class, failure.Message = de.Code, de.Class, de.Message
+		failure.Op, failure.Entity, failure.Details = de.Op, de.Entity, de.Details
+	}
+	target := outcome.Name
+	if target == "" {
+		target = outcome.ID
+	}
+	if target != "" && outcome.Effect == results.MutationAcknowledged {
+		report.PrunedIDs = append(report.PrunedIDs, target)
+	}
+	if target == "" {
+		target = failure.Entity
+	}
+	if target != "" {
+		report.FailedIDs = append(report.FailedIDs, target)
+	}
+	report.failures = append(report.failures, failure)
+}
+
+func (report *cachePruneReport) collect(resource string, ids []string, outcomes mutationOutcomes, err error) {
+	report.PrunedIDs = append(report.PrunedIDs, ids...)
+	if err == nil {
+		return
+	}
+	report.causes = append(report.causes, err)
+	if len(outcomes) == 0 {
+		report.collectFailure(resource, results.MutationOutcome{Err: err})
+	}
+	for _, outcome := range outcomes {
+		report.collectFailure(resource, outcome)
+	}
+}
+
+func (report *cachePruneReport) failure(dryRun bool, message string) (*model.PruneAllResult, error) {
+	partial := report.PruneAllResult
+	partial.EffectAcknowledged = !dryRun && (report.acknowledged || len(report.PrunedIDs) > 0)
+	return &partial, errs.WrapMsg(errs.CodeCacheCleanFailed, message, errors.Join(report.causes...),
+		errs.WithDetails(map[string]any{"failures": report.failures}))
 }
 
 // CacheClean performs complete cache clean.
@@ -356,7 +466,13 @@ func (op *Operation) completeCacheClean(
 	if err := cache.Preflight(ctx); err != nil {
 		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
 	}
-	acknowledgement, err := cleaner.Clean(ctx, jailer.ProtectedCacheCleanRequest{CacheRoot: op.CacheDir})
+	identity, err := cache.Identity(ctx)
+	if err != nil {
+		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
+	}
+	acknowledgement, err := cleaner.Clean(ctx, jailer.ProtectedCacheCleanRequest{
+		CacheRoot: op.CacheDir, ExpectedIdentity: identity,
+	})
 	if err != nil {
 		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
 	}

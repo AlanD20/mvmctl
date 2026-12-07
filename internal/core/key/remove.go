@@ -20,7 +20,9 @@ func (s *Service) Remove(ctx context.Context, key *model.SSHKeyItem) error {
 		if dir != nil {
 			defer dir.Close()
 		}
-		err = s.removeKey(ctx, dir, key)
+		if _, err = s.resumeKeyPublication(ctx, dir, keyPublicationRequest{}, nil); err == nil {
+			err = s.removeKey(ctx, dir, key)
+		}
 	}
 	if err != nil {
 		slog.Error("remove SSH key", "key_id", key.ID, "error", err)
@@ -42,36 +44,64 @@ func (s *Service) removeKey(ctx context.Context, dir *os.File, selected *model.S
 		key.PublicKeyPath != selected.PublicKeyPath {
 		return fmt.Errorf("key catalog entry changed before removal")
 	}
-	if dir != nil {
-		if err := s.removeManagedEntries(ctx, dir, key); err != nil {
+	entries, err := s.managedEntries(key)
+	if err != nil {
+		return err
+	}
+	var removeFiles func(context.Context) error
+	if dir != nil && len(entries) != 0 {
+		if err := s.checkManagedFileReferences(ctx, key, nil, len(entries) == 2, false); err != nil {
 			return err
 		}
+		removeFiles = func(ctx context.Context) error { return removeManagedEntries(ctx, dir, entries) }
 	}
-	return s.repo.Delete(ctx, key.ID)
+	return s.repo.Retire(ctx, key, removeFiles)
 }
 
-func (s *Service) removeManagedEntries(ctx context.Context, dir *os.File, key *model.SSHKeyItem) error {
+type managedKeyEntry struct{ name, identity string }
+
+func (s *Service) managedEntries(key *model.SSHKeyItem) ([]managedKeyEntry, error) {
+	if !isManagedKey(key) {
+		return nil, nil
+	}
 	public := key.Name + ".pub"
-	if key.ManagedKeyIdentity == externalKeyIdentity || filepath.Base(public) != public ||
-		key.PublicKeyPath != filepath.Join(s.keysDir, public) {
-		return nil
+	if filepath.Base(public) != public || key.PublicKeyPath != filepath.Join(s.keysDir, public) {
+		return nil, fmt.Errorf("invalid managed public key path")
 	}
 	switch len(key.ManagedKeyIdentity) {
-	case 0:
-		return nil
 	case keyDigestLength:
-		return removeProvenKeyEntry(ctx, dir, public, key.ManagedKeyIdentity)
+		return []managedKeyEntry{{public, key.ManagedKeyIdentity}}, nil
 	case 2 * keyDigestLength:
 		if key.PrivateKeyPath == nil || *key.PrivateKeyPath != filepath.Join(s.keysDir, key.Name) {
-			return fmt.Errorf("invalid managed key identity path")
+			return nil, fmt.Errorf("invalid managed private key path")
 		}
+		return []managedKeyEntry{
+			{key.Name, key.ManagedKeyIdentity[:keyDigestLength]},
+			{public, key.ManagedKeyIdentity[keyDigestLength:]},
+		}, nil
 	default:
-		return fmt.Errorf("invalid managed key identity")
+		return nil, fmt.Errorf("invalid managed key identity")
 	}
-	entries := []struct{ name, identity string }{
-		{key.Name, key.ManagedKeyIdentity[:keyDigestLength]},
-		{public, key.ManagedKeyIdentity[keyDigestLength:]},
+}
+
+func (s *Service) verifyManagedEntries(ctx context.Context, dir *os.File, key *model.SSHKeyItem) error {
+	entries, err := s.managedEntries(key)
+	if err != nil {
+		return err
 	}
+	for _, entry := range entries {
+		present, err := verifyKeyEntry(ctx, dir, entry.name, entry.identity)
+		if err != nil {
+			return err
+		}
+		if !present {
+			return fmt.Errorf("managed key entry %q is missing", entry.name)
+		}
+	}
+	return nil
+}
+
+func removeManagedEntries(ctx context.Context, dir *os.File, entries []managedKeyEntry) error {
 	// Preflight both entries so an existing mismatch leaves the pair intact.
 	for _, entry := range entries {
 		if _, err := verifyKeyEntry(ctx, dir, entry.name, entry.identity); err != nil {
@@ -83,5 +113,5 @@ func (s *Service) removeManagedEntries(ctx context.Context, dir *os.File, key *m
 			return fmt.Errorf("remove managed key entry %q: %w", entry.name, err)
 		}
 	}
-	return nil
+	return dir.Sync()
 }

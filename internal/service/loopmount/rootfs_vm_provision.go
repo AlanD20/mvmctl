@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/infra/provcontent"
 	"mvmctl/internal/lib/guestcontrolauth"
 	"mvmctl/internal/lib/system"
 )
@@ -94,6 +95,8 @@ type rootfsVMProvisionDeps struct {
 	close              func(context.Context, int) error
 	readDirent         func(context.Context, int, []byte) (int, error)
 	deviceBytes        func(context.Context, int) (uint64, error)
+	refreshLoopBytes   func(context.Context, int) error
+	btrfsDeviceInfo    func(context.Context, int) (rootfsBtrfsDeviceInfo, error)
 	tempName           func(context.Context) (string, error)
 	run                func(context.Context, []string, system.RunCmdOpts) (*system.RunResult, error)
 	agentBinary        func(context.Context) ([]byte, error)
@@ -178,6 +181,10 @@ func newSystemRootfsVMProvisionAdapter(
 			}
 			return uint64(size), nil
 		},
+		refreshLoopBytes: func(_ context.Context, fd int) error {
+			return unix.IoctlSetInt(fd, unix.LOOP_SET_CAPACITY, 0)
+		},
+		btrfsDeviceInfo: readRootfsBtrfsDeviceInfo,
 		tempName: func(context.Context) (string, error) {
 			var value [16]byte
 			if _, err := io.ReadFull(rand.Reader, value[:]); err != nil {
@@ -223,14 +230,13 @@ func (adapter *rootfsVMProvisionAdapter) ProvisionVM(
 	if err := filesystem.Validate(); err != nil {
 		return outcome, rootfsAtomicError("vm provisioning filesystem is invalid", err)
 	}
-	if filesystem == FilesystemXFS && plan.ResizeBytes != 0 {
-		return outcome, rootfsValidationError(
-			"managed XFS resize is unsupported; no backing or filesystem mutation was attempted",
-		)
-	}
 	admittedBytes, err := inspectRootfsProvisionLease(ctx, adapter.deps, lease)
 	if err != nil {
 		return outcome, err
+	}
+	if filesystem == FilesystemXFS && (plan.ResizeBytes > admittedBytes ||
+		lease.originallyRequestedGrow(plan.ResizeBytes)) {
+		return outcome, rootfsValidationError("managed XFS resize is unsupported; use the existing filesystem capacity")
 	}
 	if err := plan.Validate(admittedBytes); err != nil {
 		return outcome, rootfsAtomicError("vm provisioning plan is invalid", err)
@@ -275,6 +281,7 @@ func (adapter *rootfsVMProvisionAdapter) ProvisionVM(
 	mounted := false
 	mountedRootFD := -1
 	filesystemSynced := false
+	backingBytes := admittedBytes
 	targetBytes := admittedBytes
 	if plan.ResizeBytes != 0 {
 		targetBytes = plan.ResizeBytes
@@ -318,14 +325,14 @@ func (adapter *rootfsVMProvisionAdapter) ProvisionVM(
 		cleanupErr = appendRootfsProvisionCleanupError(
 			cleanupErr,
 			"sync and revalidate provisioned backing rootfs",
-			finalizeRootfsProvisionBacking(cleanupCtx, adapter.deps, lease, targetBytes),
+			finalizeRootfsProvisionBacking(cleanupCtx, adapter.deps, lease, backingBytes),
 		)
 		if tracker.modified && filesystemSynced && cleanupErr == nil && returnErr == nil {
 			tracker.durable = true
 		}
 		returnErr = appendRootfsProvisionCleanupError(returnErr, "clean up VM provisioning effects", cleanupErr)
 		outcome.state = tracker.state()
-		outcome.rootfsBytes = targetBytes
+		outcome.rootfsBytes = backingBytes
 		if returnErr != nil && outcome.state == vmProvisionEffectStateModified {
 			outcome.state = vmProvisionEffectStateModifiedDurabilityUncertain
 		}
@@ -333,11 +340,6 @@ func (adapter *rootfsVMProvisionAdapter) ProvisionVM(
 
 	if err := adapter.deps.mount(ctx, "", "/", "", rootfsInspectPrivateFlags, ""); err != nil {
 		return outcome, rootfsAtomicError("make VM provisioning mounts recursively private", err)
-	}
-	if admittedBytes < targetBytes {
-		if err := growRootfsProvisionBacking(ctx, adapter.deps, lease, targetBytes, tracker); err != nil {
-			return outcome, err
-		}
 	}
 	mountpoint, err = prepareRootfsInspectMountpoint(ctx, adapter.deps.inspectDeps())
 	if err != nil {
@@ -355,15 +357,42 @@ func (adapter *rootfsVMProvisionAdapter) ProvisionVM(
 	if err != nil {
 		return outcome, err
 	}
-	sourcePath, sourceBytes, err := activeRootfsProvisionSource(ctx, adapter.deps, source, filesystem)
+	sourcePath, sourceBytes, kind, err := activeRootfsProvisionSource(ctx, adapter.deps, source, filesystem)
 	if err != nil {
 		return outcome, err
 	}
-	if plan.ResizeBytes != 0 && sourceBytes < targetBytes {
-		return outcome, rootfsAtomicError("selected rootfs device cannot reach the requested grow target", nil)
+	if plan.ResizeBytes != 0 && kind == rootfsMountSourcePartition &&
+		(targetBytes > admittedBytes || lease.originallyRequestedGrow(targetBytes)) {
+		return outcome, rootfsValidationError("root partition cannot reach the grow target without repartitioning")
 	}
 	if err := revalidateRootfsInspectMountpoint(ctx, adapter.deps.inspectDeps(), mountpoint); err != nil {
 		return outcome, err
+	}
+	if admittedBytes < targetBytes {
+		// Linux loop capacity is expressed in 512-byte sectors. Prove the existing whole-device
+		// mapping and the target's representability before modifying the retained backing inode.
+		const sectorBytes = 512
+		if sourceBytes != admittedBytes-admittedBytes%sectorBytes || targetBytes%sectorBytes != 0 {
+			return outcome, rootfsValidationError("selected rootfs device cannot reach the requested grow target")
+		}
+		err := growRootfsProvisionBacking(ctx, adapter.deps, lease, targetBytes, tracker)
+		if tracker.modified {
+			backingBytes = targetBytes
+		}
+		if err != nil {
+			return outcome, err
+		}
+		if err := refreshRootfsProvisionLoop(ctx, adapter.deps, loop); err != nil {
+			return outcome, err
+		}
+		sourcePath, sourceBytes, _, err = activeRootfsProvisionSource(ctx, adapter.deps, source, filesystem)
+		if err != nil {
+			return outcome, err
+		}
+	}
+	convergeFilesystem := plan.ResizeBytes != 0 && kind == rootfsMountSourceRaw && filesystem != FilesystemXFS
+	if convergeFilesystem && sourceBytes != targetBytes {
+		return outcome, rootfsAtomicError("selected rootfs device capacity does not match the grow target", nil)
 	}
 	tracker.outcomeUnknown = true
 	if err := adapter.deps.mount(
@@ -382,7 +411,7 @@ func (adapter *rootfsVMProvisionAdapter) ProvisionVM(
 	if err != nil {
 		return outcome, err
 	}
-	if plan.ResizeBytes != 0 {
+	if convergeFilesystem {
 		mountedRootFD, mounted, err = convergeRootfsProvisionGrow(
 			ctx,
 			adapter.deps,
@@ -430,7 +459,8 @@ func (adapter *rootfsVMProvisionAdapter) ProvisionVM(
 func validateRootfsVMProvisionDeps(deps rootfsVMProvisionDeps) error {
 	if deps.lockOSThread == nil || deps.unlockOSThread == nil || deps.unshare == nil || deps.mount == nil ||
 		deps.unmount == nil || deps.open == nil || deps.fstatfs == nil || deps.statx == nil || deps.ftruncate == nil ||
-		deps.syncfs == nil || deps.deviceBytes == nil || deps.run == nil ||
+		deps.syncfs == nil || deps.deviceBytes == nil || deps.refreshLoopBytes == nil || deps.btrfsDeviceInfo == nil ||
+		deps.run == nil ||
 		deps.attachLoop == nil || deps.discoverPartitions == nil || deps.probeFilesystem == nil {
 		return rootfsAtomicError("vm provisioning dependencies are incomplete", nil)
 	}
@@ -529,22 +559,38 @@ func activeRootfsProvisionSource(
 	deps rootfsVMProvisionDeps,
 	source *rootfsSelectedSource,
 	filesystem Filesystem,
-) (string, uint64, error) {
+) (string, uint64, rootfsMountSourceKind, error) {
 	path, err := activeRootfsInspectSource(ctx, deps.inspectDeps(), source, filesystem)
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, err
 	}
 	state := source.state
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.released || state.fd < 0 {
-		return "", 0, rootfsAtomicError("selected rootfs source is inactive", nil)
+		return "", 0, 0, rootfsAtomicError("selected rootfs source is inactive", nil)
 	}
 	bytes, err := deps.deviceBytes(ctx, state.fd)
 	if err != nil || bytes == 0 {
-		return "", 0, rootfsAtomicError("inspect selected rootfs device capacity", err)
+		return "", 0, 0, rootfsAtomicError("inspect selected rootfs device capacity", err)
 	}
-	return path, bytes, nil
+	return path, bytes, state.kind, nil
+}
+
+func refreshRootfsProvisionLoop(ctx context.Context, deps rootfsVMProvisionDeps, loop *rootfsLoopDevice) error {
+	if err := ctx.Err(); err != nil {
+		return rootfsAtomicError("refresh grown rootfs loop capacity", err)
+	}
+	state := loop.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.released || state.fd < 0 {
+		return rootfsAtomicError("grown rootfs loop device is inactive", nil)
+	}
+	if err := deps.refreshLoopBytes(ctx, state.fd); err != nil {
+		return rootfsAtomicError("refresh grown rootfs loop capacity", err)
+	}
+	return nil
 }
 
 func pinRootfsProvisionMountedRoot(
@@ -560,7 +606,7 @@ func pinRootfsProvisionMountedRoot(
 	if err != nil {
 		return -1, rootfsAtomicError("pin mounted VM rootfs", err)
 	}
-	if _, _, err := activeRootfsProvisionSource(ctx, deps, source, filesystem); err != nil {
+	if _, _, _, err := activeRootfsProvisionSource(ctx, deps, source, filesystem); err != nil {
 		return -1, appendRootfsProvisionCleanupError(
 			err,
 			"close rejected mounted VM rootfs",
@@ -605,7 +651,7 @@ func convergeRootfsProvisionGrow(
 	tracker *rootfsProvisionTracker,
 	commandsRun *uint32,
 ) (int, bool, error) {
-	converged, err := probeRootfsProvisionCapacity(ctx, deps, source, filesystem, mountedRootFD, target)
+	converged, deviceID, err := probeRootfsProvisionCapacity(ctx, deps, source, filesystem, mountedRootFD, target)
 	if err != nil {
 		return mountedRootFD, mounted, err
 	}
@@ -616,7 +662,7 @@ func convergeRootfsProvisionGrow(
 		if err := runRootfsGrowTool(
 			ctx,
 			deps,
-			[]string{rootfsBtrfsPath, "filesystem", "resize", "max", rootfsInspectMountPath},
+			[]string{rootfsBtrfsPath, "filesystem", "resize", fmt.Sprintf("%d:max", deviceID), rootfsInspectMountPath},
 			[]int{0},
 			tracker,
 		); err != nil {
@@ -652,7 +698,7 @@ func convergeRootfsProvisionGrow(
 			return mountedRootFD, mounted, err
 		}
 		*commandsRun = *commandsRun + 1
-		if _, _, err := activeRootfsProvisionSource(ctx, deps, source, filesystem); err != nil {
+		if _, _, _, err := activeRootfsProvisionSource(ctx, deps, source, filesystem); err != nil {
 			return mountedRootFD, mounted, err
 		}
 		tracker.outcomeUnknown = true
@@ -682,7 +728,7 @@ func convergeRootfsProvisionGrow(
 			return mountedRootFD, mounted, err
 		}
 	}
-	converged, err = probeRootfsProvisionCapacity(ctx, deps, source, filesystem, mountedRootFD, target)
+	converged, _, err = probeRootfsProvisionCapacity(ctx, deps, source, filesystem, mountedRootFD, target)
 	if err != nil {
 		return mountedRootFD, mounted, err
 	}
@@ -702,23 +748,27 @@ func probeRootfsProvisionCapacity(
 	filesystem Filesystem,
 	rootFD int,
 	target uint64,
-) (bool, error) {
+) (converged bool, btrfsDeviceID uint64, err error) {
 	if filesystem != FilesystemBtrfs {
 		capacity, blockSize, err := readExtFilesystemSize(ctx, deps, source, target, false)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
-		return rootfsCapacityConverged(capacity, target, blockSize), nil
+		return rootfsCapacityConverged(capacity, target, blockSize), 0, nil
 	}
-	var stat unix.Statfs_t
-	if err := deps.fstatfs(ctx, rootFD, &stat); err != nil {
-		return false, rootfsAtomicError("probe managed VM filesystem capacity", err)
+	path, deviceBytes, _, err := activeRootfsProvisionSource(ctx, deps, source, filesystem)
+	if err != nil {
+		return false, 0, err
 	}
-	if stat.Bsize <= 0 || stat.Blocks == 0 || uint64(stat.Blocks) > math.MaxUint64/uint64(stat.Bsize) {
-		return false, rootfsAtomicError("managed VM filesystem capacity is invalid", nil)
+	info, err := deps.btrfsDeviceInfo(ctx, rootFD)
+	if err != nil {
+		return false, 0, err
 	}
-	capacity := uint64(stat.Blocks) * uint64(stat.Bsize)
-	return rootfsCapacityConverged(capacity, target, uint64(stat.Bsize)), nil
+	if info.path != path || info.id == 0 || info.bytes == 0 || info.bytes > deviceBytes ||
+		info.sectorBytes == 0 || info.bytes%info.sectorBytes != 0 {
+		return false, 0, rootfsAtomicError("mounted Btrfs device does not match the selected rootfs source", nil)
+	}
+	return rootfsCapacityConverged(info.bytes, target, info.sectorBytes), info.id, nil
 }
 
 func runRootfsGrowTool(
@@ -965,7 +1015,7 @@ func applyRootfsProvisionPlan(
 				}
 			}
 			files = append(files, rootfsProvisionFile{
-				path: rootfsAgentSystemdPath, content: rootfsAgentSystemdService(plan.Agent.Port), mode: 0644,
+				path: rootfsAgentSystemdPath, content: provcontent.AgentSystemdService(plan.Agent.Port), mode: 0644,
 			})
 		case rootfsAgentInitOpenRC:
 			for _, directory := range []string{rootfsAgentOpenRCInitPath, rootfsAgentOpenRCRunlevelPath} {
@@ -974,7 +1024,7 @@ func applyRootfsProvisionPlan(
 				}
 			}
 			files = append(files, rootfsProvisionFile{
-				path: rootfsAgentOpenRCPath, content: rootfsAgentOpenRCService(plan.Agent.Port), mode: 0755,
+				path: rootfsAgentOpenRCPath, content: provcontent.AgentOpenRCService(plan.Agent.Port), mode: 0755,
 			})
 		default:
 			return filesWritten, rootfsAtomicError("managed guest agent init layout is unsupported", nil)
@@ -1077,39 +1127,4 @@ func rootfsSSHDConfig(user string) []byte {
 		return []byte(content + "PermitRootLogin prohibit-password\n")
 	}
 	return []byte(content + "AllowUsers " + user + "\n")
-}
-
-func rootfsAgentSystemdService(port int) []byte {
-	return fmt.Appendf(nil, `[Unit]
-Description=MVM Agent
-DefaultDependencies=no
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/mvm-agent -port %d -token-file %s
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=sysinit.target
-`, port, rootfsAgentTokenPath)
-}
-
-func rootfsAgentOpenRCService(port int) []byte {
-	// Management must not wait for IP configuration or clock synchronization. Module ordering is
-	// soft so kernels with built-in virtio-vsock do not require a missing module-loader service.
-	return fmt.Appendf(nil, `#!/sbin/openrc-run
-
-description="MVM Agent"
-command=/usr/bin/mvm-agent
-command_args="-port %d -token-file %s"
-pidfile=/run/mvm-agent.pid
-command_background=true
-
-depend() {
-    need localmount
-    after modules
-    before networking chronyd cloud-init-local cloud-init cloud-config cloud-final mvm-ssh-setup
-}
-`, port, rootfsAgentTokenPath)
 }

@@ -3,8 +3,6 @@ package jailer
 import (
 	"context"
 	"errors"
-	"io"
-	"math"
 
 	"golang.org/x/sys/unix"
 )
@@ -44,6 +42,23 @@ func prepareVMRootfsExportOutput(
 	if err := entry.openDataParents(ctx, true); err != nil {
 		return nil, err
 	}
+	// Serialize export writers through their shared, pinned data root. Closing
+	// the output releases this lock after the candidate has settled or closed.
+	if err := unix.Flock(entry.dataRoot, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return nil, instanceLockContextError("VM export data", err)
+	}
+	// Under the ImageID lock, reserve only two proven-empty names in the
+	// caller's root-write-only namespace. An older or unexplained object stays untouched.
+	stage := entry.imageID + vmRootfsExportStagingSuffix
+	for _, name := range []string{entry.imageID, stage} {
+		var stat unix.Stat_t
+		if err := unix.Fstatat(entry.uidDirectory, name, &stat, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(
+			err,
+			unix.ENOENT,
+		) {
+			return nil, instanceAtomicError("VM export allocation name is not absent", err)
+		}
+	}
 	root, err := exportNode(entry.dataRoot)
 	if err != nil {
 		return nil, err
@@ -55,7 +70,7 @@ func prepareVMRootfsExportOutput(
 	entry.record = &vmRootfsExportCopyRecord{
 		Schema:       1,
 		Source:       progress,
-		Phase:        "allocating",
+		Phase:        "staging",
 		DataRoot:     root,
 		UIDDirectory: uid,
 	}
@@ -66,13 +81,10 @@ func prepareVMRootfsExportOutput(
 	if err := entry.createPresenceMarker(ctx); err != nil {
 		return nil, err
 	}
-	if err := unix.Mkdirat(entry.uidDirectory, progress.ImageID, 0700); err != nil {
+	if err := unix.Mkdirat(entry.uidDirectory, stage, 0700); err != nil {
 		return nil, err
 	}
-	if err := unix.Fsync(entry.uidDirectory); err != nil {
-		return nil, err
-	}
-	entry.directory, err = openVMRootfsExportDataDirectory(ctx, entry.uidDirectory, progress.ImageID, false)
+	entry.directory, err = entry.openStagingDirectory(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -80,9 +92,18 @@ func prepareVMRootfsExportOutput(
 	if err != nil {
 		return nil, err
 	}
-	// CRITICAL: A receiver dying before this checkpoint leaves an unknown
-	// directory, never inferred deletion authority for a later receiver.
+	// Seal the empty staging entry and its receipt before the final name can appear.
+	if err := errors.Join(unix.Fsync(entry.directory), unix.Fsync(entry.uidDirectory)); err != nil {
+		return nil, err
+	}
 	if err := entry.writeRecord(ctx); err != nil {
+		return nil, err
+	}
+	err = unix.Renameat2(entry.uidDirectory, stage, entry.uidDirectory, entry.imageID, unix.RENAME_NOREPLACE)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Fsync(entry.uidDirectory); err != nil {
 		return nil, err
 	}
 	output.fd, err = unix.Openat(entry.directory, ".", unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC, 0600)
@@ -113,87 +134,6 @@ func prepareVMRootfsExportOutput(
 		return nil, err
 	}
 	return output, nil
-}
-
-func copyVMRootfsExportBytes(ctx context.Context, source, target int, length uint64) (returnErr error) {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if length == 0 || length > math.MaxInt64 {
-		return instanceValidationError("VM export copy extent is invalid")
-	}
-	var before unix.Stat_t
-	if err := unix.Fstat(source, &before); err != nil {
-		return err
-	}
-	if before.Mode&unix.S_IFMT != unix.S_IFREG || before.Size != int64(length) || before.Nlink != 1 {
-		return instanceValidationError("VM export protected source extent is invalid")
-	}
-	// SEEK_DATA changes the shared descriptor offset; Pread/Pwrite otherwise leave it untouched.
-	sourceOffset, err := unix.Seek(source, 0, unix.SEEK_CUR)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_, restoreErr := unix.Seek(source, sourceOffset, unix.SEEK_SET)
-		returnErr = errors.Join(returnErr, restoreErr)
-	}()
-	if err := unix.Ftruncate(target, 0); err != nil {
-		return err
-	}
-	buffer := make([]byte, 1<<20)
-	for offset := uint64(0); offset < length; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// Preserve holes in the independent inode instead of allocating the VM's entire capacity.
-		// Filesystems without SEEK_DATA retain the bounded sequential-copy fallback.
-		dataOffset, err := unix.Seek(source, int64(offset), unix.SEEK_DATA)
-		if errors.Is(err, unix.ENXIO) {
-			break
-		}
-		if err == nil {
-			if dataOffset < int64(offset) || dataOffset >= int64(length) {
-				return instanceValidationError("VM export source data extent changed")
-			}
-			offset = uint64(dataOffset)
-		} else if !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTSUP) {
-			return err
-		}
-		part := buffer[:min(uint64(len(buffer)), length-offset)]
-		n, err := unix.Pread(source, part, int64(offset))
-		if err != nil || n == 0 {
-			return errors.Join(err, io.ErrUnexpectedEOF)
-		}
-		for written := 0; written < n; {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			count, err := unix.Pwrite(target, part[written:n], int64(offset)+int64(written))
-			if err != nil || count == 0 {
-				return errors.Join(err, io.ErrNoProgress)
-			}
-			written += count
-		}
-		offset += uint64(n)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// Trailing holes still require the exact logical extent, including RLIMIT_FSIZE enforcement.
-	if err := unix.Ftruncate(target, int64(length)); err != nil {
-		return err
-	}
-	var probe [1]byte
-	n, err := unix.Pread(source, probe[:], int64(length))
-	if err != nil || n != 0 {
-		return instanceAtomicError("VM export source extent changed", err)
-	}
-	var after unix.Stat_t
-	if err := unix.Fstat(source, &after); err != nil || !sameProtectedReadStat(before, after) {
-		return instanceAtomicError("VM export source changed during copy", err)
-	}
-	return unix.Fsync(target)
 }
 
 func (output *vmRootfsExportOutput) publish(ctx context.Context, length uint64) (VMRootfsExportResult, error) {

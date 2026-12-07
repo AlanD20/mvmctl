@@ -3,6 +3,7 @@ package jailer
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 
@@ -32,8 +33,9 @@ type preparedSnapshotRestore struct {
 	backingsPrepared bool
 	resume           bool
 	registered       bool
+	completed        bool
 	noCommit         bool
-	referenceCreated bool
+	sourceDirectory  *os.File
 	released         bool
 	releaseErr       error
 }
@@ -49,15 +51,25 @@ func prepareSnapshotRestore(
 	ctx context.Context,
 	cache *managedCacheLease,
 	request VMSnapshotRestoreRequest,
-) (_ *preparedSnapshotRestore, returnErr error) {
+) (prepared *preparedSnapshotRestore, returnErr error) {
 	store, entry, err := openRestoreSnapshotEntry(ctx, cache, request.SnapshotID)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { returnErr = errors.Join(returnErr, store.Release(context.WithoutCancel(ctx))) }()
-	defer func() { returnErr = errors.Join(returnErr, entry.Release(context.WithoutCancel(ctx))) }()
+	var candidate *preparedSnapshotRestore
+	defer func() {
+		cleanupCtx := context.WithoutCancel(ctx)
+		returnErr = errors.Join(returnErr, entry.Release(cleanupCtx), store.Release(cleanupCtx))
+		if returnErr != nil {
+			returnErr = errors.Join(returnErr, candidate.Release(cleanupCtx))
+			prepared = nil
+		}
+	}()
 	metadata, err := entry.readRecord(ctx, cache.ownerUID)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateManagedVMCgroupLimits(metadata.Source.CgroupLimits); err != nil {
 		return nil, err
 	}
 	if protectedCacheIdentity(metadata.Source.Rootfs.cacheIdentity) != protectedCacheIdentity(cache.identity) {
@@ -68,7 +80,7 @@ func prepareSnapshotRestore(
 			return nil, err
 		}
 	}
-	prepared := &preparedSnapshotRestore{
+	candidate = &preparedSnapshotRestore{
 		snapshotID:    request.SnapshotID,
 		ownerUID:      cache.ownerUID,
 		cacheIdentity: cache.identity,
@@ -79,36 +91,38 @@ func prepareSnapshotRestore(
 		artifacts:     make(map[string]int),
 		resume:        request.Resume,
 	}
-	defer func() {
-		if returnErr != nil {
-			returnErr = errors.Join(returnErr, prepared.releaseDescriptors(context.WithoutCancel(ctx)))
-		}
-	}()
 	for _, artifact := range metadata.Artifacts {
 		fd, err := entry.openArtifact(ctx, artifact)
 		if err != nil {
 			return nil, err
 		}
-		prepared.artifacts[artifact.Name] = fd
+		candidate.artifacts[artifact.Name] = fd
 		if artifact.Name == "memory" {
-			prepared.memoryFD = fd
+			candidate.memoryFD = fd
 		}
 		if artifact.Name == "vmstate" {
-			prepared.stateFD = fd
+			candidate.stateFD = fd
 		}
 	}
 	for _, source := range metadata.Source.Volumes {
-		selection := source.Selection
-		selection.ID = crypto.VolumeID(request.VMID+"-"+source.GuestDriveID, request.SnapshotID)
-		prepared.volumes = append(prepared.volumes, preparedSnapshotVolume{
+		selection := VMLaunchVolume{
+			ID:            crypto.VolumeID(request.VMID+"-"+source.GuestDriveID, request.SnapshotID),
+			Format:        model.VolumeFormatRaw,
+			ExpectedBytes: source.Selection.ExpectedBytes,
+			CacheType:     source.Selection.CacheType,
+			ReadOnly:      source.Selection.ReadOnly,
+		}
+		candidate.volumes = append(candidate.volumes, preparedSnapshotVolume{
 			guestDriveID: source.GuestDriveID, path: source.Path, selection: selection,
 		})
 	}
-	if err := entry.addRestoreReference(ctx, prepared); err != nil {
+	// Keep the admitted inode pinned across the handoff without holding the snapshot lock.
+	sourceDirectory, err := unix.FcntlInt(uintptr(entry.directoryFD), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
 		return nil, err
 	}
-	prepared.referenceCreated = true
-	return prepared, nil
+	candidate.sourceDirectory = os.NewFile(uintptr(sourceDirectory), "restore-source")
+	return candidate, nil
 }
 
 func snapshotArtifactMode(name string) uint32 {
@@ -246,7 +260,11 @@ func (prepared *preparedSnapshotRestore) prepareBackings(
 		case protectedBackingCloudInit:
 			prepared.cloudInit = lease
 		case protectedBackingVolume:
-			prepared.volumes[item.volumeIndex].backing = lease
+			volume := &prepared.volumes[item.volumeIndex]
+			volume.backing = lease
+			if err == nil {
+				err = lease.recordSnapshotDrive(ctx, prepared.targetVMID, volume.guestDriveID)
+			}
 		}
 		if lease != nil {
 			prepared.backings = append(prepared.backings, lease)
@@ -305,6 +323,10 @@ func (prepared *preparedSnapshotRestore) releaseDescriptors(ctx context.Context)
 		delete(prepared.artifacts, name)
 	}
 	prepared.memoryFD, prepared.stateFD = -1, -1
+	if prepared.sourceDirectory != nil {
+		result = errors.Join(result, prepared.sourceDirectory.Close())
+		prepared.sourceDirectory = nil
+	}
 	return result
 }
 
@@ -325,12 +347,6 @@ func (prepared *preparedSnapshotRestore) Release(ctx context.Context) error {
 		return prepared.releaseErr
 	}
 	prepared.releaseErr = prepared.releaseDescriptors(context.WithoutCancel(ctx))
-	if prepared.referenceCreated && !prepared.registered {
-		prepared.releaseErr = errors.Join(
-			prepared.releaseErr,
-			removePreparedSnapshotReference(context.WithoutCancel(ctx), prepared),
-		)
-	}
 	prepared.released = true
 	return prepared.releaseErr
 }
@@ -340,43 +356,57 @@ func (server *VMSnapshotServer) Restore(
 	ctx context.Context,
 	ownerUID, ownerGID uint32,
 	request VMSnapshotRestoreRequest,
-) (_ model.SnapshotRestoreResult, returnErr error) {
+) (result model.SnapshotRestoreResult, returnErr error) {
 	if err := request.Validate(); err != nil {
 		return model.SnapshotRestoreResult{}, err
+	}
+	defer func() {
+		if returnErr != nil && result.VMID == request.VMID {
+			returnErr = errs.WrapMsg(errs.CodeSnapshotRestoreFailed, "VM restored; restore finalization is pending",
+				returnErr, errs.WithEntity(request.VMID),
+				errs.WithDetails(map[string]any{SnapshotRestoreConfirmedDetail: true}))
+		}
+	}()
+	if request.RecoverOnly {
+		return server.recoverSnapshotRestore(ctx, instanceCaller{uid: ownerUID, gid: ownerGID}, request)
 	}
 	caller := instanceCaller{uid: ownerUID, gid: ownerGID}
 	cache, err := pinSnapshotCache(ctx, caller, request.CacheRoot)
 	if err != nil {
-		return model.SnapshotRestoreResult{}, err
+		return model.SnapshotRestoreResult{}, snapshotRestoreNoCommit(request.VMID, err)
 	}
 	defer func() { returnErr = errors.Join(returnErr, cache.Release(context.WithoutCancel(ctx))) }()
 	prepared, err := prepareSnapshotRestore(ctx, cache, request)
 	if err != nil {
-		return model.SnapshotRestoreResult{}, err
+		return model.SnapshotRestoreResult{}, snapshotRestoreNoCommit(request.VMID, err)
 	}
 	defer func() {
 		releaseErr := prepared.Release(context.WithoutCancel(ctx))
 		if returnErr != nil && prepared.noCommit && releaseErr == nil {
-			// This receipt is emitted only after the unregistered child was reaped
-			// and the protected snapshot reference was removed. A transport error
-			// cannot carry it because it has no authoritative root response.
-			returnErr = errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
-				"snapshot restore failed before VM launch committed", returnErr,
-				errs.WithDetails(map[string]any{SnapshotRestoreNoCommitDetail: true}))
+			returnErr = snapshotRestoreNoCommit(request.VMID, returnErr)
 		}
 		returnErr = errors.Join(returnErr, releaseErr)
 	}()
 	launch, err := NewVMLifecycleServer().launchSnapshot(ctx, caller, prepared.launchRequest(request.CacheRoot), prepared)
-	if err != nil {
-		return model.SnapshotRestoreResult{}, err
+	if err != nil && !prepared.completed {
+		return model.SnapshotRestoreResult{}, WithLaunchFailureReceipt(err, launch)
 	}
+	return prepared.result(launch), err
+}
+
+func (prepared *preparedSnapshotRestore) result(launch VMLaunchResult) model.SnapshotRestoreResult {
 	result := model.SnapshotRestoreResult{VMID: launch.VMID, PID: launch.PID, StartTimeTicks: launch.StartTimeTicks,
-		LaunchGeneration: launch.LaunchGeneration, Configuration: prepared.metadata.projection(!request.Resume),
+		LaunchGeneration: launch.LaunchGeneration, Configuration: prepared.metadata.projection(!prepared.resume),
 		Volumes: make([]model.SnapshotRestoredVolume, 0, len(prepared.volumes))}
 	for _, volume := range prepared.volumes {
 		result.Volumes = append(result.Volumes, model.SnapshotRestoredVolume{
 			ID: volume.selection.ID, GuestDriveID: volume.guestDriveID, Bytes: volume.selection.ExpectedBytes,
 			ReadOnly: volume.selection.ReadOnly, CacheType: volume.selection.CacheType})
 	}
-	return result, nil
+	return result
+}
+
+func snapshotRestoreNoCommit(vmID string, err error) error {
+	return errs.WrapMsg(errs.CodeSnapshotRestoreFailed, "snapshot restore did not register the target", err,
+		errs.WithEntity(vmID), errs.WithDetails(map[string]any{SnapshotRestoreNoCommitDetail: true}))
 }

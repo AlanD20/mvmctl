@@ -92,8 +92,8 @@ func (authority *instanceAuthority) observeRuntimeStatusWithDeps(
 	if err != nil || !hostBootIDPattern.MatchString(bootID) {
 		return nil, runtimeStatusUnavailableError("", "read runtime status host boot ID", err)
 	}
-	// The index excludes publication while absent records are classified. Each existing VM is observed under its
-	// own lock; keeping only one VM lock/pidfd set at a time bounds descriptors independently of batch size.
+	// The index excludes publication while classifying ownership. Each existing VM is observed under its own
+	// lock; keeping only one VM lock/pidfd set at a time bounds descriptors independently of batch size.
 	tree, err := authority.authorityTree.openJailer(ctx)
 	if err != nil {
 		return nil, err
@@ -110,11 +110,10 @@ func (authority *instanceAuthority) observeRuntimeStatusWithDeps(
 		return nil, err
 	}
 	defer func() {
-		returnErr = appendInstanceOperationError(
-			returnErr,
-			"release runtime status index",
-			indexLock.Release(context.WithoutCancel(ctx)),
-		)
+		if indexLock != nil {
+			returnErr = appendInstanceOperationError(returnErr, "release runtime status index",
+				indexLock.Release(context.WithoutCancel(ctx)))
+		}
 	}()
 	roots, found, err := openRuntimeStatusState(ctx, authority.deps, authority.policy, tree)
 	if err != nil {
@@ -154,11 +153,18 @@ func (authority *instanceAuthority) observeRuntimeStatusWithDeps(
 				directories.Release(context.WithoutCancel(ctx)))
 		}()
 	}
+	err = indexLock.Release(context.WithoutCancel(ctx))
+	indexLock = nil
+	if err != nil {
+		return nil, err
+	}
+	var absent []string
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, runtimeStatusUnavailableError(id, "runtime status context ended", err)
 		}
 		if _, owned := owners[id]; !owned {
+			absent = append(absent, id)
 			result[id] = runtimeStatusStopped
 			continue
 		}
@@ -167,6 +173,34 @@ func (authority *instanceAuthority) observeRuntimeStatusWithDeps(
 			return nil, err
 		}
 		result[id] = status
+	}
+	if len(absent) != 0 && len(owners) != 0 {
+		// Confirm missing records are still absent after waiting for any existing VM. Published claims cannot
+		// migrate between owners, so only the absent entries need a second ownership scan.
+		indexLock, err = tree.acquireIndex(ctx)
+		if err != nil {
+			return nil, err
+		}
+		newOwners, err := roots.findRuntimeStatusOwners(ctx, absent)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range absent {
+			if owner, published := newOwners[id]; published {
+				if owner != caller.uid {
+					return nil, unauthorizedInstanceError(id)
+				}
+				return nil, runtimeCensusChangedError(
+					id,
+					"VM authority appeared during runtime status observation; retry",
+				)
+			}
+		}
+		err = indexLock.Release(context.WithoutCancel(ctx))
+		indexLock = nil
+		if err != nil {
+			return nil, err
+		}
 	}
 	after, err := identity.readBootID(ctx)
 	if err != nil || after != bootID {

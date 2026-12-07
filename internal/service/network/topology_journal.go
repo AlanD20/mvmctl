@@ -3,6 +3,8 @@ package network
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,10 +83,18 @@ type topologyJournal struct {
 }
 
 func openTopologyJournal(ctx context.Context, owner *networkStoreUID, vmID VMID) (*topologyJournal, error) {
+	return openTopologyJournalMode(ctx, owner, vmID, true)
+}
+
+func openTopologyJournalMode(
+	ctx context.Context, owner *networkStoreUID, vmID VMID, create bool,
+) (*topologyJournal, error) {
 	if owner == nil || owner.stateFD < 0 || !vmIDPattern.MatchString(string(vmID)) {
 		return nil, networkAuthorityValidationError("topology journal owner or VM identity is invalid")
 	}
-	fd, err := openNetworkStoreDirectory(ctx, owner.deps, owner.stateFD, "topologies", true, owner.policy)
+	fd, err := openNetworkStoreDirectoryClassMode(
+		ctx, owner.deps, owner.stateFD, "topologies", networkStorePrivateDirectory, owner.policy, create,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +122,36 @@ func (journal *topologyJournal) read(ctx context.Context) (topologyJournalRecord
 	}
 	journal.raw, journal.evidence, journal.record = raw, evidence, record
 	return record, true, nil
+}
+
+// topologyJournalNames returns the census names without exact unpublished stages. A different VM can start
+// teardown without holding the firewall lock, so the census must neither unlink a writer's stage nor require
+// it to remain linked between enumeration and inspection. Only the canonical journal publishes ownership.
+func topologyJournalNames(ctx context.Context, store *networkStoreUID) ([]string, error) {
+	names, err := store.deps.readDirNames(ctx, store.stateFD)
+	if err != nil {
+		return nil, networkAuthorityEffectError("enumerate topology journals", err)
+	}
+	remaining := names[:0]
+	for _, name := range names {
+		if !networkStoreTempNamePattern.MatchString(name) {
+			remaining = append(remaining, name)
+			continue
+		}
+		fd, err := store.deps.openAt2(ctx, store.stateFD, name, unpublishedNetworkStageOpenHow())
+		if errors.Is(err, unix.ENOENT) {
+			continue // The writer published or aborted the stage after enumeration.
+		}
+		if err != nil {
+			return nil, networkAuthorityEffectError("open unpublished topology stage", err)
+		}
+		_, err = inspectUnpublishedNetworkStage(ctx, store, fd, maxNetworkAuthorityRecordBytes, true)
+		if err := appendNetworkAuthorityError(err, "close unpublished topology stage",
+			store.deps.close(context.WithoutCancel(ctx), fd)); err != nil {
+			return nil, err
+		}
+	}
+	return remaining, nil
 }
 
 func readTopologyJournal(
@@ -250,6 +290,29 @@ func decodeTopologyJournal(raw []byte) (topologyJournalRecord, error) {
 		return topologyJournalRecord{}, networkAuthorityCorruptError("topology journal encoding is not canonical", err)
 	}
 	return record, validateTopologyJournal(record)
+}
+
+// verifyTopologyNetworkBinding compares admitted root records for logical cleanup.
+// The network ID cannot be reused, and reboot replacement preserves its logical configuration.
+// A cross-boot match confers no authority over kernel objects.
+func verifyTopologyNetworkBinding(topology topologyJournalRecord, network networkAuthorityRecord) error {
+	if network.schemaVersion != managedNetworkSchemaVersion || network.configuration == nil ||
+		topology.OwnerUID != network.ownerUID || topology.NetworkID != string(network.networkID) ||
+		topology.Prefix != network.configuration.l3.prefix.value.String() ||
+		topology.Gateway != network.configuration.l3.gateway.value.String() {
+		return networkAuthorityCorruptError("topology network logical authority differs", nil)
+	}
+	if topology.BootID == network.bootID {
+		raw, err := encodeNetworkAuthorityRecord(network)
+		if err != nil {
+			return err
+		}
+		digest := sha256.Sum256(raw)
+		if topology.NetworkDigest != hex.EncodeToString(digest[:]) {
+			return networkAuthorityCorruptError("topology network record digest differs", nil)
+		}
+	}
+	return nil
 }
 
 func validateTopologyJournal(record topologyJournalRecord) error {

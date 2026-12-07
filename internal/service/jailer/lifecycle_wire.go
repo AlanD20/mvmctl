@@ -32,6 +32,7 @@ type VMLaunchRequest struct {
 	CacheRoot        string                   `json:"cache_root"`
 	KernelID         string                   `json:"kernel_id"`
 	RootfsBytes      uint64                   `json:"rootfs_bytes"`
+	ColdBoot         bool                     `json:"cold_boot,omitempty"`
 	Release          ReleaseSlot              `json:"release"`
 	NetworkPlacement model.VMNetworkPlacement `json:"network_placement"`
 	NetworkID        string                   `json:"network_id"`
@@ -62,6 +63,7 @@ type VMLaunchVolume struct {
 	Format        model.VolumeFormat `json:"format"`
 	ExpectedBytes uint64             `json:"expected_bytes"`
 	ReadOnly      bool               `json:"read_only"`
+	Shareable     bool               `json:"shareable,omitempty"`
 	CacheType     string             `json:"cache_type"`
 }
 
@@ -87,15 +89,19 @@ func (volume *VMLaunchVolume) UnmarshalJSON(raw []byte) error {
 			return fmt.Errorf("launch volume %s is required", name)
 		}
 	}
+	if field, exists := fields["shareable"]; exists && bytes.Equal(bytes.TrimSpace(field), []byte("null")) {
+		return fmt.Errorf("launch volume shareable must be a boolean")
+	}
 	*volume = VMLaunchVolume(value)
 	return volume.Validate()
 }
 
 // Validate rejects unsupported representations and incomplete volume intent.
 func (volume VMLaunchVolume) Validate() error {
-	_, err := newVMVolumeResourceSpec(volume.ID, volume.Format, volume.ExpectedBytes,
-		volume.private().access, volume.CacheType)
-	return err
+	if volume.Format != model.VolumeFormatRaw {
+		return managedVMResourceValidationError("managed data volumes must use raw format")
+	}
+	return validateVMVolumeResourceSpec(volume.private())
 }
 
 func (volume VMLaunchVolume) private() vmVolumeResourceSpec {
@@ -105,7 +111,7 @@ func (volume VMLaunchVolume) private() vmVolumeResourceSpec {
 	}
 	return vmVolumeResourceSpec{
 		id: vmVolumeResourceID(volume.ID), expectedBytes: volume.ExpectedBytes,
-		access: access, cacheType: volume.CacheType,
+		access: access, cacheType: volume.CacheType, shareable: volume.Shareable,
 	}
 }
 
@@ -131,11 +137,15 @@ func (request *VMLaunchRequest) UnmarshalJSON(raw []byte) error {
 			return fmt.Errorf("launch request %s is required", name)
 		}
 	}
+	if field, ok := fields["cold_boot"]; ok && bytes.Equal(bytes.TrimSpace(field), []byte("null")) {
+		return fmt.Errorf("launch request cold_boot must be a boolean")
+	}
 	*request = VMLaunchRequest(value)
 	return nil
 }
 
-// VMLaunchResult is a display projection of the committed root authority, never process-control authority.
+// VMLaunchResult identifies one root-admitted launch. Only the receiver can turn
+// this receipt into authority by matching its protected record while locked.
 type VMLaunchResult struct {
 	VMID             string `json:"vm_id"`
 	LaunchGeneration uint64 `json:"launch_generation"`
@@ -150,22 +160,43 @@ type VMCleanupRequest struct {
 
 // VMRemoveRequest binds final retirement to a VM and explicit shutdown intent.
 type VMRemoveRequest struct {
-	VMID  string `json:"vm_id"`
-	Force bool   `json:"force"`
+	VMID         string          `json:"vm_id"`
+	Force        bool            `json:"force"`
+	InactiveOnly bool            `json:"inactive_only,omitempty"`
+	Launch       *VMLaunchResult `json:"launch,omitempty"`
 }
 
 // Validate checks the closed VM selection.
 func (request VMRemoveRequest) Validate() error {
+	if request.Launch != nil {
+		return request.Launch.validateVM(request.VMID)
+	}
 	return (VMCleanupRequest{VMID: request.VMID}).Validate()
 }
 
 // UnmarshalJSON requires the caller to choose graceful or forced removal explicitly.
 func (request *VMRemoveRequest) UnmarshalJSON(raw []byte) error {
-	vmID, force, err := decodeVMLifecycleForceRequest(raw, "VM remove")
-	if err != nil {
+	var wire struct {
+		VMID         string          `json:"vm_id"`
+		Force        *bool           `json:"force"`
+		InactiveOnly *bool           `json:"inactive_only,omitempty"`
+		Launch       *VMLaunchResult `json:"launch,omitempty"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil {
 		return err
 	}
-	request.VMID, request.Force = vmID, force
+	if wire.Force == nil {
+		return instanceValidationError("VM remove force is required")
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return instanceValidationError("VM remove request has trailing JSON")
+	}
+	*request = VMRemoveRequest{VMID: wire.VMID, Force: *wire.Force, Launch: wire.Launch}
+	if wire.InactiveOnly != nil {
+		request.InactiveOnly = *wire.InactiveOnly
+	}
 	return nil
 }
 
@@ -199,6 +230,9 @@ func (request VMLaunchRequest) Validate() error {
 		if err := volume.Validate(); err != nil {
 			return err
 		}
+		if err := model.ValidateRawVolumeCapacity(volume.ExpectedBytes); err != nil {
+			return err
+		}
 		volumes = append(volumes, volume.private())
 	}
 	if err := validateVMVolumeResourceSelection(volumes); err != nil {
@@ -218,7 +252,11 @@ func (request VMLaunchRequest) Validate() error {
 		return instanceValidationError(fmt.Sprintf("vm launch requires the matching Firecracker/Jailer %s release",
 			infra.QualifiedVMLaunchFirecrackerVersion))
 	}
-	if request.RootfsBytes < managedVMRootfsMinBytes || request.RootfsBytes > managedVMRootfsMaxBytes {
+	if request.ColdBoot {
+		if request.RootfsBytes != 0 || len(request.InitialLabels) != 0 {
+			return instanceValidationError("cold launch requires retained rootfs and VM identity")
+		}
+	} else if request.RootfsBytes < managedVMRootfsMinBytes || request.RootfsBytes > managedVMRootfsMaxBytes {
 		return instanceValidationError("VM launch rootfs size is outside receiver policy")
 	}
 	switch request.NetworkPlacement {
@@ -277,7 +315,11 @@ func (request VMLaunchRequest) launchIntent(tap vmFirecrackerTapIdentity) vmFire
 
 // Validate binds a launch response to its exact request.
 func (result VMLaunchResult) Validate(request VMLaunchRequest) error {
-	if result.VMID != request.VMID || result.LaunchGeneration == 0 {
+	return result.validateVM(request.VMID)
+}
+
+func (result VMLaunchResult) validateVM(vmID string) error {
+	if !vmIDPattern.MatchString(vmID) || result.VMID != vmID || result.LaunchGeneration == 0 {
 		return instanceValidationError("VM launch response binding is invalid")
 	}
 	return validateInstanceProcessLocator(

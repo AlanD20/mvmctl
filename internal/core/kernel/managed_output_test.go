@@ -341,6 +341,7 @@ func (repo *managedOutputRepository) Delete(_ context.Context, id string) error 
 
 type managedOutputKernelStorage struct {
 	importErr      error
+	observed       jailer.ProtectedKernelImportResult
 	removeErr      error
 	removeRequests []jailer.ProtectedKernelRemoveRequest
 }
@@ -350,9 +351,16 @@ func (storage *managedOutputKernelStorage) Import(
 	request jailer.ProtectedKernelImportRequest,
 ) (jailer.ProtectedKernelImportResult, error) {
 	return jailer.ProtectedKernelImportResult{
-		KernelID: request.KernelID,
-		Imported: storage.importErr == nil,
+		KernelID:   request.KernelID,
+		Generation: 1,
+		Imported:   storage.importErr == nil,
 	}, storage.importErr
+}
+
+func (storage *managedOutputKernelStorage) Observe(
+	_ context.Context, request jailer.ProtectedKernelImportRequest,
+) (jailer.ProtectedKernelImportResult, error) {
+	return storage.observed, storage.observed.Validate(request.KernelID)
 }
 
 func (storage *managedOutputKernelStorage) Remove(
@@ -361,8 +369,9 @@ func (storage *managedOutputKernelStorage) Remove(
 ) (jailer.ProtectedKernelRemoveResult, error) {
 	storage.removeRequests = append(storage.removeRequests, request)
 	return jailer.ProtectedKernelRemoveResult{
-		KernelID: request.KernelID,
-		Removed:  storage.removeErr == nil,
+		KernelID:   request.KernelID,
+		Generation: request.Generation,
+		Removed:    storage.removeErr == nil,
 	}, storage.removeErr
 }
 

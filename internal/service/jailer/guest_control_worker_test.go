@@ -150,6 +150,65 @@ func TestGuestControlWorkerStorePublishesDurableCanonicalLifecycle(t *testing.T)
 	require.Error(t, reopened.persist(t.Context(), record), "retired generation must not replay")
 }
 
+func TestGuestControlWorkerStoreRecoversUnpublishedStages(t *testing.T) {
+	// Rationale: An interrupted first publication or replacement leaves partial data that cannot become authority.
+	for _, replacement := range []bool{false, true} {
+		name := "first publication"
+		if replacement {
+			name = "replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := guestControlWorkerStoreFixture(t)
+			record := guestControlWorkerTestRecord()
+			policy := store.directories.policy
+			ownerDir := filepath.Join(policy.rootPath, "var/lib/mvmctl/guest-control/1000")
+			var receipt GuestControlAliasAcknowledgement
+			if replacement {
+				require.NoError(t, store.persist(t.Context(), record))
+				receipt = GuestControlAliasAcknowledgement{
+					Schema:           1,
+					Principal:        record.principal(),
+					WorkerGeneration: record.Generation,
+					SessionID:        "11111111-1111-4111-8111-111111111111",
+					SnapshotID:       "22222222-2222-4222-8222-222222222222",
+					Digest:           strings.Repeat("a", 64),
+				}
+				require.NoError(t, store.writeAliasAcknowledgement(t.Context(), receipt))
+			}
+			stage, fd, err := store.createStage(t.Context())
+			require.NoError(t, err)
+			require.NoError(t, writeAllInstanceRecord(t.Context(), store.directories.deps, fd, []byte(`{"schema":`)))
+			require.NoError(t, unix.Close(fd))
+			other := filepath.Join(ownerDir, strings.Repeat("b", 32)+".mvm-instance-"+strings.Repeat("c", 32)+".tmp")
+			require.NoError(t, os.WriteFile(other, []byte("other VM stage"), 0600))
+			require.NoError(t, store.close(t.Context()))
+
+			reopened, err := openGuestControlWorkerStore(
+				t.Context(),
+				realInstanceAuthorityDeps(),
+				policy,
+				1000,
+				record.VMID,
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, reopened.close(context.Background())) })
+			require.NoFileExists(t, filepath.Join(ownerDir, stage))
+			require.FileExists(t, other, "another VM's stage is outside the retained worker lock")
+			require.Equal(t, replacement, reopened.found)
+			if replacement {
+				require.Equal(t, record, reopened.record)
+				observed, found, err := reopened.readAliasAcknowledgement(t.Context())
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, receipt, observed)
+				record.Revision++
+				record.Phase = "stopping"
+			}
+			require.NoError(t, reopened.persist(t.Context(), record))
+		})
+	}
+}
+
 func TestGuestControlWorkerStoreDetectsReboundRecordAndUnknownPublication(t *testing.T) {
 	for _, name := range []string{"record replaced", "directory sync unknown"} {
 		t.Run(name, func(t *testing.T) {
@@ -264,24 +323,34 @@ func TestGuestControlWorkerStoreRejectsForeignRecordAndHardlinkedLockWithoutRepa
 	}
 }
 
-func TestGuestControlWorkerProcessRefusesReboundPIDLocatorWithoutAdoption(t *testing.T) {
+func TestGuestControlWorkerProcessTreatsReusedPIDAsAbsent(t *testing.T) {
 	boot, err := realProcessIdentityVerifierDeps().readBootID(t.Context())
 	require.NoError(t, err)
-	record := guestControlWorkerTestRecord()
-	record.BootID = boot
-	process := guestControlWorkerTestProcess()
-	process.PID = os.Getpid()
-	process.StartTimeTicks = 1
-	record.Phase = "spawned"
-	record.Process = &process
-	fd, absent, err := reopenGuestControlWorkerProcess(t.Context(), record)
-	require.Error(t, err)
-	require.False(t, absent)
-	require.Equal(t, -1, fd)
 	self, err := unix.PidfdOpen(os.Getpid(), 0)
 	require.NoError(t, err)
 	defer unix.Close(self)
+	locator, err := deriveProcessLocatorFromPIDFD(t.Context(), self)
+	require.NoError(t, err)
+
+	record := guestControlWorkerTestRecord()
+	record.BootID = boot
+	process := guestControlWorkerTestProcess()
+	process.PID = locator.pid
+	process.StartTimeTicks = locator.startTimeTicks + 1
+	record.Phase = "spawned"
+	record.Process = &process
+	fd, absent, err := reopenGuestControlWorkerProcess(t.Context(), record)
+	require.NoError(t, err)
+	require.True(t, absent)
+	require.Equal(t, -1, fd)
 	alive, err := processPIDFDAlive(t.Context(), self)
 	require.NoError(t, err)
 	require.True(t, alive)
+
+	// A matching locator must still reject the fixture's unrelated executable identity.
+	process.StartTimeTicks = locator.startTimeTicks
+	fd, absent, err = reopenGuestControlWorkerProcess(t.Context(), record)
+	require.Error(t, err)
+	require.False(t, absent)
+	require.Equal(t, -1, fd)
 }

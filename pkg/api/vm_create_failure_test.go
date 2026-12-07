@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -104,6 +105,7 @@ func TestVMCreateFailureRetainsAttemptedSelectorsWithoutRows(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal(encoded, &failures))
 			require.Len(t, failures, tc.count)
+			var retained []string
 			for idx, failure := range failures {
 				wantName := tc.vmName
 				if idx > 0 {
@@ -114,7 +116,9 @@ func TestVMCreateFailureRetainsAttemptedSelectorsWithoutRows(t *testing.T) {
 				info, statErr := os.Stat(filepath.Join(cacheDir, "vms", failure.VMID))
 				require.NoError(t, statErr, "selector must identify the directory actually attempted")
 				require.True(t, info.IsDir())
+				retained = append(retained, failure.VMID)
 			}
+			require.ElementsMatch(t, retained, domain.Details["retained_vm_ids"])
 			if tc.count == 1 {
 				require.Equal(t, failures[0].VMID, domain.Entity)
 			} else {
@@ -168,7 +172,7 @@ func TestCollectVMCreateResultsPreservesMixedFailuresAndRecovery(t *testing.T) {
 			if atomic {
 				code = errs.CodeVMAtomicFailed
 			}
-			domain := outcome.failure(code, "batch failed")
+			domain := outcome.failure(code)
 			require.ErrorIs(t, domain, pipeErr)
 			require.ErrorIs(t, domain, cleanupErr)
 			require.Equal(t, "attempt-2", domain.Entity)
@@ -206,4 +210,163 @@ func TestCollectVMCreateResultsPreservesMixedFailuresAndRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFailedVMCreateReleasesOnlyConsumerFreeNoCloud(t *testing.T) {
+	success := &model.VMItem{ID: "confirmed"}
+	failure := errors.New("create failed")
+	databaseFailure := errors.New("persist removal failed")
+	shutdownFailure := errors.New("NoCloud grant removal unconfirmed")
+	tests := map[string]struct {
+		succeeded    bool
+		unknown      bool
+		rollback     *errs.OperationResult
+		wantStatus   vmCreateCleanupStatus
+		shutdownErr  error
+		wantRetained string
+	}{
+		"all failed before launch or cleaned": {},
+		"listener release failed":             {shutdownErr: shutdownFailure},
+		"partial batch":                       {succeeded: true, wantRetained: "confirmed"},
+		"launch not confirmed":                {unknown: true, wantRetained: "unconfirmed"},
+		"atomic rollback confirmed": {
+			succeeded: true, wantStatus: vmCreateCleaned,
+			rollback: &errs.OperationResult{Status: "success", Item: success},
+		},
+		"atomic rollback confirmed root removal before local failure": {
+			succeeded: true, wantStatus: vmCreateLocalCleanupFailed, rollback: &errs.OperationResult{
+				Status: "error", Item: success, EffectAcknowledged: true, Exception: databaseFailure,
+			},
+		},
+		"atomic rollback unconfirmed": {
+			succeeded: true, wantStatus: vmCreateCleanupUnconfirmed, rollback: &errs.OperationResult{
+				Status: "error", Item: success, Exception: errors.New("root outcome unknown"),
+			},
+			wantRetained: "confirmed",
+		},
+		"atomic rollback acknowledged an unrelated VM": {
+			succeeded: true, wantStatus: vmCreateCleanupUnconfirmed, rollback: &errs.OperationResult{
+				Status: "success", Item: &model.VMItem{ID: "replacement"},
+			},
+			wantRetained: "confirmed",
+		},
+		"atomic rollback removed successful VM but failed launch remains unknown": {
+			succeeded: true, unknown: true, wantStatus: vmCreateCleaned, rollback: &errs.OperationResult{
+				Status: "success", Item: success,
+			},
+			wantRetained: "unconfirmed",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			names := []string{"failed"}
+			results := make(chan vmCreateResult, 2)
+			attempt := vmCreateResult{vmID: "unconfirmed", err: failure, cleanup: vmCreateCleaned}
+			if tc.unknown {
+				attempt.cleanup = vmCreateCleanupUnconfirmed
+				attempt.mayUseNoCloud = true
+			}
+			results <- attempt
+			if tc.succeeded {
+				names = append(names, "created")
+				results <- vmCreateResult{idx: 1, vmID: success.ID, vm: success}
+			}
+			outcome := collectVMCreateResults(names, results, tc.rollback != nil, cancel)
+			if tc.rollback != nil {
+				outcome.recordRollback(success, *tc.rollback)
+			}
+			cancel()
+			released := false
+			outcome.finishNoCloudFailure(ctx, func(cleanup context.Context) error {
+				require.NoError(t, cleanup.Err(), "cleanup must outlive VM creation cancellation")
+				released = true
+				return tc.shutdownErr
+			})
+			require.Equal(t, tc.wantRetained == "", released)
+			err := outcome.failure(errs.CodeVMCreateFailure)
+			require.ErrorIs(t, err, failure)
+			var retained []string
+			if tc.wantStatus != "" {
+				rollback, ok := err.Details["rollback_vms"].([]vmCreateRollback)
+				require.True(t, ok)
+				require.Len(t, rollback, 1)
+				require.Equal(t, success.ID, rollback[0].VMID)
+				require.Equal(t, tc.wantStatus, rollback[0].Status)
+				if tc.wantStatus != vmCreateCleaned {
+					retained = append(retained, success.ID)
+				}
+			} else {
+				require.NotContains(t, err.Details, "rollback_vms")
+			}
+			if tc.unknown {
+				retained = append(retained, "unconfirmed")
+			}
+			if len(retained) > 0 {
+				require.Equal(t, retained, err.Details["retained_vm_ids"])
+				require.ErrorContains(t, err, "VM cleanup needs follow-up for IDs "+strings.Join(retained, ", "))
+			} else {
+				require.NotContains(t, err.Details, "retained_vm_ids")
+			}
+			if tc.shutdownErr != nil {
+				require.ErrorIs(t, err, tc.shutdownErr)
+				require.ErrorContains(t, err, "release unused NoCloud listener")
+			}
+			if tc.wantRetained != "" {
+				require.ErrorContains(t, err, "NoCloud listener retained for VM IDs "+tc.wantRetained)
+			}
+			if tc.rollback != nil && tc.rollback.Exception != nil {
+				require.ErrorIs(t, err, tc.rollback.Exception)
+			}
+		})
+	}
+}
+
+func TestAtomicVMCreateReportsMixedRollbackAfterCancellation(t *testing.T) {
+	first := &model.VMItem{ID: "original-first", Name: "batch"}
+	third := &model.VMItem{ID: "original-third", Name: "batch-3"}
+	launchErr := errs.New(errs.CodeProcessError, "launch failed")
+	transportErr := errors.New("retirement acknowledgement lost")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	results := make(chan vmCreateResult, 4)
+	results <- vmCreateResult{idx: 0, vmID: first.ID, vm: first}
+	results <- vmCreateResult{idx: 3, vmID: "failed-fourth", cleanup: vmCreateCleaned, err: launchErr}
+	go func() {
+		<-ctx.Done()
+		results <- vmCreateResult{idx: 1, vmID: "canceled-second", cleanup: vmCreateCleaned, err: ctx.Err()}
+		results <- vmCreateResult{idx: 2, vmID: third.ID, vm: third}
+	}()
+	outcome := collectVMCreateResults([]string{"batch", "batch-2", "batch-3", "batch-4"}, results, true, cancel)
+	outcome.recordRollback(first, errs.OperationResult{
+		Status: "success", Code: "vm.removed", Item: first, Message: "VM removed",
+	})
+	outcome.recordRollback(third, errs.OperationResult{
+		Status: "error", Code: string(errs.CodeVMCgroupCleanupFailed), Item: third,
+		Message: "VM retirement unconfirmed", Exception: transportErr,
+	})
+	err := outcome.failure(errs.CodeVMAtomicFailed)
+	require.ErrorIs(t, err, launchErr)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, transportErr)
+	require.Equal(t, launchErr, errs.AsDomainError(err.Err))
+	require.True(t, strings.HasPrefix(err.Message, "batch-4: launch failed"))
+
+	encoded, encodeErr := json.Marshal(err.Details)
+	require.NoError(t, encodeErr)
+	var got struct {
+		Rollback []struct {
+			VMID   string `json:"vm_id"`
+			Status string `json:"status"`
+		} `json:"rollback_vms"`
+		Retained []string `json:"retained_vm_ids"`
+	}
+	require.NoError(t, json.Unmarshal(encoded, &got))
+	require.Len(t, got.Rollback, 2)
+	require.Equal(t, first.ID, got.Rollback[0].VMID)
+	require.Equal(t, "cleaned", got.Rollback[0].Status)
+	require.Equal(t, third.ID, got.Rollback[1].VMID)
+	require.Equal(t, "unconfirmed", got.Rollback[1].Status)
+	require.Equal(t, []string{third.ID}, got.Retained)
 }

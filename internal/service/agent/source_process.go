@@ -65,13 +65,11 @@ func (a *Agent) claimSourceForPeer(ctx context.Context, conn net.Conn) (*sourceB
 			if credentials.UID != binding.account.UID || credentials.GID != binding.account.GID {
 				continue
 			}
-			match, matchErr := processDescendsFrom(
+			match, matchErr := a.processDescendsFrom(
 				waitCtx,
-				a.sourceProcesses,
 				peerPin,
 				credentials.PID,
-				binding.rootPin,
-				binding.root,
+				binding,
 			)
 			if matchErr != nil {
 				return nil, matchErr
@@ -86,6 +84,10 @@ func (a *Agent) claimSourceForPeer(ctx context.Context, conn net.Conn) (*sourceB
 		if len(matches) == 1 {
 			binding := matches[0]
 			a.sourceMu.Lock()
+			if err := waitCtx.Err(); err != nil {
+				a.sourceMu.Unlock()
+				return nil, err
+			}
 			current, exists := a.sourceBindings[binding.sessionID]
 			if !exists || current != binding || binding.claimed {
 				a.sourceMu.Unlock()
@@ -128,47 +130,68 @@ func (a *Agent) sourceBindingSnapshot() ([]*sourceBinding, bool, <-chan struct{}
 	return published, unpublished, a.sourceChanged
 }
 
-func processDescendsFrom(
+func (a *Agent) processDescendsFrom(
 	ctx context.Context,
-	effects sourceProcessEffects,
 	peerPin pinnedProcess,
 	peerPID int,
-	rootPin pinnedProcess,
-	root processIdentity,
+	binding *sourceBinding,
 ) (bool, error) {
-	if peerPin == nil || rootPin == nil {
+	if peerPin == nil || binding.rootPin == nil {
 		return false, fmt.Errorf("source process pins are required")
 	}
 	if err := peerPin.Alive(ctx); err != nil {
 		return false, fmt.Errorf("local peer is not live: %w", err)
 	}
-	if err := rootPin.Alive(ctx); err != nil {
+	if live, err := a.sourceCommandLive(ctx, binding); err != nil {
 		return false, fmt.Errorf("source command is not live: %w", err)
+	} else if !live {
+		return false, nil
 	}
-	first, firstMatch, err := sourceParentPath(ctx, effects, peerPID, root)
+	first, firstMatch, err := sourceParentPath(ctx, a.sourceProcesses, peerPID, binding.root)
 	if err != nil {
 		return false, err
 	}
 	if err := peerPin.Alive(ctx); err != nil {
 		return false, fmt.Errorf("local peer died during admission: %w", err)
 	}
-	if err := rootPin.Alive(ctx); err != nil {
+	if live, err := a.sourceCommandLive(ctx, binding); err != nil {
 		return false, fmt.Errorf("source command died during admission: %w", err)
+	} else if !live {
+		return false, nil
 	}
-	second, secondMatch, err := sourceParentPath(ctx, effects, peerPID, root)
+	second, secondMatch, err := sourceParentPath(ctx, a.sourceProcesses, peerPID, binding.root)
 	if err != nil {
 		return false, err
 	}
 	if err := peerPin.Alive(ctx); err != nil {
 		return false, fmt.Errorf("local peer died before claim: %w", err)
 	}
-	if err := rootPin.Alive(ctx); err != nil {
+	if live, err := a.sourceCommandLive(ctx, binding); err != nil {
 		return false, fmt.Errorf("source command died before claim: %w", err)
+	} else if !live {
+		return false, nil
 	}
 	if !slices.Equal(first, second) || firstMatch != secondMatch {
 		return false, fmt.Errorf("local peer process ancestry changed during admission")
 	}
 	return firstMatch, nil
+}
+
+func (a *Agent) sourceCommandLive(ctx context.Context, binding *sourceBinding) (bool, error) {
+	exited, err := binding.rootPin.Exited(ctx)
+	if err == nil {
+		return !exited, nil
+	}
+
+	// Cleanup removes the exact binding before closing its pin. An observation
+	// error for a binding still in the registry leaves its authority unresolved.
+	a.sourceMu.Lock()
+	retired := a.sourceBindings[binding.sessionID] != binding
+	a.sourceMu.Unlock()
+	if retired {
+		return false, nil
+	}
+	return false, err
 }
 
 func sourceParentPath(

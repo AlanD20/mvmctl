@@ -3,8 +3,6 @@ package network
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/netip"
 
 	"mvmctl/internal/lib/authorityfs"
@@ -21,7 +19,7 @@ func (lease *VMTopologyLease) retirePriorBoot(
 		return err
 	}
 	admittedRaw := append([]byte(nil), lease.journal.raw...)
-	network, err := lockPriorBootNetwork(ctx, lease.key.Network(), record, currentBoot)
+	network, err := lockLogicalManagedNetwork(ctx, lease.key.Network(), record, currentBoot)
 	if err != nil {
 		return err
 	}
@@ -134,9 +132,9 @@ func (lease *VMTopologyLease) requirePriorBootTopologyAbsent(ctx context.Context
 	return nil
 }
 
-// lockPriorBootNetwork retains a concrete mutation lock without admitting an old bridge as live.
-// A freshly rebootstrapped root record may replace old physical observations, but not logical L3 identity.
-func lockPriorBootNetwork(
+// lockLogicalManagedNetwork retains a concrete mutation lock without admitting a bridge as live.
+// The root record may contain physical observations from any intervening boot.
+func lockLogicalManagedNetwork(
 	ctx context.Context, key networkKey, topology topologyJournalRecord, currentBoot string,
 ) (_ *managedNetworkLease, returnErr error) {
 	lease := &managedNetworkLease{key: key}
@@ -144,7 +142,7 @@ func lockPriorBootNetwork(
 		if returnErr != nil {
 			returnErr = appendNetworkAuthorityError(
 				returnErr,
-				"release rejected prior-boot network",
+				"release rejected logical managed network",
 				lease.Release(ctx),
 			)
 		}
@@ -160,7 +158,7 @@ func lockPriorBootNetwork(
 	}
 	owner, ok := lease.owner.(*systemNetworkLockUID)
 	if !ok || owner.value == nil {
-		return nil, networkAuthorityCorruptError("prior-boot network lacks concrete mutation owner", nil)
+		return nil, networkAuthorityCorruptError("logical network lacks concrete mutation owner", nil)
 	}
 	lockKey, err := authorityfs.NewNetworkKey(string(key.networkID))
 	if err != nil {
@@ -181,29 +179,22 @@ func lockPriorBootNetwork(
 	}
 	record, found, err := lease.store.readRecord(ctx, key.networkID)
 	if err != nil || !found {
-		return nil, networkAuthorityCorruptError("prior-boot network authority is unavailable", err)
+		return nil, networkAuthorityCorruptError("logical network authority is unavailable", err)
 	}
-	if record.schemaVersion != managedNetworkSchemaVersion || record.configuration == nil ||
-		(record.bootID != topology.BootID && record.bootID != currentBoot) ||
-		record.configuration.l3.prefix.value.String() != topology.Prefix ||
-		record.configuration.l3.gateway.value.String() != topology.Gateway {
-		return nil, networkAuthorityCorruptError("prior-boot network logical authority differs", nil)
-	}
-	if record.bootID == topology.BootID {
-		raw, err := encodeNetworkAuthorityRecord(record)
-		if err != nil {
-			return nil, err
-		}
-		digest := sha256.Sum256(raw)
-		if hex.EncodeToString(digest[:]) != topology.NetworkDigest {
-			return nil, networkAuthorityCorruptError("prior-boot network record digest differs", nil)
-		}
+	if err := verifyTopologyNetworkBinding(topology, record); err != nil {
+		return nil, err
 	}
 	lease.record = record
 	namespace := newNamespaceEffect()
 	lease.host, err = retainHostLinkNamespace(ctx, namespace.deps, namespace.policy)
 	if err != nil {
 		return nil, err
+	}
+	if record.bootID == currentBoot {
+		_, identity, err := lease.host.descriptor()
+		if err != nil || identity != record.managedBridge.namespace {
+			return nil, networkAuthorityCorruptError("managed bridge host namespace changed", err)
+		}
 	}
 	return lease, nil
 }

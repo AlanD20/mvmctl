@@ -38,33 +38,37 @@ func NewVMAPIBrokerServer() *VMAPIBrokerServer {
 // WaitReady waits only for the authenticated protected API socket. It does not
 // make an HTTP request or change the VM's state.
 func (server *VMAPIBrokerServer) WaitReady(
-	ctx context.Context, ownerUID, ownerGID uint32, request VMAPIRequest,
+	ctx context.Context, ownerUID, ownerGID uint32, request VMLaunchResult,
 ) (VMAPIReadyResult, error) {
-	if _, err := server.apply(ctx, ownerUID, ownerGID, request, vmAPIReady); err != nil {
+	if err := request.validateVM(request.VMID); err != nil {
 		return VMAPIReadyResult{}, err
 	}
-	return VMAPIReadyResult{VMID: request.VMID, Ready: true}, nil
+	selection := VMAPIRequest{VMID: request.VMID}
+	if _, err := server.apply(ctx, ownerUID, ownerGID, selection, vmAPIReady, &request); err != nil {
+		return VMAPIReadyResult{}, err
+	}
+	return VMAPIReadyResult{Launch: request, Ready: true}, nil
 }
 
 // Pause applies only the fixed pause request to an authenticated Firecracker peer.
 func (server *VMAPIBrokerServer) Pause(
 	ctx context.Context, ownerUID, ownerGID uint32, request VMAPIRequest,
 ) (VMAPIResult, error) {
-	return server.apply(ctx, ownerUID, ownerGID, request, vmAPIPause)
+	return server.apply(ctx, ownerUID, ownerGID, request, vmAPIPause, nil)
 }
 
 // Resume applies only the fixed resume request to an authenticated Firecracker peer.
 func (server *VMAPIBrokerServer) Resume(
 	ctx context.Context, ownerUID, ownerGID uint32, request VMAPIRequest,
 ) (VMAPIResult, error) {
-	return server.apply(ctx, ownerUID, ownerGID, request, vmAPIResume)
+	return server.apply(ctx, ownerUID, ownerGID, request, vmAPIResume, nil)
 }
 
 // StartInstance applies the fixed InstanceStart action without spawning or configuring a process.
 func (server *VMAPIBrokerServer) StartInstance(
 	ctx context.Context, ownerUID, ownerGID uint32, request VMAPIRequest,
 ) (VMAPIResult, error) {
-	return server.apply(ctx, ownerUID, ownerGID, request, vmAPIStartInstance)
+	return server.apply(ctx, ownerUID, ownerGID, request, vmAPIStartInstance, nil)
 }
 
 func (server *VMAPIBrokerServer) apply(
@@ -72,6 +76,7 @@ func (server *VMAPIBrokerServer) apply(
 	ownerUID, ownerGID uint32,
 	request VMAPIRequest,
 	operation vmAPIOperation,
+	launch *VMLaunchResult,
 ) (_ VMAPIResult, returnErr error) {
 	if err := request.Validate(); err != nil {
 		return VMAPIResult{}, err
@@ -90,6 +95,11 @@ func (server *VMAPIBrokerServer) apply(
 			active.Release(context.WithoutCancel(ctx)))
 	}()
 	record := active.snapshot()
+	if launch != nil {
+		if err := requireLaunchReceipt(record, *launch); err != nil {
+			return VMAPIResult{}, err
+		}
+	}
 	if record.launch == nil || record.active == nil || record.active.userIDs.effective == 0 ||
 		record.active.groupIDs.effective == 0 || record.active.userIDs.effective == record.ownerUID ||
 		record.active.groupIDs.effective == record.launch.ownerGID {

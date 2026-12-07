@@ -27,7 +27,8 @@ type rootfsLease struct {
 	caller        Caller
 	cacheIdentity rootfsCacheIdentity
 	metadata      rootfsStableMetadata
-	// admittedBytes is the stable pre-effect size used to converge an interrupted grow replay.
+	// A grow replay retains the original backing size from the request and the verified pre-effect size.
+	expectedBytes   uint64
 	admittedBytes   uint64
 	access          rootfsAccess
 	parentFD        int
@@ -40,6 +41,13 @@ type rootfsLease struct {
 	protectedVM     *jailer.VMProvisionRootfsLease
 	released        bool
 	releaseErr      error
+}
+
+// originallyRequestedGrow recognizes growth intent even after the backing has reached its target.
+func (lease *rootfsLease) originallyRequestedGrow(target uint64) bool {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	return lease.expectedBytes != 0 && target > lease.expectedBytes
 }
 
 // Release closes the exact admitted descriptor chain in reverse order. Caller cancellation cannot retain authority.
@@ -63,6 +71,7 @@ func (lease *rootfsLease) Release(ctx context.Context) error {
 	lease.caller = Caller{}
 	lease.cacheIdentity = rootfsCacheIdentity{}
 	lease.metadata = rootfsStableMetadata{}
+	lease.expectedBytes = 0
 	lease.admittedBytes = 0
 	lease.access = 0
 	lease.parentFD = -1

@@ -62,11 +62,11 @@ func exchangeManagedNetwork[
 	}
 	var frame bytes.Buffer
 	if err := privilegedwire.EncodeRequest(ctx, &frame, action, request, 0); err != nil {
-		return zero, err
+		return zero, managedNetworkResponseError(false, err)
 	}
 	control, err := system.NewPrivilegedControlRequest(action, frame.Bytes(), 0, nil)
 	if err != nil {
-		return zero, err
+		return zero, managedNetworkResponseError(false, err)
 	}
 	outcome := (system.PrivilegedControlTransport{}).Exchange(ctx, control)
 	if !outcome.ProcessStarted() || !outcome.ResponseEOF() {
@@ -84,6 +84,20 @@ func exchangeManagedNetwork[
 }
 
 func managedNetworkResponseError(started bool, cause error) error {
+	details := map[string]any{"process_started": started, "outcome_unknown": started}
+	if !started {
+		details["managed_network_request_not_started"] = true
+	}
 	return errs.WrapMsg(errs.CodeNetworkError, "root network response is not authoritative", cause,
-		errs.WithDetails(map[string]any{"process_started": started, "outcome_unknown": started}))
+		errs.WithDetails(details))
+}
+
+// ManagedNetworkRemovalUnattempted reports authoritative evidence that this removal attempt had no effect.
+func ManagedNetworkRemovalUnattempted(err error) bool {
+	domain := errs.AsDomainError(err)
+	if domain == nil {
+		return false
+	}
+	return domain.Details[managedNetworkRemovalUnattemptedDetail] == true ||
+		domain.Details["managed_network_request_not_started"] == true
 }

@@ -126,7 +126,8 @@ func restoreResetFile(
 	}
 	if original != nil {
 		if string(data) == *original {
-			return dir.Sync()
+			_, err := readAndSealAdministratorFile(ctx, dir, name, mode, original)
+			return err
 		}
 		return writeAdministratorFile(ctx, dir, name, []byte(*original), mode)
 	}

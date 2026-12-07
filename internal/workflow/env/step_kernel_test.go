@@ -10,6 +10,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"mvmctl/internal/core/kernel"
+	"mvmctl/internal/infra/event"
+	"mvmctl/internal/lib/logging"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/workflow"
 	"mvmctl/internal/testutil"
@@ -366,8 +369,67 @@ func TestKernelStep_Apply_WriteFailure(t *testing.T) {
 	)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "persist step state after skip",
+	assert.Contains(t, err.Error(), "persist step state",
 		"Apply must wrap write errors with context")
+}
+
+func TestKernelDefaultRetryUsesThePublishedKernel(t *testing.T) {
+	ctx := t.Context()
+	repo := kernel.NewRepository(testutil.NewInMemoryDB(t))
+	published := &model.KernelItem{
+		ID: "published", Name: "new", Type: "firecracker", Arch: "x86_64", IsPresent: true,
+	}
+	old := &model.KernelItem{
+		ID: "old", Name: published.ID, Type: "firecracker", Arch: "x86_64", IsPresent: true, IsDefault: true,
+	}
+	require.NoError(t, repo.Upsert(ctx, old))
+	op := &api.Operation{Repos: api.Repos{Kernel: repo}, AuditLog: logging.NewAuditLog(ctx)}
+	retryable := errors.New("default publication interrupted")
+	pulls := 0
+	deferDefault := true
+	workflowAPI := &testutil.MockKernelAPI{
+		KernelGetExactFunc: op.KernelGetExact,
+		KernelPullFunc: func(ctx context.Context, input inputs.KernelPullInput, _ event.OnProgressCallback) (
+			*model.KernelItem, error,
+		) {
+			pulls++
+			require.False(t, input.SetDefault, "workflow must record the kernel before setting a default")
+			return published, repo.Upsert(ctx, published)
+		},
+		KernelSetDefaultFunc: func(ctx context.Context, input inputs.KernelInput) error {
+			if deferDefault {
+				return retryable
+			}
+			return op.KernelSetDefault(ctx, input)
+		},
+	}
+	writer, writes := recordingWriter()
+	input := inputs.KernelPullInput{KernelType: "firecracker", SetDefault: true}
+	newStep := func() *envpkg.KernelStep { return envpkg.NewKernelStep(workflowAPI, "release", input) }
+	err := newStep().Apply(ctx, workflow.NewSharedState(), model.ResourceState{}, writer, noopProgress)
+	require.ErrorIs(t, err, retryable)
+	require.Len(t, *writes, 1)
+	assert.Equal(t, published.ID, (*writes)[0].Output.GetString("kernel_id"))
+	current, err := repo.GetDefault(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, old.ID, current.ID)
+
+	deferDefault = false
+	require.NoError(t, newStep().Apply(ctx, workflow.NewSharedState(), (*writes)[0], writer, noopProgress))
+	assert.Equal(t, 1, pulls)
+	current, err = repo.GetDefault(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, published.ID, current.ID)
+
+	completed := (*writes)[len(*writes)-1]
+	require.NoError(t, repo.SetDefault(ctx, old.ID))
+	require.NoError(t, newStep().Apply(ctx, workflow.NewSharedState(), completed, writer, noopProgress))
+	current, err = repo.GetDefault(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, old.ID, current.ID, "a completed workflow must preserve a later operator choice")
 }
 
 func TestKernelStep_Destroy_WriteFailure(t *testing.T) {

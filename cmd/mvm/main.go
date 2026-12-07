@@ -65,17 +65,15 @@ func run(ctx context.Context, args []string, entries entrypoints) int {
 		}
 		return 0
 	}
-	if hostAdministratorHelp(args) {
-		return runHostAdministrator(ctx, args, entries.hostAdministrator, os.Stdout)
-	}
-	if app.IsHostInstallSystemBinaryInvocation(args) {
+	action, help := routeHostAdministrator(args)
+	if action == "install-system" && !help {
 		if err := entries.systemInstall(ctx, args); err != nil {
 			slog.Error("system binary installation failed", "error", err)
 			return 1
 		}
 		return 0
 	}
-	if app.IsHostAdministratorInvocation(args) {
+	if action != "" {
 		return runHostAdministrator(ctx, args, entries.hostAdministrator, os.Stdout)
 	}
 	return entries.normal()

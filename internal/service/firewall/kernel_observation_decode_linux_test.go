@@ -1175,7 +1175,15 @@ func kernelMessagesFromObservation(t *testing.T, observed kernelObservation) ker
 	ruleHandle := uint64(1000)
 	for tableIndex := range observed.tables {
 		table := observed.tables[tableIndex]
-		use := uint32(len(table.chains))
+		use := uint32(len(table.chains) + len(table.labelAddressSets))
+		for _, set := range table.labelAddressSets {
+			ref := managedSetRef{table: managedTableIdentities[tableIndex], name: set.name}
+			result.setReplies = append(result.setReplies, staticLabelSetReply(t, ref))
+			if result.labelElementReplies == nil {
+				result.labelElementReplies = make(map[managedSetRef][]netlink.Message)
+			}
+			result.labelElementReplies[ref] = []netlink.Message{staticLabelElementReply(t, ref, set.keys...)}
+		}
 		if table.secondarySet != nil {
 			use++
 			result.setReplies = append(result.setReplies, secondaryLeaseSetFixture(t))
@@ -1284,7 +1292,11 @@ func testKernelExpression(t *testing.T, expression expr.Any) netlink.Attribute {
 		data = []netlink.Attribute{
 			{Type: unix.NFTA_LOOKUP_SET, Data: []byte(value.SetName + "\x00")},
 			{Type: unix.NFTA_LOOKUP_SREG, Data: testBigEndianUint32(value.SourceRegister)},
-			{Type: unix.NFTA_LOOKUP_FLAGS, Data: testBigEndianUint32(unix.NFT_LOOKUP_F_INV)},
+		}
+		if value.Invert {
+			data = append(data, netlink.Attribute{
+				Type: unix.NFTA_LOOKUP_FLAGS, Data: testBigEndianUint32(unix.NFT_LOOKUP_F_INV),
+			})
 		}
 	case *expr.Meta:
 		name = "meta"

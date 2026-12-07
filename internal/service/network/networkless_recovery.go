@@ -325,6 +325,14 @@ func requireNetworklessHostEffectsAbsent(
 	ctx context.Context,
 	key namespaceKey,
 	effect *namespaceEffect,
+) error {
+	return requireVMHostLinksAbsent(ctx, key, effect)
+}
+
+func requireVMHostLinksAbsent(
+	ctx context.Context,
+	key namespaceKey,
+	effect *namespaceEffect,
 ) (returnErr error) {
 	retained, err := retainHostLinkNamespace(ctx, effect.deps, effect.policy)
 	if err != nil {
@@ -345,7 +353,7 @@ func requireNetworklessHostEffectsAbsent(
 			return err
 		}
 		if link != nil {
-			return networkAuthorityCorruptError("networkless VM has an mvm-owned host endpoint effect", nil)
+			return networkAuthorityCorruptError("VM has an unexpected mvm-owned host endpoint effect", nil)
 		}
 	}
 	return nil

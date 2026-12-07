@@ -23,13 +23,7 @@ func (client *VMSnapshotClient) Restore(
 		return model.SnapshotRestoreResult{}, err
 	}
 	return exchangeTrustedRelease(ctx, client.transport, VMSnapshotRestoreAction, request, nil, 0,
-		func(result model.SnapshotRestoreResult) error {
-			if result.VMID != request.VMID || result.PID < 1 || result.StartTimeTicks == 0 ||
-				result.LaunchGeneration == 0 {
-				return instanceValidationError("snapshot restore result differs from request")
-			}
-			return validateSnapshotProjection(result.Configuration, request.SnapshotID)
-		})
+		func(result model.SnapshotRestoreResult) error { return validateSnapshotRestoreResult(result, request) })
 }
 
 // Capture returns root-produced display metadata after immutable publication.

@@ -123,18 +123,44 @@ func (store *generationRecordStore) execPolicyAllowed(
 	if err != nil || !allowed {
 		return false, err
 	}
-	after, err := inspectPolicyAuthorityFile(ctx, state, reader.fd, execPolicyProjectionBudget)
-	if err != nil {
+	if err := reader.seal(ctx, ownerUID, evidence); err != nil {
 		return false, err
-	}
-	if evidence != after {
-		return false, invalidGeneration("exec authorization index changed during lookup")
 	}
 	return true, nil
 }
 
-func (store *generationRecordStore) execPolicyIndexState(
-	ctx context.Context, ownerUID uint32,
+// seal confirms that the named index still refers to the verified file across the directory sync.
+// CALLER MUST HOLD: state.mu and the host-global firewall lock.
+func (reader execIndexReader) seal(
+	ctx context.Context, ownerUID uint32, evidence generationRecordFileEvidence,
+) (returnErr error) {
+	state := reader.state
+	before, err := inspectPolicyAuthorityFile(ctx, state, reader.fd, execPolicyProjectionBudget)
+	if err != nil {
+		return err
+	}
+	if before != evidence {
+		return invalidGeneration("exec authorization index changed before sealing")
+	}
+	if err := state.syncPublication(ctx); err != nil {
+		return err
+	}
+	fresh, after, found, err := openExecPolicyIndex(ctx, state, ownerUID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return invalidGeneration("exec authorization index disappeared while sealing")
+	}
+	defer func() { returnErr = errors.Join(returnErr, fresh.close(ctx)) }()
+	if after != evidence {
+		return invalidGeneration("exec authorization index changed while sealing")
+	}
+	return nil
+}
+
+func (store *generationRecordStore) sealCommittedExecPolicyIndex(
+	ctx context.Context, ownerUID uint32, intent Intent,
 ) (_ uint32, _ bool, returnErr error) {
 	state := store.state
 	state.mu.Lock()
@@ -148,7 +174,42 @@ func (store *generationRecordStore) execPolicyIndexState(
 	}
 	defer func() { returnErr = errors.Join(returnErr, reader.close(ctx)) }()
 	header, err := readExecPolicyIndexHeader(reader, evidence.size, ownerUID)
-	return header.status, true, err
+	if err != nil || header.status != execPolicyIndexCommitted {
+		return header.status, true, err
+	}
+	if err := verifyCommittedExecPolicyIndex(ctx, reader, evidence, header, ownerUID, intent); err != nil {
+		return 0, true, err
+	}
+	return header.status, true, reader.seal(ctx, ownerUID, evidence)
+}
+
+func verifyCommittedExecPolicyIndex(
+	ctx context.Context, reader execIndexReader, evidence generationRecordFileEvidence,
+	header execPolicyIndexHeader, ownerUID uint32, intent Intent,
+) error {
+	if !intent.hasExecPolicies(ownerUID) {
+		// With the last grant removed, later label edits leave the deny index's VM list alone.
+		if header.rows != 0 {
+			return invalidGeneration("exec authorization index differs from committed intent")
+		}
+		return nil
+	}
+	projection, err := intent.projectExecPolicies(ownerUID)
+	if err != nil {
+		return err
+	}
+	expected := projection.encodeIndex(ownerUID, true)
+	if evidence.size != int64(len(expected)) {
+		return invalidGeneration("exec authorization index differs from committed intent")
+	}
+	raw, err := readStableGenerationRecord(ctx, reader.state.deps, reader.fd, evidence.size)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(raw, expected) {
+		return invalidGeneration("exec authorization index differs from committed intent")
+	}
+	return nil
 }
 
 func (store *generationRecordStore) writeExecPolicyIndex(

@@ -2,6 +2,7 @@ package jailer
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -23,11 +24,36 @@ func validVMLaunchRequest() VMLaunchRequest {
 		BootArgs:         "console=ttyS0",
 		VCPUs:            1,
 		MemoryMiB:        256,
-		CgroupLimits: model.NewVMCgroupLimits(1, 256, model.VMCgroupPolicy{
-			VMMHeadroomMiB: 128,
-			CPUWeight:      100,
-			PIDsMax:        64,
-		}),
+		CgroupLimits: model.VMCgroupLimits{
+			PolicyVersion: 2, CPUQuotaMicros: 100000, CPUPeriodMicros: 100000, CPUWeight: 100,
+			MemoryHighBytes: 384 << 20, MemoryMaxUnlimited: true, PIDsMax: 64,
+		},
+	}
+}
+
+func TestVMLaunchRequiresWholeSectorsForNewVolumes(t *testing.T) {
+	request := validVMLaunchRequest()
+	volume := VMLaunchVolume{
+		ID: strings.Repeat("d", 64), Format: model.VolumeFormatRaw, CacheType: model.CacheTypeUnsafe,
+		ExpectedBytes: 513,
+	}
+	// The same selection is still decoded when reading old launch metadata and hotplug journals.
+	raw, err := json.Marshal(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retained VMLaunchVolume
+	if err := json.Unmarshal(raw, &retained); err != nil || retained != volume {
+		t.Fatalf("legacy volume identity was not preserved: %+v, %v", retained, err)
+	}
+
+	request.Volumes = []VMLaunchVolume{volume}
+	if err := request.Validate(); err == nil {
+		t.Fatal("new launch admitted an unaligned volume")
+	}
+	request.Volumes[0].ExpectedBytes = 512
+	if err := request.Validate(); err != nil {
+		t.Fatalf("new launch rejected a whole sector: %v", err)
 	}
 }
 
@@ -189,5 +215,22 @@ func TestVMLaunchRequestNetworklessAdmitsOnlyLocalNoCloudDatasource(t *testing.T
 				t.Fatalf("local networkless datasource was rejected: %v", err)
 			}
 		})
+	}
+}
+
+func TestVMLaunchRequestRequiresPageRepresentableMemoryLimits(t *testing.T) {
+	request := validVMLaunchRequest()
+	request.CgroupLimits.SwapMaxBytes = int64(os.Getpagesize())
+	if err := request.Validate(); err != nil {
+		t.Fatalf("aligned swap limit was rejected: %v", err)
+	}
+	request.CgroupLimits.SwapMaxBytes++
+	if err := request.Validate(); err == nil || !strings.Contains(err.Error(), "cgroup_swap_max_bytes") {
+		t.Fatalf("unaligned swap limit validation = %v", err)
+	}
+	request.CgroupLimits.SwapMaxBytes = 0
+	request.CgroupLimits.MemoryHighBytes++
+	if err := request.Validate(); err == nil || !strings.Contains(err.Error(), "memory.high") {
+		t.Fatalf("unaligned memory.high validation = %v", err)
 	}
 }

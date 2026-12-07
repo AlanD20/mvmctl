@@ -118,7 +118,7 @@ func TestVMProvisionRequestRejectsUntrustedAuthorityAndUnboundedValues(t *testin
 			wantErr: "VM ID",
 		},
 		"unsupported filesystem": {
-			mutate:  func(request *VMProvisionRequest) { request.Filesystem = Filesystem("xfs") },
+			mutate:  func(request *VMProvisionRequest) { request.Filesystem = Filesystem("vfat") },
 			wantErr: "filesystem",
 		},
 		"rootfs below hard minimum": {
@@ -201,6 +201,12 @@ func TestVMProvisionRequestRejectsUntrustedAuthorityAndUnboundedValues(t *testin
 				request.Plan.Agent = &AgentSetup{Port: 65536, Token: "01234567-89ab-4def-8123-456789abcdef"}
 			},
 			wantErr: "agent port",
+		},
+		"agent port reserved for Guest Control": {
+			mutate: func(request *VMProvisionRequest) {
+				request.Plan.Agent = &AgentSetup{Port: 10790, Token: "01234567-89ab-4def-8123-456789abcdef"}
+			},
+			wantErr: "reserved for Guest Control",
 		},
 		"agent token shell syntax": {
 			mutate: func(request *VMProvisionRequest) {
@@ -289,8 +295,8 @@ func TestVMProvisionRequestAcceptsGuestUsernameBoundary(t *testing.T) {
 }
 
 // Rationale: AF_VSOCK ports do not have TCP's privileged-port boundary. The closed product range deliberately admits
-// every value from 1 through 65535, including port 22.
-func TestAgentSetupAcceptsFullVsockPortRange(t *testing.T) {
+// concrete ports such as 22 within the product range.
+func TestAgentSetupAcceptsCustomVsockPorts(t *testing.T) {
 	tests := map[string]int{
 		"minimum":             1,
 		"TCP privileged port": 22,

@@ -4,13 +4,20 @@ import (
 	"context"
 	"errors"
 
+	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/jailer"
 	"mvmctl/internal/service/network"
 	"mvmctl/pkg/errs"
 )
 
 // reconcileGuestControlWorker starts only for enabled exact root grants; last-grant removal retires it.
-func reconcileGuestControlWorker(ctx context.Context, uid, gid uint32, vmID string) (returnErr error) {
+func reconcileGuestControlWorker(ctx context.Context, uid, gid uint32, vmID string) error {
+	return reconcileGuestControlWorkerForLaunch(ctx, uid, gid, vmID, nil)
+}
+
+func reconcileGuestControlWorkerForLaunch(
+	ctx context.Context, uid, gid uint32, vmID string, expected *model.FloatingIPGrantIncarnation,
+) (returnErr error) {
 	admission, err := jailer.NewFloatingIPAdmissionServer().
 		Open(ctx, uid, gid, jailer.FloatingIPAdmissionRequest{VMID: vmID})
 	if err != nil {
@@ -20,6 +27,10 @@ func reconcileGuestControlWorker(ctx context.Context, uid, gid uint32, vmID stri
 	identity, err := admission.Identity(ctx)
 	if err != nil {
 		return err
+	}
+	if expected != nil && !expected.Matches(identity.BootID, identity.LaunchGeneration, identity.ExecutionUID) {
+		return errs.New(errs.CodeValidationFailed, "delegated VM launch changed before worker reconciliation",
+			errs.WithClass(errs.ClassConflict))
 	}
 	hint, err := guestControlWorkerGrantHint(ctx, admission, identity)
 	if err != nil {
@@ -107,19 +118,12 @@ func guestControlWorkerEnabled(
 	return vm.HasActiveGuestControlDelegations(ctx)
 }
 
-// grantFloatingIPDelegationWithWorker publishes the exact permission, releases all publication
-// authority, then starts the worker. A startup failure never pretends the stored grant was rolled back.
-func grantFloatingIPDelegationWithWorker(
-	ctx context.Context, uid, gid uint32, request network.FloatingIPDelegationGrantRequest,
-) (network.FloatingIPDelegationResult, error) {
-	result, err := grantFloatingIPDelegation(ctx, uid, gid, request)
-	if err != nil {
-		return result, err
-	}
-	if err := reconcileGuestControlWorker(ctx, uid, gid, result.VMID); err != nil {
-		return result, err
-	}
-	return result, nil
+func reconcileGuestControlWorkerForGrant(
+	ctx context.Context, uid, gid uint32, grant network.FloatingIPDelegationResult,
+) error {
+	return reconcileGuestControlWorkerForLaunch(ctx, uid, gid, grant.VMID, &model.FloatingIPGrantIncarnation{
+		BootID: grant.BootID, LaunchGeneration: grant.LaunchGeneration, ExecutionUID: grant.ExecutionUID,
+	})
 }
 
 func guestControlWorkerGrantHint(

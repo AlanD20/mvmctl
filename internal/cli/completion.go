@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"context"
 	"os"
 	"slices"
 	"sort"
@@ -9,6 +10,9 @@ import (
 
 	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/crypto"
+	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/api"
+	"mvmctl/pkg/api/inputs"
 
 	"github.com/spf13/cobra"
 )
@@ -34,53 +38,80 @@ func completeNetworkNames(cmd *cobra.Command, args []string, toComplete string) 
 	return results, cobra.ShellCompDirectiveNoFileComp
 }
 
-// completePolicyIDs completes IDs from both traffic-policy families.
-func completePolicyIDs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+func completeTrafficPolicyIDs(
+	cmd *cobra.Command,
+	policyAPI api.PolicyAPI,
+	prefix string,
+) ([]string, cobra.ShellCompDirective) {
 	if opRef == nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	networkPolicies, err := opRef.NetworkToVMTrafficPolicyList(cmd.Context())
+	family, err := selectedTrafficPolicyFamily(cmd)
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	var results []string
-	for _, policy := range networkPolicies {
-		short := crypto.Truncate(policy.ID, 12)
-		if strings.HasPrefix(short, toComplete) && !slices.Contains(results, short) {
-			results = append(results, short)
+
+	// Full IDs keep every suggestion unique even when policies share the display prefix.
+	var ids []string
+	switch family {
+	case networkToVMTraffic:
+		policies, _ := policyAPI.NetworkToVMTrafficPolicyList(cmd.Context())
+		for _, policy := range policies {
+			ids = append(ids, policy.ID)
+		}
+	case vmToVMTraffic:
+		policies, _ := policyAPI.VMToVMTrafficPolicyList(cmd.Context())
+		for _, policy := range policies {
+			ids = append(ids, policy.ID)
+		}
+	case networkToHostTraffic:
+		policies, _ := policyAPI.NetworkToHostTrafficPolicyList(cmd.Context())
+		for _, policy := range policies {
+			ids = append(ids, policy.ID)
+		}
+	case vmToHostTraffic:
+		policies, _ := policyAPI.VMToHostTrafficPolicyList(cmd.Context())
+		for _, policy := range policies {
+			ids = append(ids, policy.ID)
+		}
+	case networkToFloatingIPTraffic:
+		policies, _ := policyAPI.NetworkToFloatingIPTrafficPolicyList(cmd.Context())
+		for _, policy := range policies {
+			ids = append(ids, policy.ID)
+		}
+	case vmToFloatingIPTraffic:
+		policies, _ := policyAPI.VMToFloatingIPTrafficPolicyList(cmd.Context())
+		for _, policy := range policies {
+			ids = append(ids, policy.ID)
 		}
 	}
-	vmPolicies, err := opRef.VMToVMTrafficPolicyList(cmd.Context())
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveNoFileComp
-	}
-	for _, policy := range vmPolicies {
-		short := crypto.Truncate(policy.ID, 12)
-		if strings.HasPrefix(short, toComplete) && !slices.Contains(results, short) {
-			results = append(results, short)
+	return slices.DeleteFunc(ids, func(id string) bool {
+		return !strings.HasPrefix(id, prefix)
+	}), cobra.ShellCompDirectiveNoFileComp
+}
+
+func completeFloatingIPReservations(
+	list func(context.Context, inputs.FloatingIPNetworkInput) ([]*model.FloatingIPItem, error),
+) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+	return func(cmd *cobra.Command, args []string, prefix string) ([]string, cobra.ShellCompDirective) {
+		if opRef == nil || len(args) > 0 {
+			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
-	}
-	networkHosts, err := opRef.NetworkToHostTrafficPolicyList(cmd.Context())
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveNoFileComp
-	}
-	for _, policy := range networkHosts {
-		short := crypto.Truncate(policy.ID, 12)
-		if strings.HasPrefix(short, toComplete) && !slices.Contains(results, short) {
-			results = append(results, short)
+		network, _ := cmd.Flags().GetString("network")
+		items, err := list(cmd.Context(), inputs.FloatingIPNetworkInput{Network: network})
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
-	}
-	vmHosts, err := opRef.VMToHostTrafficPolicyList(cmd.Context())
-	if err != nil {
-		return nil, cobra.ShellCompDirectiveNoFileComp
-	}
-	for _, policy := range vmHosts {
-		short := crypto.Truncate(policy.ID, 12)
-		if strings.HasPrefix(short, toComplete) && !slices.Contains(results, short) {
-			results = append(results, short)
+		var matches []string
+		for _, item := range items {
+			for _, selector := range []string{item.Name, item.ID} {
+				if strings.HasPrefix(selector, prefix) && !slices.Contains(matches, selector) {
+					matches = append(matches, selector)
+				}
+			}
 		}
+		return matches, cobra.ShellCompDirectiveNoFileComp
 	}
-	return results, cobra.ShellCompDirectiveNoFileComp
 }
 
 // completeExecPolicyIDs completes directional execution-policy IDs only.

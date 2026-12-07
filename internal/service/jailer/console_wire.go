@@ -18,14 +18,6 @@ const (
 	ConsoleStopAction    = "jailer-console-stop"
 )
 
-type instanceRelayLifecycle string
-
-const (
-	instanceRelayRunning  instanceRelayLifecycle = "running"
-	instanceRelayStopping instanceRelayLifecycle = "stopping"
-	instanceRelayStopped  instanceRelayLifecycle = "stopped"
-)
-
 // ConsoleState is a root observation of the relay, independent of Firecracker state.
 type ConsoleState string
 

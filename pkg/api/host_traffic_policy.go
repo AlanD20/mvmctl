@@ -33,6 +33,11 @@ func (op *Operation) VMToHostTrafficPolicyCreate(
 		DestinationPortStart: start, DestinationPortEnd: end, CreatedAt: timestamp, UpdatedAt: timestamp,
 	}
 	intent.ID = crypto.VMToHostTrafficPolicyDigest(*intent)
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyVMHostTrafficPolicy(ctx, vmHostTrafficPolicyRequest(intent))
 	if err != nil {
 		return nil, err
@@ -84,26 +89,36 @@ func (op *Operation) VMToHostTrafficPolicyRemove(
 	if err != nil {
 		return err
 	}
-	for _, intent := range intents {
+	return removePolicyTargets(ctx, intents, func(intent *model.VMToHostTrafficAllowIntent) string {
+		return intent.ID
+	}, func(ctx context.Context, intent *model.VMToHostTrafficAllowIntent) (results.MutationEffect, error) {
 		request := vmHostTrafficPolicyRequest(intent)
 		if request.PolicyID() != intent.ID {
-			return errs.New(errs.CodePolicyRemoveFailed, "local host traffic policy identity is not canonical",
-				errs.WithEntity(intent.ID))
+			return results.MutationUnattempted, errs.New(
+				errs.CodePolicyRemoveFailed,
+				"local host traffic policy identity is not canonical",
+				errs.WithEntity(intent.ID),
+			)
 		}
 		if err := requireTrafficPolicyIncarnation(intent.ID, request.Incarnation); err != nil {
-			return err
+			return results.MutationUnattempted, err
 		}
+		unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+		if err != nil {
+			return results.MutationUnattempted, err
+		}
+		defer unlock()
 		if _, err := op.trafficPolicyClient.RemoveVMHostTrafficPolicy(ctx, request); err != nil {
-			return err
+			return remoteMutationFailure(err), err
 		}
 		if err := op.Repos.TrafficPolicy.DeleteOwnedVMToHost(
 			ctx, intent.ID, request.ClaimID, request.Incarnation,
 		); err != nil {
-			return trafficPolicyProjectionError(intent.ID, true, err)
+			return results.MutationAcknowledged, trafficPolicyProjectionError(intent.ID, true, err)
 		}
 		op.AuditLog.LogOperation("policy.traffic.vm-host.remove", map[string]any{"id": intent.ID}, "")
-	}
-	return nil
+		return results.MutationAcknowledged, nil
+	})
 }
 
 func vmHostTrafficPolicyRequest(intent *model.VMToHostTrafficAllowIntent) networkservice.VMHostTrafficPolicyRequest {
@@ -157,6 +172,11 @@ func (op *Operation) NetworkToHostTrafficPolicyCreate(
 		DestinationPortStart: start, DestinationPortEnd: end, CreatedAt: timestamp, UpdatedAt: timestamp,
 	}
 	intent.ID = crypto.NetworkToHostTrafficPolicyDigest(*intent)
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyNetworkHostTrafficPolicy(ctx, networkHostTrafficPolicyRequest(intent))
 	if err != nil {
 		return nil, err
@@ -211,26 +231,36 @@ func (op *Operation) NetworkToHostTrafficPolicyRemove(
 	if err != nil {
 		return err
 	}
-	for _, intent := range intents {
+	return removePolicyTargets(ctx, intents, func(intent *model.NetworkToHostTrafficAllowIntent) string {
+		return intent.ID
+	}, func(ctx context.Context, intent *model.NetworkToHostTrafficAllowIntent) (results.MutationEffect, error) {
 		request := networkHostTrafficPolicyRequest(intent)
 		if request.PolicyID() != intent.ID {
-			return errs.New(errs.CodePolicyRemoveFailed, "local host traffic policy identity is not canonical",
-				errs.WithEntity(intent.ID))
+			return results.MutationUnattempted, errs.New(
+				errs.CodePolicyRemoveFailed,
+				"local host traffic policy identity is not canonical",
+				errs.WithEntity(intent.ID),
+			)
 		}
 		if err := requireTrafficPolicyIncarnation(intent.ID, request.Incarnation); err != nil {
-			return err
+			return results.MutationUnattempted, err
 		}
+		unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+		if err != nil {
+			return results.MutationUnattempted, err
+		}
+		defer unlock()
 		if _, err := op.trafficPolicyClient.RemoveNetworkHostTrafficPolicy(ctx, request); err != nil {
-			return err
+			return remoteMutationFailure(err), err
 		}
 		if err := op.Repos.TrafficPolicy.DeleteOwnedNetworkToHost(
 			ctx, intent.ID, request.ClaimID, request.Incarnation,
 		); err != nil {
-			return trafficPolicyProjectionError(intent.ID, true, err)
+			return results.MutationAcknowledged, trafficPolicyProjectionError(intent.ID, true, err)
 		}
 		op.AuditLog.LogOperation("policy.traffic.network-host.remove", map[string]any{"id": intent.ID}, "")
-	}
-	return nil
+		return results.MutationAcknowledged, nil
+	})
 }
 
 func networkHostTrafficPolicyRequest(

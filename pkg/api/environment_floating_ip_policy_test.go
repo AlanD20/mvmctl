@@ -76,11 +76,15 @@ func TestEnvironmentFloatingIPPolicyCleanupNeedsOnlySavedIdentitiesAndPreservesF
 	client := environmentFloatingPolicyClient{remove: func(_ context.Context,
 		request networkservice.NetworkFloatingIPTrafficPolicyRequest) (networkservice.TrafficPolicyMutationResult, error) {
 		require.Equal(t, intent.ID, request.PolicyID())
+		require.Equal(t, strings.Repeat("c", 64), request.DestinationNetworkID)
 		require.Equal(t, intent.ClaimID, request.ClaimID)
 		require.Equal(t, intent.Incarnation, request.Incarnation)
 		return networkservice.TrafficPolicyMutationResult{PolicyID: intent.ID}, rootErr
 	}}
-	op := &Operation{Repos: Repos{TrafficPolicy: repo}, trafficPolicyClient: client, AuditLog: &logging.AuditLog{}}
+	op := &Operation{
+		CacheDir: t.TempDir(), Repos: Repos{TrafficPolicy: repo},
+		trafficPolicyClient: client, AuditLog: &logging.AuditLog{},
+	}
 	input := inputs.NetworkToFloatingIPTrafficPolicyCreateInput{SourceNetwork: sourceID,
 		DestinationFloatingIP: intent.DestinationFloatingIPID, DestinationNetwork: strings.Repeat("c", 64),
 		Protocol: "tcp", DestinationPort: "6443"}
@@ -159,15 +163,20 @@ func TestEnvironmentFloatingIPPolicyPendingClaimCannotAdoptReplacementNames(t *t
 				client := environmentFloatingPolicyClient{
 					applyVM: func(_ context.Context, request networkservice.VMFloatingIPTrafficPolicyRequest) (networkservice.TrafficPolicyMutationResult, error) {
 						require.Equal(t, vmID, request.SourceVMID)
+						require.Equal(t, destinationNetworkID, request.DestinationNetworkID)
 						return check(request.DestinationFloatingIPID, request.ClaimID, request.Incarnation)
 					},
 					applyNetwork: func(_ context.Context, request networkservice.NetworkFloatingIPTrafficPolicyRequest) (networkservice.TrafficPolicyMutationResult, error) {
 						require.Equal(t, sourceNetworkID, request.SourceNetworkID)
+						require.Equal(t, destinationNetworkID, request.DestinationNetworkID)
 						return check(request.DestinationFloatingIPID, request.ClaimID, request.Incarnation)
 					},
 				}
 				// A projection attempt would panic: no projection repository is configured before root success.
-				op := &Operation{Repos: Repos{Network: networks, VM: vms}, trafficPolicyClient: client}
+				op := &Operation{
+					CacheDir: t.TempDir(), Repos: Repos{Network: networks, VM: vms},
+					trafficPolicyClient: client,
+				}
 				if missing == "noncanonical destination network" {
 					destinationNetworkID = "destination"
 				}

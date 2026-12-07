@@ -562,3 +562,58 @@ func waitForVMExecAuditTestResult(t *testing.T, result <-chan error, name string
 		return nil
 	}
 }
+
+func TestVMExecDenialPersistsRedactedWireSelector(t *testing.T) {
+	cacheDir := t.TempDir()
+	sink, err := newVMExecAuditSinkInCache(t.Context(), cacheDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sink.Close(t.Context()) })
+
+	request := vmexecwire.SourceRequest{
+		RequestID: testAuditRequestID, Destination: "invalid/name", TargetUser: "builder", Command: "printf command",
+	}
+	require.NoError(t, request.Validate())
+	valid := validVMExecAuditRecord()
+	record := VMExecDenialRecord{
+		RequestID: request.RequestID, SourceVMID: testAuditSourceVMID, TargetUser: request.TargetUser,
+		DestinationSelector: request.Destination, StartedAt: valid.StartedAt,
+		Duration: 1500 * time.Millisecond, Reason: VMExecDestinationUnresolved,
+	}
+	require.NoError(t, sink.RecordDenial(t.Context(), record))
+	record.DestinationSelector = "unknown-vm"
+	require.NoError(t, sink.RecordDenial(t.Context(), record))
+	require.NoError(t, sink.Close(t.Context()))
+
+	data, err := os.ReadFile(filepath.Join(cacheDir, "vm-exec-audit.jsonl"))
+	require.NoError(t, err)
+	lines := strings.Split(string(data), "\n")
+	require.Len(t, lines, 3)
+	assert.Empty(t, lines[2])
+	for i, selector := range []string{"[redacted]", "unknown-vm"} {
+		var got map[string]any
+		require.NoError(t, json.Unmarshal([]byte(lines[i]), &got))
+		want := map[string]any{
+			"schema_version": float64(1), "operation": "vm_exec_denial",
+			"request_id": testAuditRequestID, "source_vm_id": testAuditSourceVMID,
+			"destination_selector": selector, "target_user": "builder",
+			"started_at": "2026-09-04T08:11:12Z", "duration_ms": float64(1500),
+			"result": "denied", "reason": "destination_unresolved",
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("VM-exec denial projection mismatch (-want +got):\n%s", diff)
+		}
+	}
+}
+
+func TestVMExecDenialSurfacesWriteFailureAfterRedaction(t *testing.T) {
+	failure := errors.New("injected audit storage failure")
+	writer := &fakeVMExecAuditWriter{writeErr: failure}
+	sink := newVMExecAuditSinkWithWriter(writer)
+	valid := validVMExecAuditRecord()
+	err := sink.RecordDenial(t.Context(), VMExecDenialRecord{
+		RequestID: testAuditRequestID, SourceVMID: testAuditSourceVMID, TargetUser: "builder",
+		DestinationSelector: "invalid/name", StartedAt: valid.StartedAt, Reason: VMExecDestinationUnresolved,
+	})
+	assertVMExecAuditError(t, err, errs.CodeVsockAuditFailed, errs.ClassInternal)
+	assert.ErrorIs(t, err, failure)
+}

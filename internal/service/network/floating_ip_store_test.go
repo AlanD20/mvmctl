@@ -240,20 +240,23 @@ func TestFloatingIPStoreFailedWritePreservesOriginalAndCleansTemporary(t *testin
 	}
 }
 
-func TestFloatingIPReservationRetiresWithoutRecreatingPriorBootNetwork(t *testing.T) {
-	tx := &managedNetworkTransaction{found: true, priorBoot: &networkAuthorityRecord{}}
-	require.NoError(
-		t,
-		admitFloatingIPRetirement(t.Context(), tx),
-		"reservation-only retirement requires no kernel recreation",
-	)
+func TestFloatingIPStorePersistsRetirementHistory(t *testing.T) {
 	fixture, store := floatingIPStoreFixture(t)
 	record := floatingIPContractRecord()
 	require.NoError(t, store.persist(t.Context(), record, nil))
-	retired := record
-	retired.Revision++
-	retired.Retired, retired.Generation = true, 2
+	retired, err := floatingIPRetirementRecord(record)
+	require.NoError(t, err)
 	require.NoError(t, store.persist(t.Context(), retired, &record))
+	got, _, _, found, err := store.read(t.Context(), record.ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	want := record
+	want.Retired = true
+	want.Generation++
+	want.Revision++
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("retirement history differs (-want +got):\n%s", diff)
+	}
 	require.NoError(t, requireRetiredFloatingIPs(t.Context(), fixture.uid))
 }
 

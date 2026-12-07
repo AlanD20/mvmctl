@@ -17,15 +17,23 @@ import (
 func requireReleaseSnapshotReferencesAbsent(
 	ctx context.Context, policy instanceAuthorityPolicy, release releaseIdentity,
 ) error {
+	return checkReleaseSnapshotReferences(ctx, policy, release, true)
+}
+
+func checkReleaseSnapshotReferences(
+	ctx context.Context, policy instanceAuthorityPolicy, release releaseIdentity, sealRetirements bool,
+) error {
 	if err := validateReleaseIdentityValue(release); err != nil {
 		return instanceValidationError(err.Error())
 	}
-	return requireProtectedSnapshotReferencesAbsent(ctx, policy, protectedSnapshotDependency{release: release})
+	return requireProtectedSnapshotReferencesAbsent(ctx, policy, protectedSnapshotDependency{
+		release: release, readOnly: !sealRetirements,
+	})
 }
 
 // RequireNoNetworkSnapshotReferences proves absence of the authenticated owner's exact network
-// across protected snapshot stores. The caller retains network admission and has proved no VM
-// endpoint or reservation can serve as a source of a new capture.
+// across protected snapshot stores. The caller retains network admission against stopped capture
+// publication and has ruled out live VM topology and endpoint dependencies.
 func (server *VMSnapshotServer) RequireNoNetworkSnapshotReferences(
 	ctx context.Context, ownerUID uint32, networkID string,
 ) error {
@@ -49,6 +57,7 @@ type protectedSnapshotDependency struct {
 	ownerUID  uint32
 	networkID string
 	release   releaseIdentity
+	readOnly  bool
 }
 
 func requireProtectedSnapshotReferencesAbsent(
@@ -78,6 +87,9 @@ func requireProtectedSnapshotReferencesAbsent(
 			class = instanceStateBaseDirectory
 		}
 		parent, err = openInstanceDirectory(ctx, deps, parent, component, false, class, policy)
+		if dependency.readOnly && component == "mvmctl" && errors.Is(err, unix.ENOENT) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -178,6 +190,9 @@ func requireCacheProtectedSnapshotReferencesAbsent(
 		if err := validateProtectedStoreLayout(ctx, anchor, record); err != nil {
 			return err
 		}
+		if dependency.readOnly {
+			return nil
+		}
 		// Seal a visible terminal publication before using its proof that the branch was empty.
 		return syncProtectedCacheDirectory(ctx, anchor)
 	}
@@ -187,7 +202,7 @@ func requireCacheProtectedSnapshotReferencesAbsent(
 		return err // An offline or changed cache may still contain protected snapshots.
 	}
 	defer func() { returnErr = errors.Join(returnErr, cache.Release(context.WithoutCancel(ctx))) }()
-	store, _, err := tryOpenProtectedStoreBranchAt(ctx, policy, cache, "snapshots", false)
+	store, _, err := tryOpenProtectedStoreBranchMode(ctx, policy, cache, "snapshots", false, !dependency.readOnly)
 	if errors.Is(err, errProtectedSnapshotBranchAbsent) {
 		return nil
 	}
@@ -307,12 +322,11 @@ func requireProtectedSnapshotStoreReferencesAbsent(
 			continue
 		}
 		if record.Source.releaseIdentity() == dependency.release {
-			return errs.New(
-				errs.CodeVMStateInvalid,
-				"release is referenced by root snapshot authority",
-				errs.WithClass(errs.ClassConflict),
-			)
+			return referencedReleaseError("release is referenced by root snapshot authority")
 		}
+	}
+	if dependency.readOnly {
+		return nil
 	}
 	// Seal any completed entry removal whose directory sync failed after unlink.
 	return syncProtectedCacheDirectory(ctx, store.fd)

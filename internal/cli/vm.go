@@ -389,7 +389,7 @@ func newVMCreateCmd(vmAPI api.VMAPI) *cobra.Command {
 	cmd.MarkFlagsMutuallyExclusive("enable-metrics", "disable-metrics")
 	cmd.Flags().IntVarP(&count, "count", "c", 1, "Number of VMs to create (default: 1)")
 	cmd.Flags().
-		BoolVar(&atomic, "atomic", false, "If any VM fails, remove all successfully-created VMs (all-or-nothing)")
+		BoolVar(&atomic, "atomic", false, "Attempt rollback of created VMs if batch creation fails")
 	cmd.Flags().
 		BoolVar(&skipCleanup, "skip-cleanup", false, "Skip cleanup if VM creation fails; keeps cloud-init ISO and partial resources (for debugging)")
 	cmd.Flags().
@@ -416,31 +416,64 @@ func newVMCreateCmd(vmAPI api.VMAPI) *cobra.Command {
 // --- rm (remove) ---
 
 func newVMRemoveCmd(vmAPI api.VMAPI) *cobra.Command {
-	var force bool
+	var force, exactID bool
 
 	cmd := &cobra.Command{
-		Use:               "rm <selector>...",
-		Aliases:           []string{"remove", "delete", "del"},
-		Short:             "Remove one or more VMs.",
-		Args:              cobra.MinimumNArgs(1),
-		ValidArgsFunction: completeVMNames,
+		Use:     "rm <selector>...",
+		Aliases: []string{"remove", "delete", "del"},
+		Short:   "Remove one or more VMs.",
+		Example: "  mvm vm rm <full-vm-id> --exact-id --force --json",
+		Args:    cobra.MinimumNArgs(1),
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, prefix string) ([]string, cobra.ShellCompDirective) {
+			if !exactID {
+				return completeVMNames(cmd, args, prefix)
+			}
+			if len(args) != 0 {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			vms, err := vmAPI.VMList(cmd.Context())
+			if err != nil {
+				return nil, cobra.ShellCompDirectiveError | cobra.ShellCompDirectiveNoFileComp
+			}
+			var matches []string
+			for _, item := range vms {
+				if item != nil && strings.HasPrefix(item.ID, prefix) {
+					if _, err := inputs.NewExactVMRemovalInput(item.ID, false); err == nil {
+						matches = append(matches, item.ID)
+					}
+				}
+			}
+			return matches, cobra.ShellCompDirectiveNoFileComp
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runVMRemove(vmAPI, cmd, args, force)
+			input := inputs.VMInput{Identifiers: args, Force: force}
+			if exactID {
+				if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+					return err
+				}
+				var err error
+				input, err = inputs.NewExactVMRemovalInput(args[0], force)
+				if err != nil {
+					return err
+				}
+			}
+			return runVMRemove(vmAPI, cmd, input)
 		},
 	}
 
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force removal")
+	cmd.Flags().BoolVar(&exactID, "exact-id", false, "Select one VM by its full 32-character lowercase hexadecimal ID")
 	return cmd
 }
 
-func runVMRemove(vmAPI api.VMAPI, cmd *cobra.Command, identifiers []string, force bool) error {
+func runVMRemove(vmAPI api.VMAPI, cmd *cobra.Command, input inputs.VMInput) error {
 	// Show a spinner during graceful shutdown (up to 30s per VM).
 	prog := common.NewProgress()
 	prog.Start("Removing VM(s)...")
 	defer prog.Stop()
 
 	// Use batch API — pass all identifiers at once
-	removeResult := vmAPI.VMRemove(cmd.Context(), inputs.VMInput{Identifiers: identifiers, Force: force})
+	removeResult := vmAPI.VMRemove(cmd.Context(), input)
 	if common.StructuredOutput() {
 		return common.RecordBatch(removeResult)
 	}

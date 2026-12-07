@@ -115,6 +115,10 @@ func beginMutationWithAdmission(
 		return nil, generationAuthorityError("firewall production record store is unavailable", nil, nil)
 	}
 	state.store = store
+	if persistent.state.pristine != nil {
+		state.compiled = *persistent.state.pristine
+		return lease, nil
+	}
 	if mode.inspectPriorBoot || mode.inspectApplying {
 		record, err := persistent.admittedRecord()
 		if err != nil {
@@ -184,30 +188,8 @@ func (state *mutationLeaseState) loadIntent(ctx context.Context, committedOnly b
 	if err != nil {
 		return err
 	}
-	if committedOnly && !found {
-		return generationAuthorityError("network removal requires the committed firewall intent journal", nil, nil)
-	}
 	if !found {
-		empty, err := compileGeneration(generationIntent{})
-		if err != nil {
-			return err
-		}
-		if record.lifecycle != generationRecordCommitted ||
-			record.committed != generationRecordIdentityFromCompiled(empty) {
-			return generationAuthorityError("nonempty firewall generation has no root intent journal", nil, nil)
-		}
-		if err := verifyExactCommittedGeneration(ctx, state.network.kernel, empty); err != nil {
-			return err
-		}
-		journal = intentJournal{
-			SchemaVersion: intentJournalSchema,
-			BootID:        record.binding.bootID,
-			HostNamespace: state.binding.HostNamespace,
-		}
-		raw, evidence, err = state.store.writeIntent(ctx, nil, generationRecordFileEvidence{}, journal)
-		if err != nil {
-			return err
-		}
+		return generationAuthorityError("firewall generation has no root intent journal", nil, nil)
 	}
 	if journal.BootID != record.binding.bootID || journal.HostNamespace != state.binding.HostNamespace {
 		return generationAuthorityError("firewall intent journal boot or namespace differs", nil, nil)
@@ -222,6 +204,9 @@ func (state *mutationLeaseState) loadIntent(ctx context.Context, committedOnly b
 	}
 	switch record.lifecycle {
 	case generationRecordApplying:
+		if err := state.store.sealIntent(ctx, raw, evidence); err != nil {
+			return err
+		}
 		if err := state.persistent.applyCompiledGeneration(ctx, state.network.kernel, before, target); err != nil {
 			return err
 		}
@@ -259,6 +244,9 @@ func (state *mutationLeaseState) ready(ctx context.Context) error {
 	if _, err := state.network.firewallGenerationNamespace(ctx); err != nil {
 		return err
 	}
+	if state.persistent.state.pristine != nil {
+		return state.store.verifyPristineForNetworkRemoval(ctx)
+	}
 	if err := state.verifyRetainedRecord(ctx); err != nil {
 		return err
 	}
@@ -287,6 +275,9 @@ func (state *mutationLeaseState) verifyRetainedRecord(ctx context.Context) error
 }
 
 func (state *mutationLeaseState) applyIntent(ctx context.Context, target Intent) error {
+	if state.persistent.state.pristine != nil {
+		return generationAuthorityError("pristine network removal grants no firewall mutation", nil, nil)
+	}
 	if state.pendingPriorBoot || state.pendingRemoval != nil {
 		return generationAuthorityError("prior-boot network removal has not admitted effects", nil, nil)
 	}
@@ -298,8 +289,12 @@ func (state *mutationLeaseState) applyIntent(ctx context.Context, target Intent)
 		SchemaVersion: intentJournalSchema, BootID: state.binding.BootID, HostNamespace: state.binding.HostNamespace,
 		Before: state.intent, Target: target,
 	}
+	encodedJournal, err := encodeIntentJournal(journal)
+	if err != nil {
+		return err
+	}
 	state.uncertain = true
-	raw, evidence, err := state.store.writeIntent(ctx, state.journalRaw, state.journalEvidence, journal)
+	raw, evidence, err := state.store.writeEncodedIntent(ctx, state.journalRaw, state.journalEvidence, encodedJournal)
 	if err != nil {
 		return err
 	}

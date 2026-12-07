@@ -143,6 +143,9 @@ func decodeClosedObject(raw []byte, allowed []string, description string) (map[s
 
 func decodeField[T any](raw json.RawMessage, description string) (T, error) {
 	var zero T
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return zero, validationError("VM-exec " + description + " must not be null")
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	decoder.UseNumber()

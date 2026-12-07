@@ -47,12 +47,20 @@ type Repository interface {
 	// Mutations
 	Upsert(ctx context.Context, vm *model.VMItem) error
 	Create(ctx context.Context, vm *model.VMItem) error
-	RecordLaunch(ctx context.Context, vm *model.VMItem) error
+	// Launch projections verify the admitted receipt while holding the SQLite writer, before commit.
+	CreateLaunched(ctx context.Context, vm *model.VMItem, verify func(context.Context) error) error
+	// CreateLaunchedWithVolumes admits and publishes the selected drive bindings with the launch.
+	CreateLaunchedWithVolumes(ctx context.Context, vmID string, volumeIDs []string,
+		launch func(context.Context, []*model.VolumeItem) (*model.VMItem, error),
+		verify func(context.Context) error) error
+	RecordLaunch(ctx context.Context, vm *model.VMItem, verify func(context.Context) error) error
 	// RecordSnapshotRestore atomically publishes the exact staged VM and its new clone rows.
-	RecordSnapshotRestore(ctx context.Context, vm *model.VMItem, clones []model.VolumeItem) error
+	RecordSnapshotRestore(
+		ctx context.Context, vm *model.VMItem, clones []model.VolumeItem, verify func(context.Context) error,
+	) error
 	UpdateStatus(ctx context.Context, id string, status model.VMStatus) error
-	// UpdateRuntimeStatuses atomically projects a complete authoritative batch.
-	UpdateRuntimeStatuses(ctx context.Context, updates []model.VMRuntimeStatusUpdate) error
+	// ReconcileRuntimeStatuses checks the complete batch against its original revisions and optionally projects it.
+	ReconcileRuntimeStatuses(ctx context.Context, updates []model.VMRuntimeStatusUpdate, persist bool) error
 	// nil pid clears the PID field.
 	UpdatePID(ctx context.Context, id string, pid *int) error
 	UpdateProcessInfo(ctx context.Context, id string, pid *int, processStartTime *int64) error

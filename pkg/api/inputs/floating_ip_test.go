@@ -1,6 +1,7 @@
 package inputs_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,6 +10,14 @@ import (
 	"mvmctl/internal/testutil"
 	"mvmctl/pkg/api/inputs"
 )
+
+func TestFloatingIPCreateReservesFullIDSpelling(t *testing.T) {
+	err := (inputs.FloatingIPCreateInput{Name: strings.Repeat("a", 32)}).Validate()
+	require.ErrorContains(t, err, "reserved for floating-IP IDs")
+	for _, name := range []string{strings.Repeat("a", 31), strings.Repeat("a", 33), "api-vip"} {
+		require.NoError(t, (inputs.FloatingIPCreateInput{Name: name}).Validate(), name)
+	}
+}
 
 func TestFloatingIPCreateResolvesDefaultAndRefusesReservedSubnetAddresses(t *testing.T) {
 	repo := testutil.NewNetworkRepo()

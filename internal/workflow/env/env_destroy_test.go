@@ -354,3 +354,19 @@ func TestDestroy_VerifyStateFileAfterSingleDestroy(t *testing.T) {
 	_, statErr := os.Stat(stateDir)
 	assert.True(t, os.IsNotExist(statErr), "state dir should be removed after all destroys")
 }
+
+func TestDestroyFinishesAfterLastResourceWasAlreadyRemoved(t *testing.T) {
+	replaceAndRestoreEntry(t, "test", errDestroyFactory("test", errors.New("interrupted after empty inventory write")))
+	const wfID = "destroy-interrupted-empty"
+	stateDir := writeDestroyState(t, wfID, []model.AppliedResource{{Name: "test:last", Type: "test"}})
+
+	require.ErrorContains(t, Destroy(t.Context(), nil, wfID, nil), "interrupted after empty inventory write")
+	saved, err := workflow.ReadWorkflowState(stateDir)
+	require.NoError(t, err)
+	assert.Equal(t, wfID, saved.WorkflowID)
+	assert.Empty(t, saved.Resources)
+
+	delete(Registry, "test")
+	require.NoError(t, Destroy(t.Context(), nil, wfID, nil))
+	assert.NoDirExists(t, stateDir)
+}

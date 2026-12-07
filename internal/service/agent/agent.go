@@ -7,6 +7,8 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -65,7 +67,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	localListener, err := net.Listen("unix", a.localSocket)
 	if err != nil {
-		vsockListener.Close()
+		_ = vsockListener.Close()
 		return fmt.Errorf("cannot listen on local socket %s: %w", a.localSocket, err)
 	}
 	// CRITICAL: Target commands run as non-root users. Process-tree binding,
@@ -77,14 +79,6 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	slog.Info("guest agent started", "port", a.port, "local_socket", a.localSocket)
-
-	// Close listeners when context is cancelled so Accept() unblocks.
-	go func() {
-		<-ctx.Done()
-		slog.Info("shutting down listeners")
-		vsockListener.Close()
-		localListener.Close()
-	}()
 
 	var wg sync.WaitGroup
 
@@ -99,8 +93,16 @@ func (a *Agent) Run(ctx context.Context) error {
 					return
 				}
 				slog.Error("vsock accept failed", "error", err)
-				time.Sleep(time.Second)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+				}
 				continue
+			}
+			if ctx.Err() != nil {
+				_ = conn.Close()
+				return
 			}
 
 			wg.Go(func() {
@@ -118,7 +120,11 @@ func (a *Agent) Run(ctx context.Context) error {
 					return
 				}
 				slog.Error("local accept failed", "error", err)
-				time.Sleep(time.Second)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+				}
 				continue
 			}
 
@@ -131,6 +137,8 @@ func (a *Agent) Run(ctx context.Context) error {
 	// Block until context is cancelled, then wait for all goroutines.
 	<-ctx.Done()
 	slog.Info("shutting down agent")
+	_ = vsockListener.Close()
+	_ = localListener.Close()
 	a.closeAllSourceSessions()
 	wg.Wait()
 	return nil
@@ -140,13 +148,17 @@ func (a *Agent) Run(ctx context.Context) error {
 
 // vsockListener implements net.Listener for AF_VSOCK sockets (Firecracker vsock).
 type vsockListener struct {
-	fd   int
-	port int
+	file      *os.File
+	raw       syscall.RawConn
+	port      int
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // listenVsock creates and binds a vsock listener on the given port.
 func listenVsock(port int) (*vsockListener, error) {
-	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("socket(AF_VSOCK): %w", err)
 	}
@@ -170,14 +182,41 @@ func listenVsock(port int) (*vsockListener, error) {
 		return nil, fmt.Errorf("listen(port=%d): %w", port, err)
 	}
 
-	return &vsockListener{fd: fd, port: port}, nil
+	return newVsockListener(fd, port)
+}
+
+func newVsockListener(fd int, port int) (*vsockListener, error) {
+	file := os.NewFile(uintptr(fd), "vsock listener")
+	raw, err := file.SyscallConn()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return &vsockListener{file: file, raw: raw, port: port}, nil
 }
 
 // Accept accepts an incoming vsock connection.
 func (l *vsockListener) Accept() (net.Conn, error) {
-	connFd, sa, err := unix.Accept4(l.fd, unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK)
-	if err != nil {
+	var connFd int
+	var sa unix.Sockaddr
+	var acceptErr error
+	// Wait in the Go poller on an empty backlog so Close can wake Accept and
+	// the descriptor stays pinned through each nonblocking syscall.
+	if err := l.raw.Read(func(fd uintptr) bool {
+		for {
+			connFd, sa, acceptErr = unix.Accept4(int(fd), unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK)
+			if acceptErr != unix.EINTR {
+				return acceptErr != unix.EAGAIN
+			}
+		}
+	}); err != nil {
+		if l.closed.Load() {
+			return nil, net.ErrClosed
+		}
 		return nil, err
+	}
+	if acceptErr != nil {
+		return nil, acceptErr
 	}
 
 	var remoteCID, remotePort uint32
@@ -191,7 +230,11 @@ func (l *vsockListener) Accept() (net.Conn, error) {
 
 // Close closes the vsock listener.
 func (l *vsockListener) Close() error {
-	return unix.Close(l.fd)
+	l.closeOnce.Do(func() {
+		l.closed.Store(true)
+		l.closeErr = l.file.Close()
+	})
+	return l.closeErr
 }
 
 // Addr returns the listener's network address.
