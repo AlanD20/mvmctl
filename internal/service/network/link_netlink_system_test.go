@@ -38,6 +38,23 @@ func TestDirectRouteNetlinkRequiresExplicitNamespaceAndExactACK(t *testing.T) {
 	assert.ErrorContains(t, err, "not explicit")
 }
 
+func TestDirectRouteNetlinkCreatesPreparedBridgeWithAtomicAddress(t *testing.T) {
+	t.Parallel()
+
+	connection := &fakeRouteNetlinkConnection{replies: []netlink.Message{testRouteACK()}}
+	adapter := &directRouteNetlink{dial: func(int, *netlink.Config) (routeNetlinkConnection, error) {
+		return connection, nil
+	}}
+	address := [6]byte{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
+	require.NoError(t, adapter.createPreparedBridgeDown(t.Context(), 41, "mvb012345678901", address))
+	require.Len(t, connection.requests, 1)
+	request := connection.requests[0]
+	require.Equal(t, netlink.HeaderType(unix.RTM_NEWLINK), request.Header.Type)
+	require.Equal(t, netlink.Request|netlink.Acknowledge|netlink.Create|netlink.Excl, request.Header.Flags)
+	attributes := testDecodeRouteAttributes(t, request.Data[unix.SizeofIfInfomsg:])
+	require.Equal(t, address[:], testFindRouteAttribute(t, attributes, unix.IFLA_ADDRESS).Data)
+}
+
 func TestDirectRouteNetlinkRejectsMalformedACKAndSurfacesClose(t *testing.T) {
 	t.Parallel()
 

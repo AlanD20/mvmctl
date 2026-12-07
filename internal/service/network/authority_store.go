@@ -61,19 +61,19 @@ func (uid *networkStoreUID) readAuthorityFile(
 }
 
 func (uid *networkStoreUID) openAuthorityRecord(ctx context.Context, networkID NetworkID) (int, bool, error) {
-	if uid == nil || uid.stateFD < 0 {
-		return -1, false, networkAuthorityCorruptError(
-			"network authority owner directory is released",
-			nil,
-		)
-	}
 	if !networkIDPattern.MatchString(string(networkID)) {
 		return -1, false, networkAuthorityValidationError("network ID is invalid")
+	}
+	return uid.openNamedAuthorityFile(ctx, string(networkID)+".json")
+}
+
+func (uid *networkStoreUID) openNamedAuthorityFile(ctx context.Context, name string) (int, bool, error) {
+	if uid == nil || uid.stateFD < 0 {
+		return -1, false, networkAuthorityCorruptError("network authority owner directory is released", nil)
 	}
 	if err := ctx.Err(); err != nil {
 		return -1, false, networkAuthorityEffectError("open network authority record", err)
 	}
-	name := string(networkID) + ".json"
 	fd, err := uid.deps.openAt2(ctx, uid.stateFD, name, &unix.OpenHow{
 		Flags:   networkStoreReadFlags,
 		Resolve: networkStoreResolve,
@@ -160,12 +160,27 @@ func sameNetworkAuthorityRecordStat(first, second unix.Stat_t) bool {
 // CALLER MUST HOLD: network ownership index and exact network mutation lock.
 func (root *networkStoreRoot) sealRecord(
 	ctx context.Context, uid *networkStoreUID, expected networkAuthorityRecord,
-) (returnErr error) {
+) error {
 	want, err := encodeNetworkAuthorityRecord(expected)
 	if err != nil {
 		return err
 	}
-	fd, found, err := uid.openAuthorityRecord(ctx, expected.networkID)
+	return root.sealAuthorityFile(ctx, uid, string(expected.networkID)+".json", want, func(raw []byte) ([]byte, error) {
+		current, err := decodeNetworkAuthorityRecord(raw)
+		if err != nil {
+			return nil, err
+		}
+		if current.ownerUID != uid.uid {
+			return nil, networkAuthorityCorruptError("managed network record owner changed", nil)
+		}
+		return encodeNetworkAuthorityRecord(current)
+	})
+}
+
+func (root *networkStoreRoot) sealAuthorityFile(
+	ctx context.Context, uid *networkStoreUID, name string, want []byte, canonicalize func([]byte) ([]byte, error),
+) (returnErr error) {
+	fd, found, err := uid.openNamedAuthorityFile(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -181,12 +196,8 @@ func (root *networkStoreRoot) sealRecord(
 	if err != nil {
 		return err
 	}
-	current, err := decodeNetworkAuthorityRecord(raw)
-	if err != nil {
-		return err
-	}
-	canonical, err := encodeNetworkAuthorityRecord(current)
-	if err != nil || current.ownerUID != uid.uid || !bytes.Equal(canonical, want) {
+	canonical, err := canonicalize(raw)
+	if err != nil || !bytes.Equal(canonical, want) {
 		return networkAuthorityCorruptError("managed network record changed before durability confirmation", err)
 	}
 	if err := uid.deps.fsync(ctx, fd); err != nil {
@@ -224,7 +235,7 @@ func (root *networkStoreRoot) sealRecord(
 			nil,
 		)
 	}
-	checkFD, found, err := named.openAuthorityRecord(ctx, expected.networkID)
+	checkFD, found, err := named.openNamedAuthorityFile(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -261,6 +272,10 @@ func (uid *networkStoreUID) createAuthorityFile(ctx context.Context, networkID N
 	if !networkIDPattern.MatchString(string(networkID)) {
 		return networkAuthorityValidationError("network ID is invalid")
 	}
+	return uid.createNamedAuthorityFile(ctx, string(networkID)+".json", raw)
+}
+
+func (uid *networkStoreUID) createNamedAuthorityFile(ctx context.Context, name string, raw []byte) error {
 	tempName, tempFD, err := createNetworkAuthorityTemp(ctx, uid)
 	if err != nil {
 		return err
@@ -302,7 +317,6 @@ func (uid *networkStoreUID) createAuthorityFile(ctx context.Context, networkID N
 	if err := ctx.Err(); err != nil {
 		return abort(networkAuthorityEffectError("publish network authority record", err))
 	}
-	name := string(networkID) + ".json"
 	if err := uid.deps.renameNoReplace(ctx, uid.stateFD, tempName, uid.stateFD, name); err != nil {
 		return abort(networkAuthorityEffectError("atomically create network authority record", err))
 	}
@@ -387,48 +401,70 @@ func (root *networkStoreRoot) findClaim(
 	ctx context.Context,
 	networkID NetworkID,
 ) (*networkAuthorityRecord, error) {
+	record, preparation, err := root.findManagedClaims(ctx, networkID)
+	if err == nil && preparation != nil {
+		return nil, networkAuthorityCorruptError("managed bridge preparation requires managed network recovery", nil)
+	}
+	return record, err
+}
+
+func (root *networkStoreRoot) findManagedClaims(
+	ctx context.Context, networkID NetworkID,
+) (*networkAuthorityRecord, *managedNetworkPreparation, error) {
 	if root == nil || root.stateFD < 0 {
-		return nil, networkAuthorityCorruptError("network authority root is released", nil)
+		return nil, nil, networkAuthorityCorruptError("network authority root is released", nil)
 	}
 	if !networkIDPattern.MatchString(string(networkID)) {
-		return nil, networkAuthorityValidationError("network ID is invalid")
+		return nil, nil, networkAuthorityValidationError("network ID is invalid")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, networkAuthorityEffectError("enumerate network authority owners", err)
+		return nil, nil, networkAuthorityEffectError("enumerate network authority owners", err)
 	}
 	names, err := root.deps.readDirNames(ctx, root.stateFD)
 	if err != nil {
-		return nil, networkAuthorityEffectError("enumerate network authority owners", err)
+		return nil, nil, networkAuthorityEffectError("enumerate network authority owners", err)
 	}
 	var found *networkAuthorityRecord
+	var prepared *managedNetworkPreparation
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
-			return nil, networkAuthorityEffectError("enumerate network authority owners", err)
+			return nil, nil, networkAuthorityEffectError("enumerate network authority owners", err)
 		}
 		uidValue, parseErr := strconv.ParseUint(name, 10, 32)
 		if parseErr != nil || uidValue == 0 || strconv.FormatUint(uidValue, 10) != name {
-			return nil, networkAuthorityCorruptError("network authority owner index is inconsistent", nil)
+			return nil, nil, networkAuthorityCorruptError("network authority owner index is inconsistent", nil)
 		}
 		uid, openErr := root.openUID(ctx, uint32(uidValue), false)
 		if openErr != nil {
-			return nil, openErr
+			return nil, nil, openErr
 		}
 		record, recordFound, readErr := uid.readRecord(ctx, networkID)
+		preparation, prepareErr := uid.readPreparation(ctx, networkID)
+		readErr = errors.Join(readErr, prepareErr)
 		closeErr := uid.Release(context.WithoutCancel(ctx))
 		if readErr != nil {
-			return nil, appendNetworkAuthorityError(readErr, "close indexed network authority owner", closeErr)
+			return nil, nil, appendNetworkAuthorityError(readErr, "close indexed network authority owner", closeErr)
 		}
 		if closeErr != nil {
-			return nil, closeErr
+			return nil, nil, closeErr
+		}
+		if preparation != nil {
+			if prepared != nil {
+				return nil, nil, networkAuthorityCorruptError("duplicate managed bridge preparation", nil)
+			}
+			prepared = preparation
 		}
 		if !recordFound {
 			continue
 		}
 		if found != nil {
-			return nil, networkAuthorityCorruptError("duplicate network authority identity", nil)
+			return nil, nil, networkAuthorityCorruptError("duplicate network authority identity", nil)
 		}
 		copy := record
 		found = &copy
 	}
-	return found, nil
+	if found != nil && prepared != nil && found.ownerUID != prepared.record.ownerUID {
+		return nil, nil, networkAuthorityCorruptError("conflicting network authority and bridge preparation", nil)
+	}
+	return found, prepared, nil
 }

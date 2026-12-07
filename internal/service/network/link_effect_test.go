@@ -802,6 +802,13 @@ func (route *fakeRouteNetlink) createBridgeDown(
 	return route.create(fd, &link)
 }
 
+func (route *fakeRouteNetlink) createPreparedBridgeDown(
+	_ context.Context, fd int, name linkName, address [6]byte,
+) error {
+	link := routeLinkObservation{name: name, address: address, kind: linkKindBridge, ifIndex: 20}
+	return route.create(fd, &link)
+}
+
 func (route *fakeRouteNetlink) createVethPairDown(
 	_ context.Context,
 	hostFD int,

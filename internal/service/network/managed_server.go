@@ -35,23 +35,24 @@ func NewManagedNetworkRemovalServer(snapshots networkSnapshotDependencies) *Mana
 
 // managedNetworkTransaction is invocation-local and retains index -> network -> firewall authority.
 type managedNetworkTransaction struct {
-	key        networkKey
-	root       *authorityfs.Network
-	index      *authorityfs.Lock
-	owner      *authorityfs.NetworkUID
-	mutation   *authorityfs.NetworkMutation
-	storeRoot  *networkStoreRoot
-	store      *networkStoreUID
-	host       *linkNamespaceLease
-	uplink     *uplinkLease
-	firewall   *firewall.MutationLease
-	route      routeNetlink
-	record     networkAuthorityRecord
-	found      bool
-	removed    bool
-	cancelled  bool
-	priorBoot  *networkAuthorityRecord
-	retirement *managedNetworkRetirement
+	key         networkKey
+	root        *authorityfs.Network
+	index       *authorityfs.Lock
+	owner       *authorityfs.NetworkUID
+	mutation    *authorityfs.NetworkMutation
+	storeRoot   *networkStoreRoot
+	store       *networkStoreUID
+	host        *linkNamespaceLease
+	uplink      *uplinkLease
+	firewall    *firewall.MutationLease
+	route       routeNetlink
+	record      networkAuthorityRecord
+	found       bool
+	removed     bool
+	cancelled   bool
+	priorBoot   *networkAuthorityRecord
+	retirement  *managedNetworkRetirement
+	preparation *managedNetworkPreparation
 }
 
 // CreateManagedNetwork creates down, records exact identity, applies firewall state, then raises the bridge.
@@ -116,23 +117,23 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 		}
 	}
 	if !tx.found || tx.priorBoot != nil {
-		name := deriveNetworkLinkName("mvb", tx.key, "managed-bridge")
-		before, err := tx.route.inspectLink(ctx, fd, name)
+		boot, err := readCurrentBootID(ctx)
 		if err != nil {
-			return ManagedNetworkResult{}, networkAuthorityEffectError("inspect new managed bridge", err)
+			return ManagedNetworkResult{}, err
 		}
-		if before != nil {
-			return ManagedNetworkResult{}, networkAuthorityCorruptError(
-				"derived bridge exists without root authority; clean installation is required",
-				nil,
-			)
+		intent := networkAuthorityRecord{schemaVersion: managedNetworkSchemaVersion, ownerUID: ownerUID,
+			networkID: tx.key.networkID, bootID: boot, managedBridge: linkIdentity{
+				name: deriveNetworkLinkName("mvb", tx.key, "managed-bridge"), namespace: host,
+			}, configuration: &managedNetworkConfiguration{l3: l3, nat: request.NAT}}
+		if tx.uplink != nil {
+			selected := tx.uplink.selected
+			intent.configuration.uplink = &selected
 		}
 		if tx.priorBoot != nil {
-			boot, err := readCurrentBootID(ctx)
-			if err != nil {
+			if _, err := tx.inspectPreparedBridge(ctx, fd, intent); err != nil {
 				return ManagedNetworkResult{}, err
 			}
-			// CRITICAL: Prior-boot firewall retirement must prove both managed tables absent before creating new links.
+			// Prove the old managed firewall state can be retired before bridge creation or re-publication.
 			tx.firewall, err = firewall.BeginPolicyChange(ctx, tx.mutation, firewall.PolicyBinding{
 				OwnerUID: ownerUID, NetworkID: request.NetworkID, BootID: boot,
 				HostNamespace: firewall.NamespaceIdentity{Device: host.device, Inode: host.inode},
@@ -140,102 +141,28 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 			if err != nil {
 				return ManagedNetworkResult{}, err
 			}
-			before, err = tx.route.inspectLink(ctx, fd, name)
-			if err != nil || before != nil {
-				return ManagedNetworkResult{}, networkAuthorityCorruptError(
-					"prior-boot bridge absence changed before creation",
-					err,
-				)
-			}
 		}
-		createErr := tx.route.createBridgeDown(ctx, fd, name, managedBridgeAlias(name))
-		if errors.Is(createErr, unix.EEXIST) {
-			return ManagedNetworkResult{}, networkAuthorityCorruptError(
-				"derived managed bridge appeared during exclusive creation; refusing adoption", createErr)
-		}
-		observed, inspectErr := tx.route.inspectLink(context.WithoutCancel(ctx), fd, name)
-		if inspectErr != nil || observed == nil {
-			return ManagedNetworkResult{}, errs.WrapMsg(errs.CodeNetworkBridgeFailed,
-				"managed bridge creation could not establish exact identity", errors.Join(createErr, inspectErr),
-				errs.WithDetails(map[string]any{"outcome_unknown": inspectErr != nil, "network_id": request.NetworkID}))
-		}
-		bridge := linkIdentity{name: name, ifIndex: observed.ifIndex, namespace: host}
-		alias := managedBridgeAlias(name)
-		if observed.name != name || observed.kind != linkKindBridge || observed.master != 0 ||
-			observed.flags&unix.IFF_UP != 0 || (observed.alias != "" && observed.alias != alias) {
-			return ManagedNetworkResult{}, networkAuthorityCorruptError("created bridge identity differs", nil)
-		}
-		// Linux applies IFLA_IFALIAS through RTM_NEWLINK change, not link creation. Label only the
-		// exact down bridge acknowledged by this transaction before publishing its root record.
-		if observed.alias == "" {
-			labelErr := tx.route.setLinkAlias(ctx, fd, observed.ifIndex, alias)
-			observed, inspectErr = tx.route.inspectLink(context.WithoutCancel(ctx), fd, name)
-			if inspectErr != nil || observed == nil {
-				return ManagedNetworkResult{}, networkAuthorityCorruptError(
-					"created bridge alias could not be verified", errors.Join(labelErr, inspectErr),
-				)
-			}
-			if observed.alias == "" && createErr == nil {
-				return ManagedNetworkResult{}, tx.removeUnpublishedUnlabeledBridge(ctx, bridge,
-					errors.Join(labelErr, errors.New("created bridge alias was not applied")))
-			}
-			createErr = errors.Join(createErr, labelErr)
-		}
-		if err := validateExactManagedLink(
-			*observed,
-			bridge,
-			linkKindBridge,
-			alias,
-			0,
-			0,
-		); err != nil {
-			return ManagedNetworkResult{}, networkAuthorityCorruptError(
-				"created bridge identity differs",
-				errors.Join(createErr, err),
-			)
-		}
-		if observed.flags&unix.IFF_UP != 0 {
-			return ManagedNetworkResult{}, networkAuthorityCorruptError(
-				"new managed bridge is unexpectedly up",
-				createErr,
-			)
-		}
-		boot, err := readCurrentBootID(ctx)
+		tx.record, err = tx.prepareManagedBridge(ctx, fd, intent)
 		if err != nil {
-			return ManagedNetworkResult{}, tx.removeUnpublishedBridge(ctx, bridge, err)
-		}
-		tx.record = networkAuthorityRecord{schemaVersion: managedNetworkSchemaVersion, ownerUID: ownerUID,
-			networkID: tx.key.networkID, bootID: boot, managedBridge: bridge,
-			configuration: &managedNetworkConfiguration{l3: l3, nat: request.NAT}}
-		if tx.uplink != nil {
-			selected := tx.uplink.selected
-			tx.record.configuration.uplink = &selected
+			return ManagedNetworkResult{}, err
 		}
 		if err := verifyNamedRouting(ctx, fd, tx.record, false); err != nil {
-			return ManagedNetworkResult{}, tx.removeUnpublishedBridge(ctx, bridge, err)
+			return ManagedNetworkResult{}, err
 		}
-		// CRITICAL: Publish exact down-link ownership before addressing or exposure. A later failure is retryable by ID.
-		var writeErr error
+		// Publish exact down-link ownership before addressing or exposure. The preparation covers publication failures.
 		if tx.priorBoot != nil {
-			writeErr = tx.replacePriorBootRecord(context.WithoutCancel(ctx))
+			err = tx.replacePriorBootRecord(ctx)
 		} else {
-			writeErr = tx.store.writeRecord(context.WithoutCancel(ctx), tx.record)
+			err = tx.store.writeRecord(ctx, tx.record)
 		}
-		if writeErr != nil {
-			if de := errs.AsDomainError(
-				writeErr,
-			); de != nil &&
-				(de.Details["record_created"] == true || de.Details["record_replaced"] == true) {
-				tx.found = true
-				return ManagedNetworkResult{}, writeErr
-			}
-			return ManagedNetworkResult{}, tx.removeUnpublishedBridge(ctx, bridge, errors.Join(createErr, writeErr))
+		if err != nil {
+			return ManagedNetworkResult{}, err
 		}
 		tx.found = true
 		tx.priorBoot = nil
-		if createErr != nil {
-			return ManagedNetworkResult{}, networkAuthorityEffectError("create down managed bridge", createErr)
-		}
+	}
+	if err := tx.finishPreparation(ctx); err != nil {
+		return ManagedNetworkResult{}, err
 	}
 	if err := tx.configureManagedNetworkRouting(ctx, fd); err != nil {
 		return ManagedNetworkResult{}, err
@@ -282,6 +209,11 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 		return ManagedNetworkRemovalResult{}, err
 	}
 	defer func() { returnErr = tx.release(ctx, returnErr) }()
+	if tx.found && !tx.removed && tx.priorBoot == nil {
+		if err := tx.finishPreparation(ctx); err != nil {
+			return ManagedNetworkRemovalResult{}, err
+		}
+	}
 	if request.RetireFloatingIPs {
 		return server.removeManagedNetworkCascade(ctx, tx)
 	}
@@ -397,16 +329,16 @@ func (tx *managedNetworkTransaction) removePriorBootNetwork(ctx context.Context)
 	if tx.priorBoot == nil || boot == tx.record.bootID {
 		return networkAuthorityCorruptError("prior-boot network removal authority is unavailable", nil)
 	}
-	fd, _, err := tx.host.descriptor()
+	fd, host, err := tx.host.descriptor()
 	if err != nil {
 		return err
 	}
 	if err := verifyNamedRouting(ctx, fd, tx.record, false); err != nil {
 		return err
 	}
-	// Historical firewall activation may reconcile prior-boot intent. Recheck current
-	// kernel and topology absence while both mutation locks are retained.
-	if err := tx.requireAbsentBridge(ctx); err != nil {
+	// Historical firewall activation may reconcile prior-boot intent. Recheck exact preparation
+	// or bridge absence and topology claims while both mutation locks are retained.
+	if err := tx.observePreparedRemoval(ctx, fd, host, boot); err != nil {
 		return err
 	}
 	if err := tx.requireNoLiveTopologyClaims(ctx); err != nil {
@@ -421,14 +353,17 @@ func (tx *managedNetworkTransaction) removePriorBootNetwork(ctx context.Context)
 	if err := tx.requireNoLiveTopologyClaims(ctx); err != nil {
 		return err
 	}
-	if err := tx.requireAbsentBridge(ctx); err != nil {
+	if err := tx.discardPreparedBridge(ctx, fd, host, boot); err != nil {
 		return err
 	}
 	currentBoot, err := readCurrentBootID(ctx)
 	if err != nil || currentBoot != boot {
 		return networkAuthorityCorruptError("host boot changed during prior-boot network removal", err)
 	}
-	return tx.removeRecord(ctx)
+	if err := tx.removeRecord(ctx); err != nil {
+		return err
+	}
+	return tx.clearPreparation(ctx)
 }
 
 func acquireManagedNetworkTransaction(
@@ -462,7 +397,7 @@ func acquireManagedNetworkTransaction(
 	if err != nil {
 		return nil, err
 	}
-	claim, err := tx.storeRoot.findClaim(ctx, networkID)
+	claim, preparation, err := tx.storeRoot.findManagedClaims(ctx, networkID)
 	if err != nil {
 		return nil, err
 	}
@@ -492,6 +427,9 @@ func acquireManagedNetworkTransaction(
 	if claim != nil && claim.ownerUID != ownerUID {
 		return nil, unavailableNetworkAuthorityError(networkID)
 	}
+	if preparation != nil && preparation.record.ownerUID != ownerUID {
+		return nil, unavailableNetworkAuthorityError(networkID)
+	}
 	tx.store, err = tx.storeRoot.openUID(ctx, ownerUID, true)
 	if err != nil {
 		return nil, err
@@ -512,6 +450,13 @@ func acquireManagedNetworkTransaction(
 	if err != nil {
 		return nil, err
 	}
+	tx.preparation, err = tx.store.readPreparation(ctx, networkID)
+	if err != nil {
+		return nil, err
+	}
+	if !matchingPreparationClaim(preparation, tx.preparation) {
+		return nil, networkAuthorityCorruptError("managed bridge preparation changed under ownership index", nil)
+	}
 	if tx.removed {
 		if tx.found {
 			return nil, networkAuthorityCorruptError("removed network live record reappeared", nil)
@@ -523,6 +468,9 @@ func acquireManagedNetworkTransaction(
 	}
 	if (claim != nil) != tx.found {
 		return nil, networkAuthorityCorruptError("network claim changed under ownership index", nil)
+	}
+	if tx.found && tx.preparation != nil && !sameNetworkCreationIntent(tx.preparation.record, tx.record) {
+		return nil, networkAuthorityCorruptError("managed bridge preparation conflicts with root authority", nil)
 	}
 	recordIdentity := tx.record
 	if !tx.found {
@@ -782,16 +730,26 @@ func (tx *managedNetworkTransaction) checkOwnerPrefixes(
 			name == floatingIPDelegationDirectory {
 			continue
 		}
-		id := strings.TrimSuffix(name, ".json")
-		if name != id+".json" || !networkIDPattern.MatchString(id) {
-			return networkAuthorityCorruptError("managed network inventory contains incomplete or unknown state", nil)
-		}
-		record, found, err := store.readRecord(ctx, NetworkID(id))
-		if err != nil {
-			return err
-		}
-		if !found || record.schemaVersion != managedNetworkSchemaVersion || record.configuration == nil {
-			return networkAuthorityCorruptError("network inventory contains incompatible authority", nil)
+		var record networkAuthorityRecord
+		if id, prepared := strings.CutSuffix(name, managedPreparationSuffix); prepared && networkIDPattern.MatchString(id) {
+			preparation, err := store.readPreparation(ctx, NetworkID(id))
+			if err != nil || preparation == nil {
+				return networkAuthorityCorruptError("managed bridge preparation is unavailable", err)
+			}
+			record = preparation.record
+		} else {
+			id, live := strings.CutSuffix(name, ".json")
+			if !live || !networkIDPattern.MatchString(id) {
+				return networkAuthorityCorruptError("managed network inventory contains incomplete or unknown state", nil)
+			}
+			liveRecord, found, err := store.readRecord(ctx, NetworkID(id))
+			if err != nil {
+				return err
+			}
+			if !found || liveRecord.schemaVersion != managedNetworkSchemaVersion || liveRecord.configuration == nil {
+				return networkAuthorityCorruptError("network inventory contains incompatible authority", nil)
+			}
+			record = liveRecord
 		}
 		if record.networkID == tx.key.networkID {
 			continue
@@ -805,75 +763,6 @@ func (tx *managedNetworkTransaction) checkOwnerPrefixes(
 		}
 	}
 	return nil
-}
-
-func (tx *managedNetworkTransaction) removeUnpublishedBridge(
-	ctx context.Context,
-	bridge linkIdentity,
-	primary error,
-) error {
-	cleanup := context.WithoutCancel(ctx)
-	tx.record.managedBridge = bridge
-	link, err := tx.inspectBridge(cleanup, true)
-	if err == nil && link != nil {
-		err = tx.requireChildless(cleanup, bridge.ifIndex)
-		if err == nil && link.flags&unix.IFF_UP != 0 {
-			err = errors.New("unpublished bridge is unexpectedly up")
-		}
-		if err == nil {
-			fd, _, descriptorErr := tx.host.descriptor()
-			if descriptorErr != nil {
-				err = descriptorErr
-			} else {
-				err = tx.route.deleteLink(cleanup, fd, bridge.ifIndex)
-				after, inspectErr := tx.route.inspectLink(cleanup, fd, bridge.name)
-				err = errors.Join(err, inspectErr, managedBridgeStillPresent(after))
-			}
-		}
-	}
-	return appendNetworkAuthorityError(primary, "remove unpublished managed bridge", err)
-}
-
-// removeUnpublishedUnlabeledBridge rolls back only the exact acknowledged, still-down
-// bridge whose alias failed before any root record or L3 authority was published.
-func (tx *managedNetworkTransaction) removeUnpublishedUnlabeledBridge(
-	ctx context.Context,
-	bridge linkIdentity,
-	primary error,
-) error {
-	cleanup := context.WithoutCancel(ctx)
-	fd, namespace, err := tx.host.descriptor()
-	if err != nil || namespace != bridge.namespace {
-		return appendNetworkAuthorityError(primary, "retain unpublished bridge rollback",
-			errors.Join(err, errors.New("unpublished bridge namespace changed")))
-	}
-	link, err := tx.route.inspectLink(cleanup, fd, bridge.name)
-	if err != nil || link == nil {
-		return appendNetworkAuthorityError(primary, "inspect unpublished bridge rollback", err)
-	}
-	if err := validateExactManagedLink(*link, bridge, linkKindBridge, "", 0, 0); err != nil {
-		return appendNetworkAuthorityError(primary, "admit unpublished bridge rollback", err)
-	}
-	if link.flags&unix.IFF_UP != 0 {
-		return appendNetworkAuthorityError(primary, "admit unpublished bridge rollback",
-			errors.New("unpublished bridge is unexpectedly up"))
-	}
-	if err := tx.requireChildless(cleanup, bridge.ifIndex); err != nil {
-		return appendNetworkAuthorityError(primary, "admit unpublished bridge rollback", err)
-	}
-	addresses, addressErr := tx.route.listIPv4Addresses(cleanup, fd, bridge.ifIndex)
-	routes, routeErr := tx.route.listIPv4Routes(cleanup, fd, bridge.ifIndex)
-	if err := errors.Join(addressErr, routeErr); err != nil || len(addresses) != 0 || len(routes) != 0 {
-		return appendNetworkAuthorityError(primary, "admit unpublished bridge rollback",
-			errors.Join(err, errors.New("unpublished bridge has unexpected IPv4 authority")))
-	}
-	deleteErr := tx.route.deleteLink(cleanup, fd, bridge.ifIndex)
-	after, inspectErr := tx.route.inspectLink(cleanup, fd, bridge.name)
-	if inspectErr != nil || after != nil {
-		return appendNetworkAuthorityError(primary, "remove unpublished bridge rollback",
-			errors.Join(deleteErr, inspectErr, managedBridgeStillPresent(after)))
-	}
-	return primary
 }
 
 func managedBridgeStillPresent(link *routeLinkObservation) error {
@@ -1185,17 +1074,17 @@ type managedNetworkCancellationReceipt struct {
 }
 
 func (tx *managedNetworkTransaction) completeNetworkAbsence(ctx context.Context) error {
-	// CRITICAL: Missing authority never grants cleanup. This path makes no link, route or firewall deletion.
+	// Missing authority never grants cleanup. Only an exact root preparation can authorize deletion here.
 	// An old removal receipt permits matching cleaned history; a cancellation claim permits no topology history.
 	boot, err := readCurrentBootID(ctx)
 	if err != nil {
 		return err
 	}
-	_, host, err := tx.host.descriptor()
+	fd, host, err := tx.host.descriptor()
 	if err != nil {
 		return err
 	}
-	if err := tx.requireAbsentBridge(ctx); err != nil {
+	if err := tx.observePreparedRemoval(ctx, fd, host, boot); err != nil {
 		return err
 	}
 	if err := tx.requireNoLiveTopologyClaims(ctx); err != nil {
@@ -1215,7 +1104,7 @@ func (tx *managedNetworkTransaction) completeNetworkAbsence(ctx context.Context)
 	if err := tx.requireNoLiveTopologyClaims(ctx); err != nil {
 		return err
 	}
-	if err := tx.requireAbsentBridge(ctx); err != nil {
+	if err := tx.discardPreparedBridge(ctx, fd, host, boot); err != nil {
 		return err
 	}
 	if tx.removed {
@@ -1247,7 +1136,7 @@ func (tx *managedNetworkTransaction) completeNetworkAbsence(ctx context.Context)
 	if err != nil || currentBoot != boot {
 		return networkAuthorityCorruptError("host boot changed during network absence acknowledgement", err)
 	}
-	return nil
+	return tx.clearPreparation(ctx)
 }
 
 func (tx *managedNetworkTransaction) requireAbsentBridge(ctx context.Context) error {

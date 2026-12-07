@@ -35,6 +35,7 @@ type routeLinkObservation struct {
 	flags      uint32
 	master     int
 	peer       int
+	address    [6]byte
 
 	tunOwner   uint32
 	tunGroup   uint32
@@ -80,12 +81,12 @@ func decodeRouteLinkMessage(message netlink.Message) (routeLinkObservation, erro
 	if err != nil {
 		return routeLinkObservation{}, fmt.Errorf("decode route-link attributes: %w", err)
 	}
-	seen := make(map[uint16]struct{}, 5)
+	seen := make(map[uint16]struct{}, 6)
 	var nameSeen bool
 	for decoder.Next() {
 		typeID := decoder.Type()
 		switch typeID {
-		case unix.IFLA_IFNAME, unix.IFLA_IFALIAS, unix.IFLA_MASTER, unix.IFLA_LINK, unix.IFLA_LINKINFO:
+		case unix.IFLA_IFNAME, unix.IFLA_IFALIAS, unix.IFLA_MASTER, unix.IFLA_LINK, unix.IFLA_LINKINFO, unix.IFLA_ADDRESS:
 			if _, exists := seen[typeID]; exists {
 				return routeLinkObservation{}, fmt.Errorf("duplicate route-link attribute %d", typeID)
 			}
@@ -99,6 +100,10 @@ func decodeRouteLinkMessage(message netlink.Message) (routeLinkObservation, erro
 			}
 			observation.name = linkName(name)
 			nameSeen = true
+		case unix.IFLA_ADDRESS:
+			if addr := decoder.Bytes(); len(addr) == len(observation.address) {
+				copy(observation.address[:], addr)
+			}
 		case unix.IFLA_IFALIAS:
 			alias, decodeErr := decodeRouteCString(decoder.Bytes(), 255)
 			if decodeErr != nil {

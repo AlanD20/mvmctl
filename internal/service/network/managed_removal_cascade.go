@@ -176,12 +176,16 @@ func (tx *managedNetworkTransaction) removalCascadeBindings(
 func (tx *managedNetworkTransaction) observeNetworkRemovalLinks(
 	ctx context.Context, liveFloatingIPs bool,
 ) (bridgeAbsentOrDown bool, err error) {
-	fd, _, err := tx.host.descriptor()
+	fd, host, err := tx.host.descriptor()
 	if err != nil {
 		return false, err
 	}
 	if tx.priorBoot != nil {
-		if err := tx.requireAbsentBridge(ctx); err != nil {
+		boot, err := readCurrentBootID(ctx)
+		if err != nil {
+			return false, err
+		}
+		if err := tx.observePreparedRemoval(ctx, fd, host, boot); err != nil {
 			return false, err
 		}
 		return true, verifyNamedRouting(ctx, fd, tx.record, false)
