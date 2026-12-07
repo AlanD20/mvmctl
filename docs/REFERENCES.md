@@ -315,7 +315,8 @@ qualification checkpoint. See
 
 Typed image optimization supports deblob and fstab repair, ext-family offline shrink, and durable Btrfs-to-ext4
 conversion as a separate transaction before shrink. XFS supports inspection, provisioning, deblob, and fstab repair
-at existing capacity; resize/shrink requests fail before mutation.
+at existing capacity. LoopMount VM creation keeps the image size by default. Any explicit disk size must match
+the exact root disk size. Resize and shrink requests fail before modifying the filesystem.
 
 Interrupted optimization can resume from exact retained staging intent and resource identities. A checked root result
 is required before publication, which requires atomic exchange and preserves the original until durable completion.

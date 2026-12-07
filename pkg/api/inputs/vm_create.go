@@ -116,7 +116,7 @@ type ResolvedVMCreateInput struct {
 	SkipCleanup         bool
 	SkipDeblob          bool
 	NetworkNetmask      string
-	DiskSizeBytes       int64
+	DiskSizeBytes       int64 // Zero selects the materialized extent for default LoopMount XFS sizing.
 	DiskSizeMib         int
 	LSMFlags            string
 	// Firecracker
@@ -147,11 +147,12 @@ type ResolvedVMCreateInput struct {
 
 // VMCreateRequest resolves all DB-backed defaults and validates VM creation inputs.
 type VMCreateRequest struct {
-	input  VMCreateInput
-	vmID   string
-	vmDir  string
-	cfg    *config.Service
-	vmRepo vm.Repository
+	input       VMCreateInput
+	vmID        string
+	vmDir       string
+	provisioner model.ProvisionerType
+	cfg         *config.Service
+	vmRepo      vm.Repository
 	// Resolvers (created in constructor)
 	imageRepo   image.Repository
 	kernelRepo  kernel.Repository
@@ -166,6 +167,7 @@ type VMCreateRequest struct {
 func NewVMCreateRequest(
 	vmID, vmDir string,
 	input VMCreateInput,
+	provisioner model.ProvisionerType,
 	cfg *config.Service,
 	vmRepo vm.Repository,
 	networkRepo network.Repository,
@@ -180,6 +182,7 @@ func NewVMCreateRequest(
 		input:       input,
 		vmID:        vmID,
 		vmDir:       vmDir,
+		provisioner: provisioner,
 		cfg:         cfg,
 		vmRepo:      vmRepo,
 		imageRepo:   imageRepo,
@@ -616,18 +619,10 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 		networkPrefixLen, _ = ipv4Net.Mask.Size()
 		networkNetmask = net.IP(ipv4Net.Mask).String()
 	}
-	// Resolve disk size
-	var rootfsDiskSizeMib int
-	if input.DiskSize != "" {
-		bytes, err := disk.ParseDiskSizeToBytes(input.DiskSize)
-		if err != nil {
-			return nil, errs.New(errs.CodeValidationFailed, fmt.Sprintf("Invalid disk size: %s", err.Error()))
-		}
-		rootfsDiskSizeMib = int(bytes / disk.MebibyteBytes)
-	} else {
-		rootfsDiskSizeMib = img.MinRootfsSizeMiB
+	rootfsDiskSizeBytes, rootfsDiskSizeMib, err := r.resolveRootfsSize(img)
+	if err != nil {
+		return nil, err
 	}
-	rootfsDiskSizeBytes := int64(rootfsDiskSizeMib) * disk.MebibyteBytes
 	memMib, err := r.resolveMemory(ctx, input)
 	if err != nil {
 		return nil, err
@@ -798,6 +793,7 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 		NetworkNetmask:        networkNetmask,
 		DiskSizeBytes:         rootfsDiskSizeBytes,
 		DiskSizeMib:           rootfsDiskSizeMib,
+		Provisioner:           r.provisioner,
 		LSMFlags:              lsmFlags,
 		RequestedGuestIP:      input.RequestedGuestIP,
 		RequestedGuestMAC:     input.RequestedGuestMAC,
@@ -874,6 +870,55 @@ func validateVMResolvedMachine(vcpuCount, memoryMiB int) error {
 	return nil
 }
 
+// resolveRootfsSize preserves exact XFS targets for LoopMount. The materialized
+// rootfs supplies the default because XFS cannot grow to the padded image minimum.
+func (r *VMCreateRequest) resolveRootfsSize(img *model.ImageItem) (int64, int, error) {
+	if img != nil && img.FSType == "xfs" && r.provisioner == model.ProvisionerLoopMount {
+		if r.input.DiskSize == "" {
+			return 0, 0, nil
+		}
+		bytes, err := disk.ParseExactDiskSize(r.input.DiskSize)
+		return bytes, int(bytes / disk.MebibyteBytes), err
+	}
+	if img == nil || img.MinRootfsSizeMiB == 0 {
+		imageRef := "<default>"
+		if r.input.ImageID != nil {
+			imageRef = *r.input.ImageID
+		} else if r.input.ExactImageID != "" {
+			imageRef = string(r.input.ExactImageID)
+		}
+		return 0, 0, errs.New(
+			errs.CodeVMCreateFailed,
+			fmt.Sprintf(
+				"Image %s is missing minimum_rootfs_size_mib. "+
+					"This image was created with an older version. "+
+					"Re-import the image: mvm image pull <slug> --force",
+				imageRef,
+			),
+			errs.WithClass(errs.ClassValidation),
+		)
+	}
+	sizeMiB := img.MinRootfsSizeMiB
+	if r.input.DiskSize != "" {
+		bytes, err := disk.ParseDiskSizeToBytes(r.input.DiskSize)
+		if err != nil {
+			return 0, 0, errs.New(errs.CodeValidationFailed, fmt.Sprintf("Invalid disk size: %s", err.Error()))
+		}
+		sizeMiB = int(bytes / disk.MebibyteBytes)
+	}
+	if sizeMiB < img.MinRootfsSizeMiB {
+		return 0, 0, errs.New(
+			errs.CodeVMCreateFailed,
+			fmt.Sprintf(
+				"Requested disk size is smaller than minimum required (%d MiB). Use a larger size or choose a different image.",
+				img.MinRootfsSizeMiB,
+			),
+			errs.WithClass(errs.ClassValidation),
+		)
+	}
+	return int64(sizeMiB) * disk.MebibyteBytes, sizeMiB, nil
+}
+
 // ensureValidate validates resolved dependencies and batch constraints.
 func (r *VMCreateRequest) ensureValidate(ctx context.Context, result *ResolvedVMCreateInput) error {
 	if result == nil {
@@ -930,35 +975,6 @@ func (r *VMCreateRequest) ensureValidate(ctx context.Context, result *ResolvedVM
 				errs.WithClass(errs.ClassValidation),
 			)
 		}
-	}
-	if result.Image == nil || result.Image.MinRootfsSizeMiB == 0 {
-		imageRef := "<default>"
-		if r.input.ImageID != nil {
-			imageRef = *r.input.ImageID
-		} else if r.input.ExactImageID != "" {
-			imageRef = string(r.input.ExactImageID)
-		}
-		return errs.New(
-			errs.CodeVMCreateFailed,
-			fmt.Sprintf(
-				"Image %s is missing minimum_rootfs_size_mib. "+
-					"This image was created with an older version. "+
-					"Re-import the image: mvm image pull <slug> --force",
-				imageRef,
-			),
-			errs.WithClass(errs.ClassValidation),
-		)
-	}
-	minRequiredBytes := int64(result.Image.MinRootfsSizeMiB) * disk.MebibyteBytes
-	if result.DiskSizeBytes < minRequiredBytes {
-		return errs.New(
-			errs.CodeVMCreateFailed,
-			fmt.Sprintf(
-				"Requested disk size is smaller than minimum required (%d MiB). Use a larger size or choose a different image.",
-				result.Image.MinRootfsSizeMiB,
-			),
-			errs.WithClass(errs.ClassValidation),
-		)
 	}
 	if result.BootArgs != "" {
 		for component := range strings.FieldsSeq(result.BootArgs) {

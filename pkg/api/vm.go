@@ -24,6 +24,7 @@ import (
 	"mvmctl/internal/infra/timinglog"
 	"mvmctl/internal/lib/authorityfs"
 	"mvmctl/internal/lib/crypto"
+	"mvmctl/internal/lib/disk"
 	"mvmctl/internal/lib/guestcontrolauth"
 	"mvmctl/internal/lib/model"
 	libnet "mvmctl/internal/lib/network"
@@ -87,7 +88,7 @@ func (op *Operation) VMCreate(
 	vmID := crypto.VMID(input.Name, time.Now().Format(time.RFC3339))
 	vmDir := infra.GetVMDirByID(vmID)
 	request := inputs.NewVMCreateRequest(
-		vmID, vmDir, input,
+		vmID, vmDir, input, model.ProvisionerType(op.ProvisionerType),
 		op.Services.Config,
 		op.Repos.VM,
 		op.Repos.Network,
@@ -108,7 +109,6 @@ func (op *Operation) VMCreate(
 	}
 	sharedResolved.Binary = pair.Firecracker
 	sharedResolved.Jailer = pair.Jailer
-	sharedResolved.Provisioner = model.ProvisionerType(op.ProvisionerType)
 	if sharedResolved.NetworkPlacement == model.VMNetworkPlacementManaged {
 		if err := op.Services.Network.EnsureManagedNetwork(ctx, sharedResolved.Network); err != nil {
 			return nil, fmt.Errorf("ensure managed network before VM creation: %w", err)
@@ -1548,6 +1548,17 @@ func (c *VMCreateBuilder) cloneImage(
 	}
 	if err := os.Chmod(vmRootfsPath, 0600); err != nil {
 		return fmt.Errorf("set private VM rootfs permissions: %w", err)
+	}
+	if resolved.DiskSizeBytes == 0 && resolved.Provisioner == model.ProvisionerLoopMount && fsType == "xfs" {
+		info, err := os.Stat(vmRootfsPath)
+		if err != nil {
+			return errs.WrapMsg(errs.CodeVMCreateFailed, "inspect materialized XFS rootfs size", err)
+		}
+		if !info.Mode().IsRegular() || info.Size() <= 0 {
+			return errs.New(errs.CodeVMCreateFailed, "materialized XFS rootfs must be a nonempty regular file")
+		}
+		resolved.DiskSizeBytes = info.Size()
+		resolved.DiskSizeMib = int(info.Size() / disk.MebibyteBytes)
 	}
 	c.rootfsPath = vmRootfsPath
 	return nil

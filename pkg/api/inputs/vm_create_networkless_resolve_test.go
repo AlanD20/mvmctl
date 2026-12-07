@@ -25,6 +25,15 @@ func networklessResolveFixture(
 	t *testing.T, input inputs.VMCreateInput, protectedBinary bool, keys ...*model.SSHKeyItem,
 ) (*inputs.VMCreateRequest, *testutil.ConfigRepo) {
 	t.Helper()
+	img := model.ImageItem{ID: "image", IsDefault: true, IsPresent: true, MinRootfsSizeMiB: 16, FSUUID: "image-fs"}
+	return vmCreateResolveFixture(t, input, protectedBinary, img, model.ProvisionerLoopMount, keys...)
+}
+
+func vmCreateResolveFixture(
+	t *testing.T, input inputs.VMCreateInput, protectedBinary bool, img model.ImageItem,
+	provisioner model.ProvisionerType, keys ...*model.SSHKeyItem,
+) (*inputs.VMCreateRequest, *testutil.ConfigRepo) {
+	t.Helper()
 	dir := t.TempDir()
 	kernelPath := filepath.Join(dir, "vmlinux")
 	binaryDir := filepath.Join(dir, "protected-release")
@@ -43,9 +52,7 @@ func networklessResolveFixture(
 	imageRepo := testutil.NewImageRepo()
 	kernelRepo := testutil.NewKernelRepo()
 	binaryRepo := testutil.NewBinaryRepo()
-	require.NoError(t, imageRepo.Upsert(t.Context(), &model.ImageItem{
-		ID: "image", IsDefault: true, IsPresent: true, MinRootfsSizeMiB: 16, FSUUID: "image-fs",
-	}))
+	require.NoError(t, imageRepo.Upsert(t.Context(), &img))
 	require.NoError(t, kernelRepo.Upsert(t.Context(), &model.KernelItem{
 		ID: "kernel", Path: kernelPath, IsDefault: true, IsPresent: true,
 	}))
@@ -60,12 +67,63 @@ func networklessResolveFixture(
 	configRepo := testutil.NewConfigRepo()
 	request := inputs.NewVMCreateRequest(
 		strings.Repeat("a", 32), filepath.Join(dir, "vms", strings.Repeat("a", 32)),
-		input,
+		input, provisioner,
 		config.NewService(configRepo, config.NewConstraintRegistry()),
 		testutil.NewVMRepo(), testutil.NewNetworkRepo(), imageRepo, kernelRepo, binaryRepo,
 		keyRepo, testutil.NewVolumeRepo(), testutil.NewLeaseRepo(),
 	)
 	return request, configRepo
+}
+
+// LoopMount XFS sizing takes the default from the materialized rootfs and
+// forwards explicit byte counts intact to the receiver that admits that rootfs.
+func TestVMCreateResolveLoopMountXFSDiskSize(t *testing.T) {
+	tests := map[string]struct {
+		filesystem  string
+		provisioner model.ProvisionerType
+		diskSize    string
+		wantBytes   int64
+		wantMiB     int
+		wantError   string
+	}{
+		"XFS defaults to current extent": {
+			filesystem: "xfs", provisioner: model.ProvisionerLoopMount,
+		},
+		"XFS retains exact bytes below padded minimum": {
+			filesystem: "xfs", provisioner: model.ProvisionerLoopMount, diskSize: "268435968B",
+			wantBytes: 268435968, wantMiB: 256,
+		},
+		"XFS rejects fractional bytes": {
+			filesystem: "xfs", provisioner: model.ProvisionerLoopMount, diskSize: "268435968.5B",
+			wantError: "whole, representable number of bytes",
+		},
+		"GuestFS retains padded minimum": {
+			filesystem: "xfs", provisioner: model.ProvisionerGuestFS,
+			wantBytes: 436207616, wantMiB: 416,
+		},
+		"ext4 retains padded minimum": {
+			filesystem: "ext4", provisioner: model.ProvisionerLoopMount, diskSize: "256M",
+			wantError: "smaller than minimum required",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			input := inputs.VMCreateInput{Name: "offline-qa", NoNetwork: true, DiskSize: tc.diskSize}
+			img := model.ImageItem{
+				ID: "image", FSType: tc.filesystem, FSUUID: "image-fs", IsDefault: true, IsPresent: true,
+				OriginalSize: 268435968, MinRootfsSizeMiB: 416,
+			}
+			request, _ := vmCreateResolveFixture(t, input, false, img, tc.provisioner)
+			resolved, err := request.Resolve(t.Context())
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantBytes, resolved.DiskSizeBytes)
+			assert.Equal(t, tc.wantMiB, resolved.DiskSizeMib)
+		})
+	}
 }
 
 // Rationale: explicit absence bypasses default-network lookup while omission

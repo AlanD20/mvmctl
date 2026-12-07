@@ -47,6 +47,50 @@ func TestVMCreateBuilderCloneImageUsesFixedRootfsLeaf(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(vmDir, "rootfs.ext4"))
 }
 
+// The clone supplies the default extent in exact bytes. Its MiB projection
+// follows the existing VM record format, and the explicit target stays intact.
+func TestVMCreateBuilderCloneImageUsesExactDefaultXFSExtent(t *testing.T) {
+	t.Setenv(infra.EnvKey("TEMP_DIR"), t.TempDir())
+
+	const existingBytes int64 = 2097664
+	const requestedBytes int64 = 3146240
+	sourcePath := filepath.Join(t.TempDir(), "source.xfs")
+	require.NoError(t, os.WriteFile(sourcePath, nil, 0600))
+	require.NoError(t, os.Truncate(sourcePath, existingBytes))
+
+	img := &model.ImageItem{
+		ID: "exact-xfs-test", Path: sourcePath, FSType: "xfs", MinRootfsSizeMiB: 162,
+	}
+	tests := map[string]struct {
+		requestedBytes int64
+		requestedMiB   int
+		wantBytes      int64
+		wantMiB        int
+	}{
+		"default exact extent": {wantBytes: existingBytes, wantMiB: 2},
+		"explicit grow intent": {
+			requestedBytes: requestedBytes, requestedMiB: 3, wantBytes: requestedBytes, wantMiB: 3,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			resolved := &inputs.ResolvedVMCreateInput{
+				Image: img, Provisioner: model.ProvisionerLoopMount,
+				DiskSizeBytes: tc.requestedBytes, DiskSizeMib: tc.requestedMiB,
+			}
+			builder := &VMCreateBuilder{vmDir: t.TempDir()}
+
+			require.NoError(t, builder.cloneImage(t.Context(), image.NewService(nil), resolved))
+
+			info, err := os.Stat(builder.rootfsPath)
+			require.NoError(t, err)
+			assert.Equal(t, existingBytes, info.Size())
+			assert.Equal(t, tc.wantBytes, resolved.DiskSizeBytes)
+			assert.Equal(t, tc.wantMiB, resolved.DiskSizeMib)
+		})
+	}
+}
+
 // Rationale: every Firecracker artifact path passed into the launch boundary
 // must be derived from the VM directory and the closed filename vocabulary.
 func TestVMCreateBuilderUsesFixedFirecrackerLeaves(t *testing.T) {
