@@ -170,7 +170,9 @@ func PrepareInvocation(args []string) (*cobra.Command, bool) {
 		return nil, false
 	}
 	cmd.InitDefaultHelpFlag()
-	// Flags parsed before an invalid argument still describe the requested error format.
+	// This probe only selects the output mode. Execution uses a fresh command
+	// tree that still rejects unknown flags.
+	cmd.FParseErrWhitelist.UnknownFlags = true
 	parseErr := cmd.ParseFlags(flags)
 	enabled, _ := cmd.Flags().GetBool("json")
 	help, _ := cmd.Flags().GetBool("help")
