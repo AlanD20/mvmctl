@@ -283,7 +283,7 @@ func (store *guestControlWorkerStore) writeAliasAcknowledgement(
 		return instanceAtomicError("encode bounded operator alias ACK", err)
 	}
 	d := store.directories
-	name, fd, err := createInstanceRecordTemp(ctx, d)
+	name, fd, err := store.createStage(ctx)
 	if err != nil {
 		return err
 	}

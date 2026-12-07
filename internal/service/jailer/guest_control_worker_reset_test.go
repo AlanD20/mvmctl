@@ -1,6 +1,9 @@
 package jailer
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,10 +12,16 @@ import (
 func TestGuestControlWorkerResetRefusesUnfinishedAuthorityAndAcceptsRetirement(t *testing.T) {
 	store := guestControlWorkerStoreFixture(t)
 	record := guestControlWorkerTestRecord()
-	require.NoError(t, store.persist(t.Context(), record))
 	guard := &HostResetGuard{state: &hostResetGuardState{roots: &instanceAuthorityRoots{
 		deps: store.directories.deps, policy: store.directories.policy, retained: store.retained,
 	}}}
+	ownerDir := filepath.Join(store.directories.policy.rootPath, "var/lib/mvmctl/guest-control/1000")
+	legacy := filepath.Join(ownerDir, ".mvm-instance-"+strings.Repeat("b", 32)+".tmp")
+	scoped := filepath.Join(ownerDir, record.VMID+".mvm-instance-"+strings.Repeat("c", 32)+".tmp")
+	require.NoError(t, os.WriteFile(legacy, []byte(`{"schema":`), 0600))
+	require.NoError(t, os.WriteFile(scoped, nil, 0600))
+	require.NoError(t, guard.requireRetiredGuestControlWorkers(t.Context()), "staged first writes carry no authority")
+	require.NoError(t, store.persist(t.Context(), record))
 	require.Error(t, guard.requireRetiredGuestControlWorkers(t.Context()))
 	record.Revision++
 	record.Phase = "stopping"
@@ -22,6 +31,15 @@ func TestGuestControlWorkerResetRefusesUnfinishedAuthorityAndAcceptsRetirement(t
 	record.Phase = "stopped"
 	require.NoError(t, store.persist(t.Context(), record))
 	require.NoError(t, guard.requireRetiredGuestControlWorkers(t.Context()))
+	require.FileExists(t, legacy, "the reset guard is read-only")
+	require.FileExists(t, scoped, "the reset guard is read-only")
+	unknown := filepath.Join(ownerDir, filepath.Base(scoped)+".unexpected")
+	require.NoError(t, os.WriteFile(unknown, nil, 0600))
+	require.Error(t, guard.requireRetiredGuestControlWorkers(t.Context()))
+	require.NoError(t, os.Remove(unknown))
+	require.NoError(t, os.Remove(scoped))
+	require.NoError(t, os.Mkdir(scoped, 0700))
+	require.Error(t, guard.requireRetiredGuestControlWorkers(t.Context()))
 }
 
 func TestGuestControlWorkerResetAdmitsOnlyRetiredAliasAckHistory(t *testing.T) {

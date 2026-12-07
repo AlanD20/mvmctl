@@ -164,6 +164,9 @@ func openGuestControlWorkerStore(
 	if err != nil {
 		return nil, err
 	}
+	if err := store.recoverStages(ctx); err != nil {
+		return nil, err
+	}
 	return store, nil
 }
 
@@ -219,7 +222,7 @@ func (store *guestControlWorkerStore) persist(ctx context.Context, target guestC
 		return err
 	}
 	d := store.directories
-	name, fd, err := createInstanceRecordTemp(ctx, d)
+	name, fd, err := store.createStage(ctx)
 	if err != nil {
 		return err
 	}
