@@ -83,6 +83,61 @@ func TestPriorBootJailRecoveryRequiresDurableAbsence(t *testing.T) {
 	assert.Equal(t, marker, string(contents))
 }
 
+func TestRecordedJailTreeCleanupRetiresExactStageAndCanonicalTree(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() != 0 || os.Getegid() != 0 {
+		t.Skip("the canonical jail tree contract requires root-owned fixtures")
+	}
+	for name, tc := range map[string]struct {
+		staged bool
+		sealed bool
+	}{
+		"parent interrupted before inode receipt": {staged: true},
+		"parent interrupted before child rename":  {staged: true, sealed: true},
+		"host rebooted after canonical rename":    {sealed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			parent, err := unix.Open(dir, instanceDirectoryFlags, 0)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, unix.Close(parent)) })
+			var stat unix.Stat_t
+			require.NoError(t, unix.Fstat(parent, &stat))
+			record := testLaunchingInstanceRecord()
+			record.launch.jailTree = &instancerecord.JailTree{
+				Token: testReleaseHash, Parent: instancerecord.ObjectIdentity{
+					Device: uint64(stat.Dev), Inode: stat.Ino,
+				},
+			}
+			leaf := record.vmID
+			if tc.staged {
+				leaf = jailTreeStagePrefix + record.launch.jailTree.Token
+			}
+			path := filepath.Join(dir, leaf)
+			require.NoError(t, os.Mkdir(path, 0700))
+			if tc.sealed {
+				require.NoError(t, unix.Stat(path, &stat))
+				record.launch.jailTree.Directory = &instancerecord.ObjectIdentity{
+					Device: uint64(stat.Dev), Inode: stat.Ino,
+				}
+			}
+			syncErr := errors.New("tree removal sync interrupted")
+			failSync := func(_ context.Context, fd int) error {
+				require.Equal(t, parent, fd)
+				return syncErr
+			}
+			require.ErrorIs(t, resolveRecordedLaunchJailTree(t.Context(), parent, record, failSync), syncErr)
+			require.NoDirExists(t, path)
+			require.NoError(t, resolveRecordedLaunchJailTree(
+				t.Context(), parent, record, realInstanceAuthorityDeps().fsync,
+			))
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			assert.Empty(t, entries)
+		})
+	}
+}
+
 func TestRecordedJailTreeCleanupPreservesAmbiguousPublication(t *testing.T) {
 	t.Parallel()
 	for name, stagePresent := range map[string]bool{
