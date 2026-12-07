@@ -8,12 +8,13 @@ import (
 )
 
 type protectedLogicalRecord struct {
-	Version     uint32                `json:"version"`
-	Owner       uint32                `json:"owner"`
-	Kind        string                `json:"kind"`
-	ID          string                `json:"id"`
-	Cache       protectedBackingCache `json:"cache"`
-	Initialized bool                  `json:"initialized"`
+	Version     uint32                       `json:"version"`
+	Owner       uint32                       `json:"owner"`
+	Kind        string                       `json:"kind"`
+	ID          string                       `json:"id"`
+	Cache       protectedBackingCache        `json:"cache"`
+	Initialized bool                         `json:"initialized"`
+	Mutable     *protectedMutablePreparation `json:"mutable_preparation,omitempty"`
 	// Kernel is required only by fresh kernel schema 2; mutable bindings retain schema 1.
 	Kernel *protectedKernelLineage `json:"kernel,omitempty"`
 }
@@ -110,6 +111,9 @@ func markProtectedLogicalInitialized(ctx context.Context, directory int) error {
 	}
 	if record.Initialized {
 		return syncProtectedCacheDirectory(ctx, directory)
+	}
+	if record.Mutable != nil {
+		return managedVMResourceValidationError("mutable backing preparation must complete before initialization")
 	}
 	record.Initialized = true
 	return writeProtectedRecord(ctx, directory, "logical.json", record)

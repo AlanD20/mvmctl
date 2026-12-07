@@ -397,6 +397,9 @@ func (plan *protectedCacheCleanupPlan) preflightKind(ctx context.Context, owner 
 		if err := validateProtectedLogical(index, plan.cache.ownerUID, kind, id); err != nil {
 			return err
 		}
+		if index.Mutable != nil {
+			return managedVMResourceValidationError("protected cleanup object has pending mutable preparation")
+		}
 		if kind == protectedBackingRootfs && !index.Initialized && index.Cache == plan.record.Cache {
 			leaves, err := protectedCleanupNames(ctx, metadata)
 			if err != nil {

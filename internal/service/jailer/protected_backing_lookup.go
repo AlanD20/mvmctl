@@ -171,6 +171,15 @@ func lookupProtectedBackingInAnchorMode(
 		return nil, false, err
 	}
 	retained = append(retained, lock)
+	if kind != protectedBackingKernel {
+		selector, err := readProtectedMutableLogical(ctx, logicalFD, cache, kind, id)
+		if err != nil {
+			return nil, false, err
+		}
+		if selector.Mutable != nil {
+			return nil, true, managedVMResourceValidationError("protected backing import preparation is pending")
+		}
+	}
 	var record protectedBackingRecord
 	err = readProtectedRecord(ctx, metadata, "record.json", &record)
 	if errors.Is(err, unix.ENOENT) && create {

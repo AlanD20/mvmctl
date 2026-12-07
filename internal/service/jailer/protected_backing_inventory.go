@@ -78,8 +78,9 @@ func openProtectedInventoryOwner(
 }
 
 type protectedInventoryEntry struct {
-	binding protectedBackingBinding
-	record  protectedBackingRecord
+	binding     protectedBackingBinding
+	record      protectedBackingRecord
+	preparation bool
 }
 
 func (entry protectedInventoryEntry) wantedByVM(vmID string, executionUID uint32) bool {
@@ -295,9 +296,6 @@ func readProtectedInventoryEntry(
 	if err := validateProtectedLogical(selector, ownerUID, kind, id); err != nil {
 		return result, false, err
 	}
-	if !selector.Initialized {
-		return result, false, nil
-	}
 	selectedCache := selector.Cache
 	if kind == protectedBackingKernel {
 		if selector.Kernel.Current == nil {
@@ -309,6 +307,17 @@ func readProtectedInventoryEntry(
 		deviceMajor: selectedCache.Major,
 		deviceMinor: selectedCache.Minor,
 		inode:       selectedCache.Inode,
+	}
+	if !selector.Initialized {
+		if selector.Mutable == nil || (kind != protectedBackingRootfs && kind != protectedBackingCloudInit) {
+			return result, false, nil
+		}
+		// Prepared objects cannot grant access. Retain the identity so only that VM's
+		// final retirement can complete the reservation and retire it.
+		return protectedInventoryEntry{
+			binding:     protectedBackingBinding{kind: kind, logicalID: id, ownerUID: ownerUID, cacheIdentity: cache},
+			preparation: true,
+		}, true, nil
 	}
 	parent := owner
 	cacheKey := protectedCacheKey(cache)
@@ -495,18 +504,19 @@ func removeProtectedVMBackingArtifacts(ctx context.Context, retirement *protecte
 	if err != nil {
 		return err
 	}
+	cachePolicy := managedCachePolicy{rootPath: state.policy.rootPath, trustedUID: state.policy.expectedUID}
 	for _, entry := range entries {
 		if entry.binding.logicalID != vmID || entry.record.Phase == "removed" ||
 			(entry.binding.kind != protectedBackingRootfs && entry.binding.kind != protectedBackingCloudInit) {
 			continue
 		}
-		cache, err := reopenProtectedCache(ctx, ownerUID, entry.binding.cacheIdentity)
+		cache, err := reopenProtectedCacheAt(ctx, cachePolicy, ownerUID, entry.binding.cacheIdentity)
 		if err != nil {
 			return err
 		}
-		if entry.record.Phase == "copying" || entry.record.Phase == "copied" ||
+		if entry.preparation || entry.record.Phase == "copying" || entry.record.Phase == "copied" ||
 			entry.record.Phase == "cancelling-copy" || entry.record.Phase == "cancelling-copied" {
-			cancellation, openErr := openProtectedImportCancellation(ctx, cache, entry.binding.kind, vmID)
+			cancellation, openErr := openProtectedImportCancellation(ctx, cachePolicy, cache, entry.binding.kind, vmID)
 			if openErr != nil {
 				return errors.Join(openErr, cache.Release(context.WithoutCancel(ctx)))
 			}

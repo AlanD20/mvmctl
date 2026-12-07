@@ -92,6 +92,7 @@ type protectedBackingAdmission struct {
 	kind, id                               string
 	logicalFD, storeFD, metadataFD, lockFD int
 	ownerFD                                int
+	publicationParents                     []int
 	retained                               []int
 	released                               bool
 	releaseErr                             error
@@ -160,7 +161,9 @@ func tryAdmitProtectedBackingInAnchor(
 	}
 	retained = append(retained, lock)
 	return &protectedBackingAdmission{cache: cache, kind: kind, id: id, logicalFD: logicalFD,
-		storeFD: storeFD, metadataFD: metadata, lockFD: lock, ownerFD: ownerFD, retained: retained}, false, nil
+		storeFD: storeFD, metadataFD: metadata, lockFD: lock, ownerFD: ownerFD,
+		publicationParents: []int{logical[1], logical[0], metadataKind, anchorFD, ownerFD},
+		retained:           retained}, false, nil
 }
 
 func (admission *protectedBackingAdmission) Release(ctx context.Context) error {
@@ -297,6 +300,28 @@ func (admission *protectedBackingAdmission) protect(
 			return nil, err
 		}
 	}
+	if kind != protectedBackingKernel {
+		selector, err := readProtectedMutableLogical(ctx, logicalFD, cache, kind, id)
+		if err != nil {
+			return nil, err
+		}
+		if newObject || selector.Mutable != nil {
+			if !create {
+				return nil, managedVMResourceValidationError("protected backing initial import is incomplete")
+			}
+			selector, err = admission.reserveMutableBacking(ctx, selector, expectedBytes, snapshotFD)
+			if err != nil {
+				return nil, err
+			}
+			record, err = materializeMutableBacking(ctx, storeFD, logicalFD, metadata, selector, !newObject, record)
+			if err != nil {
+				return nil, err
+			}
+			newObject = false
+		} else if !selector.Initialized {
+			return nil, managedVMResourceValidationError("mutable backing record lacks published logical authority")
+		}
+	}
 	newKernelObject := kind == protectedBackingKernel && kernelProducer && kernelLogical.Kernel.Pending != nil &&
 		(kernelLogical.Kernel.Pending.Phase == "preparing" ||
 			(kernelLogical.Kernel.Pending.Phase == "copying" && (newObject ||
@@ -421,11 +446,26 @@ func (admission *protectedBackingAdmission) protect(
 		if !create {
 			return nil, managedVMResourceValidationError("protected backing initial import is incomplete")
 		}
+		if kind != protectedBackingKernel {
+			// A prior publication may have replaced the logical name before its parent was synced.
+			if err := syncProtectedCacheDirectory(ctx, logicalFD); err != nil {
+				return nil, err
+			}
+		}
 		if lease.record.SnapshotSource {
 			if snapshotFD < 0 {
 				return nil, managedVMResourceValidationError(
 					"snapshot backing import requires its original trusted source",
 				)
+			}
+			if kind != protectedBackingKernel && record.Source.Inode != 0 {
+				source, err := protectedIdentity(snapshotFD)
+				if err != nil {
+					return nil, err
+				}
+				if source != record.Source {
+					return nil, managedVMResourceValidationError("snapshot backing import source changed")
+				}
 			}
 			if lease.record.Phase == "copied" {
 				err = lease.publishImport(ctx)

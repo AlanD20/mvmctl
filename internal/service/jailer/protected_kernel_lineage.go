@@ -55,9 +55,12 @@ func validateProtectedLogical(record protectedLogicalRecord, owner uint32, kind,
 		if record.Version != 1 || record.Kernel != nil {
 			return managedVMResourceValidationError("mutable logical authority schema differs")
 		}
+		if record.Mutable != nil && (record.Initialized || !validMutablePreparation(kind, *record.Mutable)) {
+			return managedVMResourceValidationError("mutable backing preparation authority is invalid")
+		}
 		return nil
 	}
-	if record.Version != protectedKernelLogicalVersion || record.Kernel == nil {
+	if record.Version != protectedKernelLogicalVersion || record.Kernel == nil || record.Mutable != nil {
 		return managedVMResourceValidationError("kernel logical authority requires fresh schema 2")
 	}
 	lineage := record.Kernel
