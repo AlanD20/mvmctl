@@ -185,6 +185,7 @@ These 11 cases do not qualify Guest Control, packet ownership, automatic failove
 | `floating-ip rm --force` | ⚡ Shallow | `network/test_floating_ip.py` | removal and reuse cases | Confirmation refusal, checked generation advance, new identity on reuse |
 | Forced network cleanup with floating resources | ⚡ Shallow | `network/test_floating_ip.py` | `test_network_removal_refuses_reservation_and_force_retires_it` | Normal removal refuses; forced cleanup retires children before parent removal |
 | Primary VM address coexistence | ⚡ Shallow | `network/test_floating_ip_lifecycle.py` | automatic primary and stopped-primary cases | L2 actual VMM launch/stop and allocator/status readback; packet/failover behavior remains unqualified |
+| Guest Control finite lease expiry and renewal | ✅ Deep | `network/test_floating_ip_lease_lifecycle.py` | `test_pause_expiry_does_not_resume_or_renew_implicitly` | The expired owner can identify and renew its lease. A peer sees an unassociated address, and traffic resumes only after renewal. |
 
 ## `mvm network`
 
