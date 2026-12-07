@@ -76,14 +76,15 @@ func TestRun_RoutesOrdinaryArgumentsToNormalCLI(t *testing.T) {
 
 func TestRun_OrdinaryCommandsOwnTheirArguments(t *testing.T) {
 	for name, args := range map[string][]string{
-		"exec selector":      {"--debug=false", "exec", "host", "init"},
-		"exec flag value":    {"--debug", "exec", "--user", "host", "vm-a", "reset"},
-		"exec guest payload": {"--verbose", "exec", "vm-a", "--", "host", "reset"},
-		"copy sources":       {"--json", "cp", "host", "install-system", "vm-a:/tmp/"},
-		"copy separator":     {"cp", "--", "host", "install-system", "vm-a:/tmp/"},
-		"binary alias":       {"--verbose", "binary", "rm", "host", "install-system"},
-		"ordinary host":      {"host", "info", "--", "install-system"},
-		"ordinary help":      {"--debug", "help", "exec", "host", "init"},
+		"exec selector":         {"--debug=false", "exec", "host", "init"},
+		"exec flag value":       {"--debug", "exec", "--user", "host", "vm-a", "reset"},
+		"exec guest payload":    {"--verbose", "exec", "vm-a", "--", "host", "reset"},
+		"exec malformed prefix": {"--debug", "false", "--", "exec", "vm-a", "host", "install-system"},
+		"copy sources":          {"--json", "cp", "host", "install-system", "vm-a:/tmp/"},
+		"copy separator":        {"cp", "--", "host", "install-system", "vm-a:/tmp/"},
+		"binary alias":          {"--verbose", "binary", "rm", "host", "install-system"},
+		"ordinary host":         {"host", "info", "--", "install-system"},
+		"ordinary help":         {"--debug", "help", "exec", "host", "init"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			exit := run(t.Context(), args, entrypoints{normal: func() int { return 7 }})
@@ -124,6 +125,7 @@ func TestRun_RoutesMalformedSystemInstallWithoutNormalFallthrough(t *testing.T) 
 		{"host", "--", "install-system"},
 		{"--", "host", "install-system"},
 		{"--debug", "false", "false", "host", "install-system"},
+		{"--debug", "false", "--", "host", "install-system"},
 	}
 
 	for _, args := range tests {

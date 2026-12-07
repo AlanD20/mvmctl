@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -54,32 +55,25 @@ func HostAdministratorInvocation(args []string) (action string, topicHelp bool) 
 	registerRootFlags(root)
 	root.InitDefaultHelpCmd()
 	action, topicHelp = findHostAdministratorCommand(root, args)
-	if action != "" {
+	if action != "" || !slices.Contains(args, "host") {
 		return action, topicHelp
 	}
-	// Retain the early error for a misplaced separator or a detached boolean
-	// value before the command. The original arguments remain invalid.
-	discoveryArgs := make([]string, 0, len(args))
-	rootOptions := true
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
+	// Recover the command for early rejection. Execution still gets the original arguments.
+	discoveryArgs := slices.DeleteFunc(slices.Clone(args), func(arg string) bool { return arg == "--" })
+	for i := 0; i < len(discoveryArgs) && strings.HasPrefix(discoveryArgs[i], "-"); i++ {
+		name, longOption := strings.CutPrefix(discoveryArgs[i], "--")
+		if !longOption {
 			continue
 		}
-		discoveryArgs = append(discoveryArgs, arg)
-		if !strings.HasPrefix(arg, "-") {
-			rootOptions = false
-		}
-		if !rootOptions || !strings.HasPrefix(arg, "--") {
-			continue
-		}
-		flag := root.Flags().Lookup(arg[2:])
+		flag := root.Flags().Lookup(name)
 		if flag == nil || flag.NoOptDefVal == "" || flag.Value.Type() != "bool" {
 			continue
 		}
-		for i+1 < len(args) && (args[i+1] == "true" || args[i+1] == "false") {
-			i++
+		end := i + 1
+		for end < len(discoveryArgs) && (discoveryArgs[end] == "true" || discoveryArgs[end] == "false") {
+			end++
 		}
+		discoveryArgs = slices.Delete(discoveryArgs, i+1, end)
 	}
 	if len(discoveryArgs) == len(args) {
 		return "", false
