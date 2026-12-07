@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/lib/logging"
@@ -69,9 +70,12 @@ func (authority *floatingIPIdentityAuthority) GrantFloatingIPDelegation(
 	id, networkID, resourceID, vmID, method string,
 	duration time.Duration,
 	expected *model.FloatingIPGrantIncarnation,
+	reuseMatching bool,
 ) (*model.FloatingIPDelegationItem, error) {
 	authority.grants = append(authority.grants, networkservice.FloatingIPDelegationGrantRequest{
-		ID: id, NetworkID: networkID, ResourceID: resourceID, VMID: vmID, Method: method, LeaseDuration: duration, Expected: expected})
+		ID: id, NetworkID: networkID, ResourceID: resourceID, VMID: vmID, Method: method,
+		LeaseDuration: duration, Expected: expected, ReuseMatching: reuseMatching,
+	})
 	for _, item := range authority.resources {
 		if item.ID == resourceID && item.NetworkID == networkID {
 			return &model.FloatingIPDelegationItem{ID: id, NetworkID: networkID, ResourceID: resourceID, VMID: vmID,
@@ -175,9 +179,14 @@ func TestFloatingIPDelegationFreshGrantResolvesNamesBeforeExactEnsure(t *testing
 	require.NoError(t, err)
 	require.NotNil(t, receipt)
 	require.Len(t, receipt.ID, 32) // Non-deterministic new grant identity.
-	require.Equal(t, 1, authority.inventoryCalls, "fresh resource selectors resolve once before strict Ensure")
-	require.Equal(t, []networkservice.FloatingIPDelegationGrantRequest{{ID: receipt.ID, NetworkID: networkID,
-		ResourceID: resourceID, VMID: vmID, Method: "associate", LeaseDuration: 10 * time.Second}}, authority.grants)
+	require.Equal(t, 1, authority.inventoryCalls, "interactive resource selectors resolve once")
+	want := []networkservice.FloatingIPDelegationGrantRequest{{
+		ID: receipt.ID, NetworkID: networkID, ResourceID: resourceID, VMID: vmID,
+		Method: "associate", LeaseDuration: 10 * time.Second, ReuseMatching: true,
+	}}
+	if diff := cmp.Diff(want, authority.grants); diff != "" {
+		t.Errorf("interactive grant request (-want +got):\n%s", diff)
+	}
 }
 
 func TestFloatingIPReservationEnsureRejectsMissingSavedNetworkBeforeEffect(t *testing.T) {

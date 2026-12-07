@@ -67,6 +67,7 @@ type floatingIPAuthority interface {
 		string,
 		time.Duration,
 		*model.FloatingIPGrantIncarnation,
+		bool,
 	) (*model.FloatingIPDelegationItem, error)
 	ListFloatingIPs(context.Context, string) ([]*model.FloatingIPItem, error)
 	GetFloatingIPPolicyDestination(context.Context, string) (*model.FloatingIPItem, error)

@@ -195,6 +195,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Floating IP delegation reports the committed grant when Guest Control worker startup fails. Repeating the
+  same grant retries the worker for the current VM launch.
+
 - Bind automatic launch readiness and cleanup to the exact VM launch, and recover interrupted workflow state and
   managed SSH key publication using retained ownership records.
 - Validate cgroup limits and guest agent ports before provisioning. Foreground and daemon NoCloud server modes

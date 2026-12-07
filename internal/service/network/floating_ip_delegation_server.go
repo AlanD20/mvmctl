@@ -66,12 +66,37 @@ func publishFloatingIPDelegation(
 		return FloatingIPDelegationResult{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, grants.release(context.WithoutCancel(ctx))) }()
-	record, err := ensureFloatingIPDelegation(ctx, grants, request.ID, resource, principal,
-		floatingIPDelegationMethod(request.Method), request.LeaseDuration)
+	id := request.ID
+	method := floatingIPDelegationMethod(request.Method)
+	if request.ReuseMatching {
+		id, err = selectFloatingIPDelegationGrantID(ctx, grants, id, resource, principal, method, request.LeaseDuration)
+		if err != nil {
+			return FloatingIPDelegationResult{}, err
+		}
+	}
+	record, err := ensureFloatingIPDelegation(ctx, grants, id, resource, principal, method, request.LeaseDuration)
 	if err != nil {
 		return FloatingIPDelegationResult{}, err
 	}
 	return floatingIPDelegationProjection(record), nil
+}
+
+// CALLER MUST HOLD: the host-global firewall mutation lock through selection and grant sealing.
+func selectFloatingIPDelegationGrantID(
+	ctx context.Context, store *floatingIPDelegationStore, id string, resource floatingIPRecord,
+	principal floatingIPGuestPrincipal, method floatingIPDelegationMethod, duration time.Duration,
+) (string, error) {
+	records, err := store.listRecoveringStages(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, existing := range records {
+		if existing.LeaseDuration == duration &&
+			admitFloatingIPDelegation(principal, resource, existing, method) == nil {
+			return existing.ID, nil
+		}
+	}
+	return id, nil
 }
 
 func ensureFloatingIPDelegation(

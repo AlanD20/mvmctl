@@ -124,11 +124,12 @@ func Run(ctx context.Context, args []string) error {
 			observe: trustedRelease.Observe,
 		},
 		floatingIPDelegation: floatingIPDelegationHandlerEffects{
-			grant:       grantFloatingIPDelegationWithWorker,
-			removeOwned: floatingIP.RemoveOwnedFloatingIPDelegation,
-			revoke:      floatingIP.RevokeFloatingIPDelegation,
-			list:        floatingIP.ListFloatingIPDelegations,
-			get:         floatingIP.GetFloatingIPDelegation,
+			grant:          grantFloatingIPDelegation,
+			reconcileGrant: reconcileGuestControlWorkerForGrant,
+			removeOwned:    floatingIP.RemoveOwnedFloatingIPDelegation,
+			revoke:         floatingIP.RevokeFloatingIPDelegation,
+			list:           floatingIP.ListFloatingIPDelegations,
+			get:            floatingIP.GetFloatingIPDelegation,
 		},
 		floatingIPOperator: floatingIPOperatorEffects{
 			associate: associateOperatorFloatingIP,

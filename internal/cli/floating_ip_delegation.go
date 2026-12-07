@@ -28,6 +28,9 @@ func newFloatingIPDelegationCmd(
 			item, err := delegationAPI.FloatingIPDelegationGrant(cmd.Context(), inputs.FloatingIPDelegationGrantInput{
 				Network: *network, Resource: args[0], VM: target, Method: method, Lease: lease})
 			if err != nil {
+				if item != nil {
+					common.RecordPartialResult(item)
+				}
 				return err
 			}
 			if !common.RecordResult(item) {
