@@ -1,18 +1,24 @@
 package jailer
 
+import "mvmctl/internal/lib/authorityfs"
+
 // ProtectedCacheCleanAction retires only admitted empty protected parents in a selected cache.
 const ProtectedCacheCleanAction = "jailer-protected-cache-clean"
 
 // ProtectedCacheQuarantineDirectory is the fixed empty suffix removed by the ordinary caller.
 const ProtectedCacheQuarantineDirectory = ".mvm-protected-retirement"
 
-// ProtectedCacheCleanRequest supplies a managed-cache locator, never deletion paths or force.
+// ProtectedCacheCleanRequest binds a managed-cache locator to the caller's pinned directory.
 type ProtectedCacheCleanRequest struct {
-	CacheRoot string `json:"cache_root"`
+	CacheRoot        string                           `json:"cache_root"`
+	ExpectedIdentity authorityfs.CacheCleanupIdentity `json:"expected_identity"`
 }
 
 // Validate requires the canonical managed-cache selector.
 func (request ProtectedCacheCleanRequest) Validate() error {
+	if !request.ExpectedIdentity.Valid() {
+		return managedVMResourceValidationError("protected cache cleanup requires the pinned cache identity")
+	}
 	_, err := parseManagedCacheLocator(request.CacheRoot)
 	return err
 }

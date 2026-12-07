@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 
+	"mvmctl/internal/lib/authorityfs"
 	"mvmctl/pkg/errs"
 )
 
@@ -32,8 +33,17 @@ func (server *ProtectedCacheServer) Clean(
 		return ProtectedCacheCleanResult{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, cache.Release(context.WithoutCancel(ctx))) }()
-	if err := cleanProtectedCache(ctx, cache); err != nil {
+	if err := cleanSelectedProtectedCache(ctx, cache, request.ExpectedIdentity); err != nil {
 		return ProtectedCacheCleanResult{}, err
 	}
 	return ProtectedCacheCleanResult{Cleaned: true}, nil
+}
+
+func cleanSelectedProtectedCache(
+	ctx context.Context, cache *managedCacheLease, expected authorityfs.CacheCleanupIdentity,
+) error {
+	if err := authorityfs.CheckCacheCleanupIdentity(ctx, cache.cacheFD, expected); err != nil {
+		return err
+	}
+	return cleanProtectedCache(ctx, cache)
 }

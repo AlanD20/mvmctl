@@ -461,7 +461,13 @@ func (op *Operation) completeCacheClean(
 	if err := cache.Preflight(ctx); err != nil {
 		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
 	}
-	acknowledgement, err := cleaner.Clean(ctx, jailer.ProtectedCacheCleanRequest{CacheRoot: op.CacheDir})
+	identity, err := cache.Identity(ctx)
+	if err != nil {
+		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
+	}
+	acknowledgement, err := cleaner.Clean(ctx, jailer.ProtectedCacheCleanRequest{
+		CacheRoot: op.CacheDir, ExpectedIdentity: identity,
+	})
 	if err != nil {
 		return result, errs.Wrap(errs.CodeCacheCleanFailed, err)
 	}
