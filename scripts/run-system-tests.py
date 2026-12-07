@@ -2501,6 +2501,7 @@ def _build_base_image(
             "libguestfs-tools supermin qemu-system-x86 file e2fsprogs "
             "linux-image-generic && "
             "sudo apt-get clean",
+            capture=False,
             timeout=1800,
         )
         # Ubuntu packages kernels as 0600; unprivileged supermin must read them.

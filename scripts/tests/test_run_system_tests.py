@@ -4047,6 +4047,7 @@ def test_build_base_image_cleans_builder_when_asset_pull_fails(
         if args[0] == "exec" and args[-1].startswith("sudo apt-get update -qq && "):
             dependency_timeouts.append(kwargs["timeout"])
             assert args[args.index("--timeout") + 1] == "10"
+            assert kwargs["capture"] is False
         stdout = ""
         if args[:2] == ("image", "ls"):
             stdout = json.dumps({"schema_version": 1, "status": "success", "data": [], "error": None})
