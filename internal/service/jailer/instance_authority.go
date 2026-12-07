@@ -970,6 +970,11 @@ func (lease *launchLease) releaseToJailer(ctx context.Context) error {
 	processState := state.processes.state
 	processState.mu.Lock()
 	defer processState.mu.Unlock()
+	if state.record.launch.jailTree != nil && state.record.launch.relay.kind == instanceRelayPresent {
+		if err := state.recordStartupRelay(ctx, processState); err != nil {
+			return err
+		}
+	}
 	err = releaseRetainedLaunchProcessesToJailerLocked(
 		ctx,
 		processState,

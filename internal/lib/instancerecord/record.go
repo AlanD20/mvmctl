@@ -101,8 +101,9 @@ type Launch struct {
 	ManagedCache      ManagedCacheIdentity     `json:"managed_cache"`
 	Release           ReleaseIdentity          `json:"release"`
 
-	JailTree               *JailTree `json:"jail_tree,omitempty"`
-	SnapshotRestoreReceipt string    `json:"snapshot_restore_receipt,omitempty"`
+	StartupRelay           *ActiveRelay `json:"startup_relay,omitempty"`
+	JailTree               *JailTree    `json:"jail_tree,omitempty"`
+	SnapshotRestoreReceipt string       `json:"snapshot_restore_receipt,omitempty"`
 }
 
 // JailTree reserves a private staging name and binds the exact directory before publication.

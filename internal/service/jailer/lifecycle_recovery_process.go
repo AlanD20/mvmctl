@@ -137,11 +137,11 @@ func (processes *reopenedRecordedProcesses) observeLifecycleProcesses(
 		if process.reaped {
 			continue
 		}
-		if record.active == nil {
-			return processObservation{}, false, processVerificationError(record.vmID,
-				"live launching process has no committed executable and namespace identity", nil)
-		}
 		if process.role == "Firecracker" {
+			if record.active == nil {
+				return processObservation{}, false, processVerificationError(record.vmID,
+					"live launching process has no committed executable and namespace identity", nil)
+			}
 			// Relay admission is independent, so a dead relay does not prevent
 			// the remaining exact Firecracker task from being stopped.
 			firecrackerRecord := cloneInstanceRecord(record)
@@ -162,7 +162,13 @@ func (processes *reopenedRecordedProcesses) observeLifecycleProcesses(
 
 func verifyLifecycleRelayIdentity(ctx context.Context, deps processIdentityVerifierDeps, record instanceRecord) error {
 	locator := record.launch.relay.locator
-	expected := record.active.relay
+	expected := record.launch.startupRelay
+	if record.active != nil {
+		expected = &record.active.relay
+	}
+	if expected == nil {
+		return processVerificationError(record.vmID, "live relay has no committed identity", nil)
+	}
 	observed, err := observeProcessIdentity(ctx, deps, record.vmID, "recovered relay", locator)
 	if err != nil {
 		return err
@@ -180,6 +186,15 @@ func verifyLifecycleRelayIdentity(ctx context.Context, deps processIdentityVerif
 	}
 	if digest != expected.executable.sha256 {
 		return processVerificationError(record.vmID, "recovered relay digest does not match committed identity", nil)
+	}
+	if record.active == nil {
+		current, err := observeProcessIdentity(ctx, deps, record.vmID, "recovered relay", locator)
+		if err != nil {
+			return err
+		}
+		if !observedProcessIdentitiesEqual(observed, current) {
+			return processVerificationError(record.vmID, "startup relay identity changed during recovery", nil)
+		}
 	}
 	return nil
 }

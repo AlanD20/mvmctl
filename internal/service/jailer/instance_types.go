@@ -110,6 +110,7 @@ type instanceLaunchRecord struct {
 	hostBootID        string
 	process           instanceProcessLocator
 	relay             instanceLaunchRelay
+	startupRelay      *instanceActiveRelay
 	cacheIdentity     managedCacheIdentity
 	cacheLocator      managedCacheLocator
 	release           releaseIdentity
@@ -516,6 +517,15 @@ func validateInstanceRecord(record instanceRecord) error {
 		if tree := record.launch.jailTree; tree != nil &&
 			(!tree.Valid() || (record.active != nil && tree.Directory == nil)) {
 			return instanceAtomicError("instance jail tree receipt is invalid", nil)
+		}
+		if relay := record.launch.startupRelay; relay != nil {
+			if relay.kind != instanceRelayPresent || relay.lifecycle != instanceRelayRunning {
+				return instanceAtomicError("instance startup relay receipt has invalid lifecycle", nil)
+			}
+			if err := validateInstanceActiveRelay(record.ownerUID, record.launch.ownerGID, record.launch.relay.kind,
+				*relay); err != nil {
+				return instanceAtomicError("instance startup relay receipt is invalid", err)
+			}
 		}
 		if err := validateInstanceLaunchRecord(*record.launch); err != nil {
 			return instanceAtomicError(err.Error(), nil)

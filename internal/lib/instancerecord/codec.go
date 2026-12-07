@@ -58,6 +58,13 @@ func Decode(raw []byte) (Record, error) {
 		(!wire.Launch.JailTree.Valid() || (wire.Active != nil && wire.Launch.JailTree.Directory == nil)) {
 		return Record{}, fmt.Errorf("invalid instance jail tree receipt")
 	}
+	if wire.Launch != nil && wire.Launch.StartupRelay != nil {
+		relay := wire.Launch.StartupRelay
+		if wire.Launch.Relay.Kind != RelayPresent || relay.Kind != RelayPresent ||
+			relay.Lifecycle == nil || *relay.Lifecycle != RelayRunning {
+			return Record{}, fmt.Errorf("invalid instance startup relay receipt")
+		}
+	}
 	if len(raw) > SizeLimit(receipt) {
 		return Record{}, fmt.Errorf("instance authority record exceeds size limit")
 	}
@@ -159,7 +166,12 @@ func instanceJSONObjectFields(
 		if wire.Launch != nil && wire.Launch.JailTree != nil {
 			fields["jail_tree"] = instanceJSONField{kind: instanceJSONObject, child: "jail_tree"}
 		}
+		if wire.Launch != nil && wire.Launch.StartupRelay != nil {
+			fields["startup_relay"] = instanceJSONField{kind: instanceJSONObject, child: "startup_relay"}
+		}
 		return fields, nil
+	case "startup_relay":
+		return instanceRelayIdentityJSONFields(wire.Launch.StartupRelay), nil
 	case "jail_tree":
 		fields := instanceObjectJSONFields([]string{"token"}, map[string]string{"parent": "object_identity"})
 		if wire.Launch != nil && wire.Launch.JailTree != nil && wire.Launch.JailTree.Directory != nil {
@@ -198,7 +210,10 @@ func instanceJSONObjectFields(
 			"device", "inode", "size_bytes", "mode", "uid", "gid", "links", "manifest_sha256",
 		), nil
 	case "active_relay":
-		return instanceActiveRelayJSONFields(wire), nil
+		if wire.Active == nil {
+			return instanceRelayIdentityJSONFields(nil), nil
+		}
+		return instanceRelayIdentityJSONFields(&wire.Active.Relay), nil
 	case "relay_executable":
 		return instanceScalarJSONFields(
 			"device", "inode", "size_bytes", "mode", "uid", "gid", "links", "sha256",
@@ -286,9 +301,9 @@ func instanceActiveJSONFields() map[string]instanceJSONField {
 	return result
 }
 
-func instanceActiveRelayJSONFields(wire Record) map[string]instanceJSONField {
+func instanceRelayIdentityJSONFields(relay *ActiveRelay) map[string]instanceJSONField {
 	result := instanceScalarJSONFields("kind")
-	if wire.Active == nil || wire.Active.Relay.Kind != RelayPresent {
+	if relay == nil || relay.Kind != RelayPresent {
 		return result
 	}
 	result["lifecycle"] = instanceJSONField{kind: instanceJSONScalar}
