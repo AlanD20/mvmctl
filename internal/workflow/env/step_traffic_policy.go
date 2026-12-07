@@ -353,12 +353,22 @@ func newTrafficPolicyStepFromSpec(stepType, name string, spec model.ResourceMap,
 		if input.SourceNetwork != "" || input.DestinationHost || input.DestinationFloatingIP != "" {
 			return nil, errs.New(errs.CodeValidationFailed, "label traffic endpoints must select VMs")
 		}
+		source, err := vmSelectorForValidation(input.SourceVM)
+		if err != nil {
+			return nil, err
+		}
+		destination, err := vmSelectorForValidation(input.DestinationVM)
+		if err != nil {
+			return nil, err
+		}
 		validation := inputs.LabelTrafficPolicyCreateInput{
-			Source:      inputs.VMPolicySelectorInput{VM: input.SourceVM, Labels: input.SourceLabels},
-			Destination: inputs.VMPolicySelectorInput{VM: input.DestinationVM, Labels: input.DestinationLabels},
+			Source:      inputs.VMPolicySelectorInput{VM: source, Labels: input.SourceLabels},
+			Destination: inputs.VMPolicySelectorInput{VM: destination, Labels: input.DestinationLabels},
 			Protocol:    input.Protocol, DestinationPort: input.Port,
 		}
-		_, _, _, err = validation.ResolveTraffic()
+		if _, _, _, err := validation.ResolveTraffic(); err != nil {
+			return nil, err
+		}
 	} else if input.DestinationFloatingIP != "" {
 		err = validateFloatingIPTrafficDeclaration(input)
 	} else if input.DestinationHost && input.SourceNetwork != "" {

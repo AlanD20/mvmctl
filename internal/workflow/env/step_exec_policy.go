@@ -178,8 +178,16 @@ func newExecPolicyStepFromSpec(stepType, name string, spec model.ResourceMap, op
 	if err := yaml.Unmarshal(data, &input); err != nil {
 		return nil, err
 	}
+	source, err := vmSelectorForValidation(input.SourceVM)
+	if err != nil {
+		return nil, err
+	}
+	destination, err := vmSelectorForValidation(input.DestinationVM)
+	if err != nil {
+		return nil, err
+	}
 	validation := inputs.VMToVMExecPolicyCreateInput{
-		SourceVM: input.SourceVM, DestinationVM: input.DestinationVM, TargetUser: input.TargetUser,
+		SourceVM: source, DestinationVM: destination, TargetUser: input.TargetUser,
 		SourceLabels: input.SourceLabels, DestinationLabels: input.DestinationLabels,
 	}
 	if err := validation.Validate(); err != nil {

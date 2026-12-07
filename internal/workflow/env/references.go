@@ -10,6 +10,23 @@ import (
 	"mvmctl/pkg/errs"
 )
 
+// vmSelectorForValidation supplies a valid placeholder to API input validation.
+// The graph checks the original reference and Apply resolves its exact output.
+func vmSelectorForValidation(selector string) (string, error) {
+	if !strings.HasPrefix(selector, "@") {
+		return selector, nil
+	}
+	name, vmReference := strings.CutPrefix(selector, "@vm:")
+	if !vmReference || !validReferenceName(name) {
+		return "", errs.New(errs.CodeValidationFailed, fmt.Sprintf("invalid @vm:step reference %q", selector))
+	}
+	return "reference", nil
+}
+
+func validReferenceName(name string) bool {
+	return name != "" && !strings.ContainsAny(name, ":@ \t\r\n")
+}
+
 // exactReference leaves literal selectors to the owning API.
 func exactReference(state *workflow.SharedState, selector string, kinds ...string) (inputs.ExactResourceID, error) {
 	step, explicit := strings.CutPrefix(selector, "@")

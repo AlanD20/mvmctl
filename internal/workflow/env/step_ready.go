@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"syscall"
 	"time"
 
@@ -174,14 +173,9 @@ func newReadyStepFromSpec(stepType, name string, spec model.ResourceMap, op api.
 		return nil, err
 	}
 	validationInput := input
-	if strings.HasPrefix(input.Identifier, "@") {
-		name, isVMReference := strings.CutPrefix(input.Identifier, "@vm:")
-		if !isVMReference || name == "" || strings.ContainsAny(name, ":@ \t\r\n") {
-			return nil, errs.New(errs.CodeValidationFailed, "readiness target requires an @vm:step reference")
-		}
-		// The graph admits the raw reference and dependency path. Validate the remaining
-		// command fields now, then validate the real resolved identity before execution.
-		validationInput.Identifier = "00000000000000000000000000000000"
+	validationInput.Identifier, err = vmSelectorForValidation(input.Identifier)
+	if err != nil {
+		return nil, err
 	}
 	if err := validationInput.Validate(); err != nil {
 		return nil, err

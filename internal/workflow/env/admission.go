@@ -166,9 +166,11 @@ func validateStepInput(kind, name string, spec model.ResourceMap) error {
 		if in.Command == "" {
 			return fmt.Errorf("cmd is required")
 		}
-		if strings.HasPrefix(in.Identifier, "@") {
-			in.Identifier = "reference"
+		selector, err := vmSelectorForValidation(in.Identifier)
+		if err != nil {
+			return err
 		}
+		in.Identifier = selector
 		return in.Validate()
 	case "ssh":
 		var in inputs.SSHInput
@@ -178,9 +180,11 @@ func validateStepInput(kind, name string, spec model.ResourceMap) error {
 		if in.Cmd == nil || *in.Cmd == "" {
 			return fmt.Errorf("cmd is required")
 		}
-		if strings.HasPrefix(in.Identifier, "@") {
-			in.Identifier = "reference"
+		selector, err := vmSelectorForValidation(in.Identifier)
+		if err != nil {
+			return err
 		}
+		in.Identifier = selector
 		return in.Validate()
 	case "copy":
 		fields := make(model.ResourceMap, len(spec))
@@ -217,7 +221,7 @@ func validStepReference(ref string) bool {
 	ref = strings.TrimPrefix(ref, "@")
 	kind, name, ok := strings.Cut(ref, ":")
 	_, known := Registry[kind]
-	return ok && known && name != "" && !strings.ContainsAny(name, ":@ \t\r\n")
+	return ok && known && validReferenceName(name)
 }
 
 func validateSpecReferences(spec EnvSpec, steps []workflow.Step) error {
