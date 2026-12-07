@@ -456,13 +456,12 @@ These 11 cases do not qualify Guest Control, packet ownership, automatic failove
 | `image pull --force` | 🟡 Partial | `images/test_images.py` | `TestImagePullAdvanced::test_pull_cached_image_with_force_redownloads` | Installed a3d7 L2: mirrored replacement, sole-default transfer and old-backing retirement passed for `[force]`; three option variants remain unqualified. |
 | `image pull --default` | ⚡ Shallow | `images/test_images.py` | `TestImagePullAdvanced::test_pull_cached_image_with_default_sets_default` | Current installed f909: cached pull keeps the exact prepared Alpine as the sole default; checked restoration. |
 | `image pull --skip-optimization` | ⏭️ Skip | `images/test_images.py` | `TestImagePullSkipOptimization` | L1 — often skips |
-| `image pull --type override` | ⚡ Shallow | `images/test_images.py` | `TestImagePull::test_image_pull[type-override]` | Current installed f909: type override resolves an unrelated selector to the exact cached Alpine record. |
 | `image pull --version` | ⚡ Shallow | `images/test_images.py` | `TestImagePull::test_image_pull[version]` | Current installed f909: explicit version resolves the exact cached Alpine record. |
 | `image pull nonexistent` | ⚡ Shallow | `images/test_images.py` | `TestImagePullAdvanced` | L1 — no skip |
 | `image pull --disable-detector` | ⏭️ Skip | `images/test_images.py` | `TestImageAdvancedFlags` | L1 — often skips |
 | `image pull` arch auto-detection | ⏭️ Skip | `images/test_images.py` | `TestImagePullArchFlag` | Network-dependent. L1: success message. No `--arch` flag — arch is auto-detected by Go CLI. |
 | `image pull --no-cache` | ⏭️ Skip | `images/test_images.py` | `TestImagePullNoCache` | Network-dependent. L1: success message |
-| `image pull --type <type>` (explicit) | ⚡ Shallow | `images/test_images.py` | `TestImagePull::test_image_pull[type-override]` | Same current cached type-override case above; not a separate node or remote acquisition proof. |
+| `image pull --type <type>` (explicit) | ⚡ Shallow | `images/test_images.py` | `TestImagePull::test_image_pull[type-flag]` | Flag-only selection returns the exact cached Alpine record. |
 | `image ls` | ⚡ Shallow | `images/test_images.py` | `TestImageList` | Installed rc.7 human table: headers plus the seeded Alpine ID and name. |
 | `image ls --json` | ⚡ Shallow | `images/test_images.py` | `TestImageList` | Installed rc.7 schema-1 array and seeded Alpine identity/presence. |
 | `image ls --remote --no-cache` | 🔴 Missing | — | — | The former local `--no-cache` test asserted only exit 0; this flag affects remote resolution only. |

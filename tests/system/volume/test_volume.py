@@ -1699,7 +1699,7 @@ class TestVolumeRunningVMDependency:
     ) -> None:
         # Rationale: Growth must not mutate active guest backing, but a stopped
         # VM may retain the attachment; detach is not required.
-        """Growth refuses a running VM and succeeds while attached after stop."""
+        """Growth refuses a running VM and exposes the new size after relaunch."""
         vm_name = unique_vm_name
         key_name = unique_key_name
         vol_name = f"sys-dep-vol-{unique_key_name}"
@@ -1786,6 +1786,20 @@ class TestVolumeRunningVMDependency:
             )
             assert vm_after["vm"]["status"] == "stopped"
             assert any(volume["name"] == vol_name for volume in vm_after["volumes"])
+
+            _run_mvm(runner_vm, "vm", "start", vm_name)
+            sectors = _run_mvm(
+                runner_vm,
+                "exec",
+                vm_name,
+                "--timeout",
+                "30",
+                "--",
+                "cat",
+                "/sys/class/block/vdb/size",
+                timeout=60,
+            )
+            assert int(sectors.stdout.strip()) * 512 == 32 * 1024 * 1024
         finally:
             _remove_owned(runner_vm, "vm", vm_name)
             _remove_owned(runner_vm, "volume", vol_name)
