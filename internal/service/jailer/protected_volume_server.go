@@ -164,9 +164,10 @@ func (raw *initialRawVolume) grow(
 		); err != nil {
 			return ProtectedVolumeInspectResult{}, managedVMResourceAtomicError("grow pinned initial raw volume", err)
 		}
-		if err := unix.Fsync(raw.fd); err != nil {
-			return ProtectedVolumeInspectResult{}, err
-		}
+	}
+	// A previous attempt can expose the target extent before its file sync completes.
+	if err := syncBacking(ctx, raw.fd); err != nil {
+		return ProtectedVolumeInspectResult{}, err
 	}
 	result, err := inspectProtectedVolumeFD(ctx, raw.id, raw.fd, false)
 	if err != nil {
