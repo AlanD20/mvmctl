@@ -336,12 +336,8 @@ func (op *Operation) SnapshotRestore(
 		// does not authorize deleting a VM that may already have consumed memory.
 		failure := errs.WrapMsg(errs.CodeSnapshotRestoreFailed,
 			"restore outcome requires inspection of VM "+vmID, err)
-		return []*model.VMItem{
-			item,
-		}, jailersvc.WithLaunchFailureReceipt(
-			failure,
-			jailersvc.LaunchReceiptFromError(err, vmID),
-		)
+		receipt := jailersvc.LaunchReceiptFromError(err, vmID)
+		return []*model.VMItem{item}, jailersvc.WithLaunchFailureReceipt(failure, receipt)
 	}
 	return op.completeSnapshotRestore(ctx, item, &completed, restored)
 }

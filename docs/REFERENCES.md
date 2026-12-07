@@ -866,7 +866,9 @@ mvm policy exec create source-vm destination-vm app
 mvm exec source-vm --allow-vm-exec -- mvm-agent remote --user app destination-vm -- command arg
 ```
 
-The outer source command may run as root or a non-root account; the destination user must be non-root. The relay
+The outer source command may run as root or a non-root account. For a non-root source, the guest agent
+starts the account’s configured login shell directly, bypassing `su` and its PAM session hooks.
+The destination account must be non-root. The relay
 requires the exact directional grant and root-admitted active source/destination identities, applies bounded wire and
 capacity limits, and writes command-redacted audit records in the user cache. The opt-in outer command and its one
 remote request share an absolute five-minute lifetime; `--timeout` still controls connection/probe time. Ordinary
