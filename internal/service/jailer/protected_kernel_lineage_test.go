@@ -912,3 +912,132 @@ func TestProtectedKernelGenerationDoesNotWrap(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedKernelInterruptedAbortRetainsExactCopiedExtent(t *testing.T) {
+	for _, stage := range []string{"candidate-present", "candidate-unlinked", "candidate-extent-changed"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newKernelLineageFixture(t)
+			f.retireKernel(t)
+			f.retireCache(t)
+			old := protectedCacheTestTree(t, f.anchors[0])
+			callerPath := filepath.Join(f.paths[1], "kernels")
+			caller := protectedCacheTestTree(t, callerPath)
+			f.crash(t, "candidate")
+			logical := f.logical(t)
+			require.NotNil(t, logical.Kernel.Pending)
+			path := f.disk(1, "pending")
+			var stat unix.Stat_t
+			require.NoError(t, unix.Stat(path, &stat))
+			require.Zero(t, stat.Size)
+			// Simulate the point after abort intent was written with the full extent. The object
+			// still has its initial zero-length checkpoint and the same inode.
+			content := []byte("copied bytes before cancellation")
+			require.NoError(t, os.WriteFile(path, content, 0600))
+			candidate := protectedBackingIdentity{Device: uint64(stat.Dev), Inode: stat.Ino, Size: int64(len(content))}
+			logical.Kernel.Pending.Candidate = candidate
+			logical.Kernel.Pending.Phase = "aborting"
+			logicalFD := openProtectedBranchTestFD(t, f.logicalPath())
+			defer func() { require.NoError(t, unix.Close(logicalFD)) }()
+			require.NoError(t, writeProtectedRecord(t.Context(), logicalFD, "logical.json", logical))
+			if stage == "candidate-unlinked" {
+				require.NoError(t, os.Remove(path))
+			} else if stage == "candidate-extent-changed" {
+				require.NoError(t, os.Truncate(path, 1))
+			}
+			before := protectedCacheTestTree(t, f.logicalPath())
+			lease, err := f.importKernel(t, t.Context(), 1, true)
+			require.Nil(t, lease)
+			require.Error(t, err)
+			assertKernelLineageTree(t, old, f.anchors[0])
+			assertKernelLineageTree(t, caller, callerPath)
+			if stage == "candidate-extent-changed" {
+				assertKernelLineageTree(t, before, f.logicalPath())
+				require.NoError(t, unix.Stat(path, &stat))
+				assert.Equal(t, int64(1), stat.Size)
+				return
+			}
+			_, err = os.Stat(path)
+			assert.ErrorIs(t, err, os.ErrNotExist)
+			terminal := f.logical(t)
+			assert.Nil(t, terminal.Kernel.Pending)
+			assert.Equal(t, uint64(2), terminal.Kernel.LastGeneration)
+			assertKernelLineageDiff(t, logical.Kernel.Current, terminal.Kernel.Current)
+			metadata := openProtectedBranchTestFD(t, filepath.Join(f.anchors[1], protectedBackingKernel, lineageTestKernelID))
+			defer func() { require.NoError(t, unix.Close(metadata)) }()
+			var backing protectedBackingRecord
+			require.NoError(t, readProtectedRecord(t.Context(), metadata, "record.json", &backing))
+			assert.Equal(t, "kernel-aborted", backing.Phase)
+			assert.Equal(t, uint64(2), backing.Generation)
+			assertKernelLineageDiff(t, candidate, backing.Backing)
+			store := logical.Kernel.Pending.Store
+			require.NoError(t, requireProtectedKernelTerminal(t.Context(), logicalFD, terminal, backing, store))
+			lease, err = f.importKernel(t, t.Context(), 1, true)
+			require.NoError(t, err)
+			require.NoError(t, lease.Release(t.Context()))
+			f.assertCurrent(t, 1, 3)
+			assertKernelLineageTree(t, caller, callerPath)
+			assertKernelLineageTree(t, old, f.anchors[0])
+		})
+	}
+}
+
+func TestProtectedKernelAbortLeavesGuardedPreCopyRetry(t *testing.T) {
+	for _, candidate := range []string{"prepared", "missing-source-checkpoint", "nonempty", "widened-mode"} {
+		t.Run(candidate, func(t *testing.T) {
+			f := newKernelLineageFixture(t)
+			f.retireKernel(t)
+			f.retireCache(t)
+			old := protectedCacheTestTree(t, f.anchors[0])
+			callerPath := filepath.Join(f.paths[1], "kernels")
+			caller := protectedCacheTestTree(t, callerPath)
+			f.crash(t, "candidate")
+			path := f.disk(1, "pending")
+			var original unix.Stat_t
+			require.NoError(t, unix.Stat(path, &original))
+			require.Zero(t, original.Size)
+			metadata := openProtectedBranchTestFD(t, filepath.Join(f.anchors[1], protectedBackingKernel, lineageTestKernelID))
+			defer func() { require.NoError(t, unix.Close(metadata)) }()
+			var backing protectedBackingRecord
+			require.NoError(t, readProtectedRecord(t.Context(), metadata, "record.json", &backing))
+			// Leave the directory and candidate as they were before the candidate identity checkpoint.
+			backing.Backing = protectedBackingIdentity{}
+			switch candidate {
+			case "missing-source-checkpoint":
+				backing.Source = protectedBackingIdentity{}
+			case "nonempty":
+				require.NoError(t, os.WriteFile(path, []byte("unexpected contents"), 0600))
+			case "widened-mode":
+				require.NoError(t, os.Chmod(path, 0620))
+			}
+			require.NoError(t, writeProtectedRecord(t.Context(), metadata, "record.json", backing))
+			before := protectedCacheTestTree(t, f.logicalPath())
+			data := protectedCacheTestTree(t, filepath.Dir(path))
+			// A failed source open runs deferred abort without reaching candidate identity publication.
+			source := filepath.Join(callerPath, lineageTestKernelID)
+			held := filepath.Join(f.root, "held-kernel-source")
+			require.NoError(t, os.Rename(source, held))
+			lease, err := f.importKernel(t, t.Context(), 1, true)
+			require.Nil(t, lease)
+			require.Error(t, err)
+			assertKernelLineageTree(t, before, f.logicalPath())
+			assertKernelLineageTree(t, data, filepath.Dir(path))
+			require.NoError(t, os.Rename(held, source))
+			lease, err = f.importKernel(t, t.Context(), 1, true)
+			assertKernelLineageTree(t, old, f.anchors[0])
+			assertKernelLineageTree(t, caller, callerPath)
+			if candidate != "prepared" {
+				require.Nil(t, lease)
+				require.Error(t, err)
+				assertKernelLineageTree(t, before, f.logicalPath())
+				assertKernelLineageTree(t, data, filepath.Dir(path))
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, lease.Release(t.Context()))
+			f.assertCurrent(t, 1, 2)
+			var published unix.Stat_t
+			require.NoError(t, unix.Stat(f.disk(1, "disk"), &published))
+			assert.Equal(t, original.Ino, published.Ino)
+		})
+	}
+}

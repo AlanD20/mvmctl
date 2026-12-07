@@ -376,6 +376,12 @@ func (admission *protectedBackingAdmission) protect(
 	}
 	if kind == protectedBackingKernel {
 		if pending := kernelLogical.Kernel.Pending; pending != nil {
+			if !sameProtectedNode(pending.Directory, directoryIdentity) ||
+				record.SnapshotSource != (pending.SnapshotSource != nil) ||
+				pending.Phase == "copying" && pending.Candidate != (protectedBackingIdentity{}) ||
+				len(record.References) != 0 || len(record.NextReferences) != 0 {
+				return nil, managedVMResourceValidationError("kernel import differs from prepared authority")
+			}
 			lease.kernelGeneration = pending.Generation
 		} else if current := kernelLogical.Kernel.Current; current != nil {
 			lease.kernelGeneration = current.Generation
