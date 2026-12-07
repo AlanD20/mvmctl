@@ -186,6 +186,7 @@ func (server *VMLifecycleServer) launch(
 	intent := launchIntent{
 		coldBoot:         request.ColdBoot,
 		coldLabels:       len(request.InitialLabels) != 0,
+		captureTopology:  true,
 		vmID:             request.VMID,
 		networkPlacement: request.NetworkPlacement,
 		hostBootID:       bootID,
@@ -582,7 +583,20 @@ func finishVMRetirement(ctx context.Context, locked *lockedInstance, caller inst
 		)
 	}()
 	if locked.record.networkPlacement == model.VMNetworkPlacementManaged {
-		if err := network.ForgetVMEndpoint(ctx, hold, locked.record.launchGeneration); err != nil {
+		if err := network.ForgetVMEndpoint(
+			ctx, hold, locked.record.launchGeneration, locked.record.topologyCheckpoint,
+		); err != nil {
+			return err
+		}
+	} else if locked.record.topologyCheckpoint != nil {
+		observed, err := network.ObserveVMTopology(ctx, hold, locked.record.networkPlacement)
+		if err != nil {
+			return err
+		}
+		if observed != *locked.record.topologyCheckpoint {
+			return instanceStateError(locked.record.vmID, "final VM removal requires its cleaned topology checkpoint")
+		}
+		if err := network.VerifyUnusedVMTopology(ctx, hold); err != nil {
 			return err
 		}
 	}

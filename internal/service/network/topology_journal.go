@@ -83,10 +83,18 @@ type topologyJournal struct {
 }
 
 func openTopologyJournal(ctx context.Context, owner *networkStoreUID, vmID VMID) (*topologyJournal, error) {
+	return openTopologyJournalMode(ctx, owner, vmID, true)
+}
+
+func openTopologyJournalMode(
+	ctx context.Context, owner *networkStoreUID, vmID VMID, create bool,
+) (*topologyJournal, error) {
 	if owner == nil || owner.stateFD < 0 || !vmIDPattern.MatchString(string(vmID)) {
 		return nil, networkAuthorityValidationError("topology journal owner or VM identity is invalid")
 	}
-	fd, err := openNetworkStoreDirectory(ctx, owner.deps, owner.stateFD, "topologies", true, owner.policy)
+	fd, err := openNetworkStoreDirectoryClassMode(
+		ctx, owner.deps, owner.stateFD, "topologies", networkStorePrivateDirectory, owner.policy, create,
+	)
 	if err != nil {
 		return nil, err
 	}

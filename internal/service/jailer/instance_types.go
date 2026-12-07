@@ -90,6 +90,7 @@ type instanceLaunchRelay struct {
 type launchIntent struct {
 	coldBoot          bool
 	coldLabels        bool
+	captureTopology   bool
 	vmID              string
 	networkPlacement  model.VMNetworkPlacement
 	hostBootID        string
@@ -177,17 +178,18 @@ type instanceActiveIdentity struct {
 }
 
 type instanceRecord struct {
-	schemaVersion     uint32
-	ownerUID          uint32
-	vmID              string
-	networkPlacement  model.VMNetworkPlacement
-	lifecycle         instanceLifecycle
-	retirement        instanceRetirement
-	launchGeneration  uint64
-	cleanupGeneration uint64
-	stoppedRelease    releaseIdentity
-	launch            *instanceLaunchRecord
-	active            *instanceActiveIdentity
+	schemaVersion      uint32
+	ownerUID           uint32
+	vmID               string
+	networkPlacement   model.VMNetworkPlacement
+	lifecycle          instanceLifecycle
+	retirement         instanceRetirement
+	launchGeneration   uint64
+	cleanupGeneration  uint64
+	topologyCheckpoint *instancerecord.TopologyCheckpoint
+	stoppedRelease     releaseIdentity
+	launch             *instanceLaunchRecord
+	active             *instanceActiveIdentity
 }
 
 func registerLaunchingInstanceRecord(
@@ -373,6 +375,7 @@ func completeInstanceRetirement(record instanceRecord) (instanceRecord, error) {
 	}
 	record.retirement = instanceRetirementComplete
 	record.stoppedRelease = releaseIdentity{}
+	record.topologyCheckpoint = nil
 	return record, nil
 }
 
@@ -446,6 +449,11 @@ func validateInstanceRecord(record instanceRecord) error {
 	}
 	if record.launchGeneration == 0 {
 		return instanceAtomicError("instance authority launch generation is invalid", nil)
+	}
+	if record.topologyCheckpoint != nil &&
+		(record.retirement == instanceRetirementComplete ||
+			!record.topologyCheckpoint.ValidFor(record.launchGeneration, record.lifecycle)) {
+		return instanceAtomicError("instance topology checkpoint is invalid", nil)
 	}
 	switch record.retirement {
 	case instanceRetirementNone:

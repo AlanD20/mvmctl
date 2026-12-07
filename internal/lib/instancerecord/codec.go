@@ -46,6 +46,10 @@ func Decode(raw []byte) (Record, error) {
 	if err := validateInstanceJSON(raw, wire); err != nil {
 		return Record{}, err
 	}
+	if wire.TopologyCheckpoint != nil &&
+		(wire.Retirement == RetirementComplete || !wire.TopologyCheckpoint.ValidFor(wire.LaunchGeneration, wire.Lifecycle)) {
+		return Record{}, fmt.Errorf("invalid instance topology checkpoint")
+	}
 	var receipt string
 	if wire.Launch != nil {
 		receipt = wire.Launch.SnapshotRestoreReceipt
@@ -166,6 +170,8 @@ func instanceJSONObjectFields(
 		), nil
 	case "mount_identity":
 		return instanceScalarJSONFields("kind", "id"), nil
+	case "topology_checkpoint":
+		return instanceScalarJSONFields("generation", "sha256"), nil
 	case "release":
 		return instanceScalarJSONFields("version", "architecture", "firecracker_sha256", "jailer_sha256"), nil
 	case "active":
@@ -200,6 +206,9 @@ func instanceRecordJSONFields(wire Record) map[string]instanceJSONField {
 		"launch_generation",
 		"cleanup_generation",
 	)
+	if wire.TopologyCheckpoint != nil {
+		result["topology_checkpoint"] = instanceJSONField{kind: instanceJSONObject, child: "topology_checkpoint"}
+	}
 	switch wire.Lifecycle {
 	case Launching:
 		result["launch"] = instanceJSONField{kind: instanceJSONObject, child: "launch"}

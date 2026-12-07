@@ -1,7 +1,11 @@
 // Package instancerecord defines the persistent wire contract shared by the Jailer and prior-boot absence admission.
 package instancerecord
 
-import "mvmctl/internal/lib/model"
+import (
+	"regexp"
+
+	"mvmctl/internal/lib/model"
+)
 
 const (
 	SchemaVersion                  = uint32(7)
@@ -50,18 +54,37 @@ const (
 	RelayStopped  RelayLifecycle = "stopped"
 )
 
+// TopologyCheckpoint records the exact cleaned journal admitted by the instance.
+// A zero generation and empty digest represent observed absence.
+type TopologyCheckpoint struct {
+	Generation uint64 `json:"generation"`
+	Digest     string `json:"sha256"`
+}
+
+var topologyDigestPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+// ValidFor admits a predecessor during launch/cleanup or a terminal binding after cleanup.
+func (checkpoint TopologyCheckpoint) ValidFor(generation uint64, lifecycle Lifecycle) bool {
+	if checkpoint.Generation == 0 {
+		return checkpoint.Digest == ""
+	}
+	return (checkpoint.Generation < generation || (checkpoint.Generation == generation && lifecycle == Cleaned)) &&
+		topologyDigestPattern.MatchString(checkpoint.Digest)
+}
+
 type Record struct {
-	SchemaVersion     uint32                   `json:"schema_version"`
-	OwnerUID          uint32                   `json:"owner_uid"`
-	VMID              string                   `json:"vm_id"`
-	NetworkPlacement  model.VMNetworkPlacement `json:"network_placement"`
-	Lifecycle         Lifecycle                `json:"lifecycle"`
-	Retirement        Retirement               `json:"retirement"`
-	LaunchGeneration  uint64                   `json:"launch_generation"`
-	CleanupGeneration uint64                   `json:"cleanup_generation"`
-	StoppedRelease    *ReleaseIdentity         `json:"stopped_release,omitempty"`
-	Launch            *Launch                  `json:"launch,omitempty"`
-	Active            *ActiveIdentity          `json:"active,omitempty"`
+	SchemaVersion      uint32                   `json:"schema_version"`
+	OwnerUID           uint32                   `json:"owner_uid"`
+	VMID               string                   `json:"vm_id"`
+	NetworkPlacement   model.VMNetworkPlacement `json:"network_placement"`
+	Lifecycle          Lifecycle                `json:"lifecycle"`
+	Retirement         Retirement               `json:"retirement"`
+	LaunchGeneration   uint64                   `json:"launch_generation"`
+	CleanupGeneration  uint64                   `json:"cleanup_generation"`
+	TopologyCheckpoint *TopologyCheckpoint      `json:"topology_checkpoint,omitempty"`
+	StoppedRelease     *ReleaseIdentity         `json:"stopped_release,omitempty"`
+	Launch             *Launch                  `json:"launch,omitempty"`
+	Active             *ActiveIdentity          `json:"active,omitempty"`
 }
 
 type Launch struct {

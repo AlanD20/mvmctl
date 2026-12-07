@@ -8,6 +8,8 @@ import (
 	"strconv"
 
 	"golang.org/x/sys/unix"
+
+	"mvmctl/internal/service/network"
 )
 
 // A stopped archive is indexed by the retained instance authority, never by a
@@ -142,6 +144,7 @@ func readStoppedVMDeviceRecord(
 
 func readStoppedVMLaunchDeviceAuthority(
 	ctx context.Context,
+	vmLock *vmAuthorityLease,
 	record instanceRecord,
 ) (_ vmLaunchDeviceAuthority, returnErr error) {
 	if record.lifecycle != instanceLifecycleCleaned {
@@ -159,11 +162,38 @@ func readStoppedVMLaunchDeviceAuthority(
 	if err != nil {
 		return vmLaunchDeviceAuthority{}, err
 	}
-	if archive == nil || archive.LaunchGeneration != record.launchGeneration || archive.Source == nil {
+	if archive == nil || archive.Source == nil {
 		return vmLaunchDeviceAuthority{}, instanceStateError(
 			record.vmID,
 			"stopped device inventory is unavailable for this launch",
 		)
+	}
+	if archive.LaunchGeneration != record.launchGeneration {
+		if record.topologyCheckpoint == nil || record.topologyCheckpoint.Generation != archive.LaunchGeneration {
+			return vmLaunchDeviceAuthority{}, instanceStateError(
+				record.vmID, "stopped device inventory is unavailable for this launch",
+			)
+		}
+		hold, err := retainLifecyclePriorBootHold(ctx, vmLock)
+		if err != nil {
+			return vmLaunchDeviceAuthority{}, err
+		}
+		defer func() { returnErr = errors.Join(returnErr, hold.Release(context.WithoutCancel(ctx))) }()
+		observed, err := network.ObserveVMTopology(ctx, hold, record.networkPlacement)
+		if err != nil {
+			return vmLaunchDeviceAuthority{}, err
+		}
+		if !record.hasUntouchedTopology(observed) {
+			return vmLaunchDeviceAuthority{}, instanceStateError(
+				record.vmID, "stopped device inventory no longer matches the retained topology",
+			)
+		}
+		if err := network.VerifyUnusedVMTopology(ctx, hold); err != nil {
+			return vmLaunchDeviceAuthority{}, err
+		}
+		if err := record.requireRelease(archive.Source.releaseIdentity()); err != nil {
+			return vmLaunchDeviceAuthority{}, err
+		}
 	}
 	return *archive.Source, nil
 }

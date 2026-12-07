@@ -107,7 +107,7 @@ func (server *VMSnapshotServer) Capture(
 		}
 		defer func() { returnErr = errors.Join(returnErr, session.Release(context.WithoutCancel(ctx))) }()
 	} else {
-		source, err = readStoppedVMLaunchDeviceAuthority(ctx, record)
+		source, err = readStoppedVMLaunchDeviceAuthority(ctx, locked.vmLock, record)
 		if err != nil {
 			return model.SnapshotCaptureResult{}, err
 		}

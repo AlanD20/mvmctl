@@ -89,7 +89,7 @@ func (server *VMRootfsExportServer) Export(
 		}
 		defer func() { returnErr = errors.Join(returnErr, control.Release(context.WithoutCancel(ctx))) }()
 	} else {
-		source, err = readStoppedVMLaunchDeviceAuthority(ctx, record)
+		source, err = readStoppedVMLaunchDeviceAuthority(ctx, locked.vmLock, record)
 		if err != nil {
 			return VMRootfsExportResult{}, err
 		}

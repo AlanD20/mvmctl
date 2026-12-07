@@ -45,14 +45,15 @@ func instanceRecordSizeLimit(launch *instanceLaunchRecord) int {
 
 func instanceRecordToWire(record instanceRecord) instancerecord.Record {
 	wire := instancerecord.Record{
-		SchemaVersion:     record.schemaVersion,
-		OwnerUID:          record.ownerUID,
-		VMID:              record.vmID,
-		NetworkPlacement:  record.networkPlacement,
-		Lifecycle:         record.lifecycle,
-		Retirement:        record.retirement,
-		LaunchGeneration:  record.launchGeneration,
-		CleanupGeneration: record.cleanupGeneration,
+		SchemaVersion:      record.schemaVersion,
+		OwnerUID:           record.ownerUID,
+		VMID:               record.vmID,
+		NetworkPlacement:   record.networkPlacement,
+		Lifecycle:          record.lifecycle,
+		Retirement:         record.retirement,
+		LaunchGeneration:   record.launchGeneration,
+		CleanupGeneration:  record.cleanupGeneration,
+		TopologyCheckpoint: record.topologyCheckpoint,
 	}
 	if record.stoppedRelease != (releaseIdentity{}) {
 		release := instanceReleaseToWire(record.stoppedRelease)
@@ -189,14 +190,15 @@ func instanceActiveRelayToWire(relay instanceActiveRelay) instancerecord.ActiveR
 
 func instanceRecordFromWire(wire instancerecord.Record) (instanceRecord, error) {
 	record := instanceRecord{
-		schemaVersion:     wire.SchemaVersion,
-		ownerUID:          wire.OwnerUID,
-		vmID:              wire.VMID,
-		networkPlacement:  wire.NetworkPlacement,
-		lifecycle:         wire.Lifecycle,
-		retirement:        wire.Retirement,
-		launchGeneration:  wire.LaunchGeneration,
-		cleanupGeneration: wire.CleanupGeneration,
+		schemaVersion:      wire.SchemaVersion,
+		ownerUID:           wire.OwnerUID,
+		vmID:               wire.VMID,
+		networkPlacement:   wire.NetworkPlacement,
+		lifecycle:          wire.Lifecycle,
+		retirement:         wire.Retirement,
+		launchGeneration:   wire.LaunchGeneration,
+		cleanupGeneration:  wire.CleanupGeneration,
+		topologyCheckpoint: wire.TopologyCheckpoint,
 	}
 	if wire.StoppedRelease != nil {
 		record.stoppedRelease = instanceReleaseFromWire(*wire.StoppedRelease)

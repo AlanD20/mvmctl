@@ -9,14 +9,19 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/lib/authorityfs"
+	"mvmctl/internal/lib/instancerecord"
 	"mvmctl/internal/service/firewall"
 )
 
 // ForgetVMEndpoint invalidates stopped endpoint policy only during final VM removal.
 // It borrows the caller's real VM hold; the caller retains responsibility for releasing that hold afterward.
 // Ordinary stop and topology Cleanup deliberately preserve these immutable reservations and grants.
-func ForgetVMEndpoint(ctx context.Context, hold *authorityfs.TopologyHold, launchGeneration uint64) (returnErr error) {
-	if ctx == nil || hold == nil || launchGeneration == 0 {
+func ForgetVMEndpoint(
+	ctx context.Context, hold *authorityfs.TopologyHold, launchGeneration uint64,
+	checkpoint *instancerecord.TopologyCheckpoint,
+) (returnErr error) {
+	if ctx == nil || hold == nil || launchGeneration == 0 ||
+		(checkpoint != nil && !checkpoint.ValidFor(launchGeneration, instancerecord.Cleaned)) {
 		return networkAuthorityValidationError("endpoint invalidation requires VM hold and launch generation")
 	}
 	owner, vm, err := hold.Binding()
@@ -25,7 +30,7 @@ func ForgetVMEndpoint(ctx context.Context, hold *authorityfs.TopologyHold, launc
 	}
 	journal, err := openOwnedTopologyJournal(ctx, owner, VMID(vm.String()))
 	if errors.Is(err, unix.ENOENT) {
-		return nil
+		return verifyAbsentEndpointCheckpoint(ctx, hold, checkpoint)
 	}
 	if err != nil {
 		return err
@@ -38,10 +43,13 @@ func ForgetVMEndpoint(ctx context.Context, hold *authorityfs.TopologyHold, launc
 		)
 	}()
 	record, found, err := journal.read(ctx)
-	if err != nil || !found {
+	if err != nil {
 		return err
 	}
-	if record.Lifecycle != topologyCleaned || record.LaunchGeneration != launchGeneration {
+	if !found {
+		return verifyAbsentEndpointCheckpoint(ctx, hold, checkpoint)
+	}
+	if !endpointCheckpointMatches(record, journal.raw, launchGeneration, checkpoint) {
 		return networkAuthorityCorruptError("endpoint invalidation requires exact cleaned topology generation", nil)
 	}
 	admittedRaw := append([]byte(nil), journal.raw...)
@@ -165,4 +173,28 @@ func requireVMTopologyAbsent(
 		}
 	}
 	return nil
+}
+
+func verifyAbsentEndpointCheckpoint(
+	ctx context.Context, hold *authorityfs.TopologyHold, checkpoint *instancerecord.TopologyCheckpoint,
+) error {
+	if checkpoint == nil {
+		return nil
+	}
+	if checkpoint.Generation != 0 {
+		return networkAuthorityCorruptError("cleaned endpoint journal is missing", nil)
+	}
+	return VerifyUnusedVMTopology(ctx, hold)
+}
+
+func endpointCheckpointMatches(
+	record topologyJournalRecord, raw []byte, generation uint64, checkpoint *instancerecord.TopologyCheckpoint,
+) bool {
+	if record.Lifecycle != topologyCleaned {
+		return false
+	}
+	if checkpoint == nil {
+		return record.LaunchGeneration == generation
+	}
+	return topologyCheckpoint(record.LaunchGeneration, true, raw) == *checkpoint
 }

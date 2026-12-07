@@ -336,6 +336,12 @@ func (prepared *preparedRelease) registerLaunching(
 	if err != nil {
 		return nil, err
 	}
+	if intent.captureTopology {
+		record.topologyCheckpoint, err = captureLaunchTopologyCheckpoint(ctx, vmLock, record, existing)
+		if err != nil {
+			return nil, err
+		}
+	}
 	writeErr := directories.writeRecord(ctx, record)
 	if writeErr != nil && !instanceRecordWasReplaced(writeErr) {
 		return nil, writeErr
@@ -732,10 +738,15 @@ func (lease *cleanupLease) Complete(ctx context.Context) error {
 		state.networklessCleaned = true
 		state.networkNamespace = nil
 	}
+	checkpoint, err := finishLaunchTopologyCheckpoint(ctx, state.vmLock, state.record)
+	if err != nil {
+		return err
+	}
 	updated, err := completeInstanceCleanup(state.record)
 	if err != nil {
 		return err
 	}
+	updated.topologyCheckpoint = checkpoint
 	if err := state.directories.writeRecord(ctx, updated); err != nil {
 		if domainErr := errs.AsDomainError(err); domainErr != nil {
 			if replaced, _ := domainErr.Details["record_replaced"].(bool); replaced {
@@ -1132,6 +1143,10 @@ func (lease *launchLease) snapshot() launchLeaseSnapshot {
 }
 
 func cloneInstanceRecord(record instanceRecord) instanceRecord {
+	if record.topologyCheckpoint != nil {
+		checkpoint := *record.topologyCheckpoint
+		record.topologyCheckpoint = &checkpoint
+	}
 	if record.launch != nil {
 		launch := *record.launch
 		launch.cacheLocator.components = append([]string(nil), launch.cacheLocator.components...)
