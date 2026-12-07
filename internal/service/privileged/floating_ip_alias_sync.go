@@ -12,48 +12,114 @@ import (
 	"mvmctl/internal/service/network"
 )
 
-func observeGuestControlAliases(
+// withGuestControlAliasAdmission retains the exact VM parent across network observation and
+// any worker-state publication. Callers must do all stream I/O outside this scope.
+func withGuestControlAliasAdmission(
 	ctx context.Context,
 	p jailer.GuestControlPrincipal,
-) (_ bool, _ []guestcontrolwire.FloatingIPAlias, returnErr error) {
+	observe func(*jailer.FloatingIPAdmissionLease, jailer.FloatingIPVMIdentity) error,
+) (returnErr error) {
 	gate, err := hostadmission.AcquireOperation(ctx)
 	if err != nil {
-		return false, nil, err
+		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, gate.Release(context.WithoutCancel(ctx))) }()
 	if err := authorizeCaller(callerIdentity{uid: p.OwnerUID, gid: p.OwnerGID}, realAuthorizationDeps()); err != nil {
-		return false, nil, err
+		return err
 	}
 	admission, err := jailer.NewFloatingIPAdmissionServer().
 		Open(ctx, p.OwnerUID, p.OwnerGID, jailer.FloatingIPAdmissionRequest{VMID: p.VMID})
 	if err != nil {
-		return false, nil, err
+		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, admission.Release(context.WithoutCancel(ctx))) }()
 	identity, err := admission.Identity(ctx)
 	if err != nil {
-		return false, nil, err
+		return err
 	}
 	if err := requireGuestControlRequestIncarnation(p, identity); err != nil {
-		return false, nil, err
+		return err
 	}
+	return observe(admission, identity)
+}
+
+func observeGuestControlAliases(
+	ctx context.Context,
+	admission *jailer.FloatingIPAdmissionLease,
+	identity jailer.FloatingIPVMIdentity,
+	checkActivity bool,
+) (_ []guestcontrolwire.FloatingIPAlias, _ bool, returnErr error) {
 	hold, err := admission.RetainTopologyHold(ctx)
 	if err != nil {
-		return false, nil, err
+		return nil, false, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, hold.Release(context.WithoutCancel(ctx))) }()
-	vm, err := network.NewFloatingIPServer().
-		OpenVM(ctx, hold, network.FloatingIPVMIncarnation{BootID: p.BootID, LaunchGeneration: p.LaunchGeneration, ExecutionUID: p.ExecutionUID})
+	vm, err := network.NewFloatingIPServer().OpenVM(ctx, hold, network.FloatingIPVMIncarnation{
+		BootID: identity.BootID, LaunchGeneration: identity.LaunchGeneration, ExecutionUID: identity.ExecutionUID,
+	})
 	if err != nil {
-		return false, nil, err
+		return nil, false, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, vm.Release(context.WithoutCancel(ctx))) }()
 	aliases, err := vm.OperatorFloatingIPAliases(ctx)
-	if err != nil {
-		return false, nil, err
+	if err != nil || !checkActivity {
+		return aliases, false, err
 	}
 	active, err := vm.HasActiveGuestControlDelegations(ctx)
-	return active, aliases, err
+	return aliases, active, err
+}
+
+func synchronizeGuestControlAliases(
+	ctx context.Context, setup jailer.GuestControlWorkerSetup, session *jailer.GuestControlSession,
+) (bool, error) {
+	snapshot := guestcontrolwire.FloatingIPAliasSnapshot{ID: crypto.UUIDV4()}
+	err := withGuestControlAliasAdmission(ctx, setup.Principal, func(
+		admission *jailer.FloatingIPAdmissionLease, identity jailer.FloatingIPVMIdentity,
+	) error {
+		var err error
+		snapshot.Aliases, _, err = observeGuestControlAliases(ctx, admission, identity, false)
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+	digest, err := snapshot.Digest()
+	if err != nil {
+		return false, err
+	}
+	if err := session.SyncFloatingIPAliases(ctx, snapshot); err != nil {
+		return false, err
+	}
+	active := true
+	err = withGuestControlAliasAdmission(ctx, setup.Principal, func(
+		admission *jailer.FloatingIPAdmissionLease, identity jailer.FloatingIPVMIdentity,
+	) error {
+		aliases, currentActive, err := observeGuestControlAliases(ctx, admission, identity, true)
+		if err != nil {
+			return err
+		}
+		current := guestcontrolwire.FloatingIPAliasSnapshot{ID: snapshot.ID, Aliases: aliases}
+		currentDigest, err := current.Digest()
+		if err != nil {
+			return err
+		}
+		if digest != currentDigest {
+			return nil
+		}
+		// Release the network/global suffix before taking the sibling worker record lock.
+		if err := session.RecordFloatingIPAliasAcknowledgement(
+			ctx,
+			admission,
+			setup,
+			snapshot,
+			!currentActive,
+		); err != nil {
+			return err
+		}
+		active = currentActive
+		return nil
+	})
+	return active, err
 }
 
 // waitOperatorFloatingIPAliasSync never retains VM, worker, network or firewall locks while waiting.

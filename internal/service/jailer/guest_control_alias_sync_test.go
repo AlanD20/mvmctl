@@ -113,6 +113,7 @@ func TestGuestControlAliasAckStoreRoundTripAndGenerationBinding(t *testing.T) {
 func TestGuestControlAliasCleanupAcknowledgementRequiresExactEmptyRetiredHistory(t *testing.T) {
 	record := guestControlWorkerTestRecord()
 	record.Phase = "stopped"
+	record.SessionID = "11111111-1111-4111-8111-111111111111"
 	// CONTRACT: the empty authority projection is the canonical JSON array [], independently hashed here.
 	emptyDigest := sha256.Sum256([]byte("[]"))
 	receipt := GuestControlAliasAcknowledgement{
@@ -132,7 +133,7 @@ func TestGuestControlAliasCleanupAcknowledgementRequiresExactEmptyRetiredHistory
 			require.Equal(t, phase == "ready" || phase == "stopped", admitted)
 		})
 	}
-	for _, field := range []string{"worker generation", "principal", "nonempty digest"} {
+	for _, field := range []string{"worker generation", "principal", "different session", "nonempty digest"} {
 		t.Run(field, func(t *testing.T) {
 			changed := receipt
 			switch field {
@@ -140,6 +141,8 @@ func TestGuestControlAliasCleanupAcknowledgementRequiresExactEmptyRetiredHistory
 				changed.WorkerGeneration++
 			case "principal":
 				changed.Principal.LaunchGeneration++
+			case "different session":
+				changed.SessionID = "44444444-4444-4444-8444-444444444444"
 			case "nonempty digest":
 				changed.Digest = strings.Repeat("a", 64)
 			}
@@ -148,4 +151,68 @@ func TestGuestControlAliasCleanupAcknowledgementRequiresExactEmptyRetiredHistory
 			require.False(t, admitted)
 		})
 	}
+}
+
+func TestGuestControlWorkerReconnectFencesDurableAliasAcknowledgement(t *testing.T) {
+	ctx := t.Context()
+	store := guestControlWorkerStoreFixture(t)
+	record := guestControlWorkerTestRecord()
+	require.NoError(t, store.persist(ctx, record))
+	process := guestControlWorkerTestProcess()
+	record.Phase = "spawned"
+	record.Process = &process
+	record.Revision++
+	require.NoError(t, store.persist(ctx, record))
+
+	// A record from a worker written before session binding remains readable, but cannot prove alias readiness.
+	record.Phase = "ready"
+	record.Revision++
+	require.NoError(t, store.persist(ctx, record))
+	receipt := GuestControlAliasAcknowledgement{
+		Schema:           1,
+		Principal:        record.principal(),
+		WorkerGeneration: record.Generation,
+		SessionID:        "11111111-1111-4111-8111-111111111111",
+		SnapshotID:       "22222222-2222-4222-8222-222222222222",
+		Digest:           strings.Repeat("a", 64),
+	}
+	require.NoError(t, store.writeAliasAcknowledgement(ctx, receipt))
+	require.False(t, floatingIPAliasAcknowledgementMatchesSession(store.record, receipt))
+
+	record.SessionID = receipt.SessionID
+	record.Revision++
+	require.NoError(t, store.persist(ctx, record))
+	got, found, err := store.readAliasAcknowledgement(ctx)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, receipt, got)
+	require.True(t, floatingIPAliasAcknowledgementMatchesSession(store.record, got))
+
+	record.SessionID = ""
+	record.Revision++
+	require.NoError(t, store.persist(ctx, record))
+	require.False(t, floatingIPAliasAcknowledgementMatchesSession(store.record, got))
+
+	record.SessionID = "44444444-4444-4444-8444-444444444444"
+	record.Revision++
+	require.NoError(t, store.persist(ctx, record))
+	require.False(t, floatingIPAliasAcknowledgementMatchesSession(store.record, got))
+
+	current := receipt
+	current.SessionID = record.SessionID
+	current.SnapshotID = "55555555-5555-4555-8555-555555555555"
+	require.NoError(t, store.writeAliasAcknowledgement(ctx, current))
+	got, found, err = store.readAliasAcknowledgement(ctx)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, current, got)
+	require.True(t, floatingIPAliasAcknowledgementMatchesSession(store.record, got))
+
+	require.NoError(t, store.markStopping(ctx))
+	observed, _, found, err := store.read(ctx)
+	require.NoError(t, err)
+	require.True(t, found)
+	record.Phase = "stopping"
+	record.Revision++
+	require.Equal(t, record, observed)
 }

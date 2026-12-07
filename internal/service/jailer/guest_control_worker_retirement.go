@@ -78,22 +78,29 @@ func RetireGuestControlWorkerSelf(ctx context.Context, setup GuestControlWorkerS
 		return instanceValidationError("worker self-retirement process is absent")
 	}
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
-	if record.Phase != "stopping" {
-		if record.Revision == ^uint64(0) {
-			return instanceValidationError("worker revision is exhausted")
-		}
-		record.Phase = "stopping"
-		record.Revision++
-		if err := s.store.persist(ctx, record); err != nil {
-			return err
-		}
+	if err := s.store.markStopping(ctx); err != nil {
+		return err
 	}
+	record = s.store.record
 	if record.Revision == ^uint64(0) {
 		return instanceValidationError("worker revision is exhausted")
 	}
 	record.Phase = "stopped"
 	record.Revision++
 	return s.store.persist(ctx, record)
+}
+
+func (store *guestControlWorkerStore) markStopping(ctx context.Context) error {
+	record := store.record
+	if record.Phase == "stopping" {
+		return nil
+	}
+	if record.Revision == ^uint64(0) {
+		return instanceValidationError("worker revision is exhausted")
+	}
+	record.Revision++
+	record.Phase = "stopping"
+	return store.persist(ctx, record)
 }
 
 func lockGuestControlWorkerForOwnedInstance(

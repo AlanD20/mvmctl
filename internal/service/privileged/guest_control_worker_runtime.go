@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/guestcontrolwire"
 	"mvmctl/internal/lib/hostadmission"
 	"mvmctl/internal/service/jailer"
@@ -43,16 +42,25 @@ func RunGuestControlWorker(ctx context.Context, args []string) (returnErr error)
 	cancelStartup()
 	// The bootstrap transport is now closed. No VM/network/global mutation lease remains idle.
 	for {
-		if err := serveGuestControlWorkerSession(ctx, setup, session); err == nil {
+		serveErr := serveGuestControlWorkerSession(ctx, setup, session)
+		if serveErr == nil {
 			return nil
 		}
-		_ = session.Close(context.WithoutCancel(ctx))
+		invalidate, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		err := session.InvalidateWorkerSession(invalidate, setup)
+		cancel()
+		if err != nil {
+			return errors.Join(serveErr, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Reconnect never replays the outstanding request. Effects with lost responses stay unknown.
 		for {
 			if err := jailer.RecheckGuestControlWorker(ctx, setup); err != nil {
 				return err
 			}
-			if err := requireGuestControlWorkerGrants(ctx, setup.Principal); err != nil {
+			if err := requireGuestControlWorkerGrants(ctx, setup, true); err != nil {
 				return err
 			}
 			timer := time.NewTimer(time.Second)
@@ -64,6 +72,9 @@ func RunGuestControlWorker(ctx context.Context, args []string) (returnErr error)
 			}
 			session, err = openGuestControlWorkerSession(ctx, setup)
 			if err == nil {
+				if err := session.ActivateWorkerSession(ctx, setup); err != nil {
+					return err
+				}
 				break
 			}
 		}
@@ -110,7 +121,7 @@ func openGuestControlWorkerSession(
 	ctx context.Context,
 	setup jailer.GuestControlWorkerSetup,
 ) (*jailer.GuestControlSession, error) {
-	if err := requireGuestControlWorkerGrants(ctx, setup.Principal); err != nil {
+	if err := requireGuestControlWorkerGrants(ctx, setup, false); err != nil {
 		return nil, err
 	}
 	p := setup.Principal
@@ -176,34 +187,7 @@ func serveGuestControlWorkerSession(
 	synchronize := func() (bool, error) {
 		operation, stop := context.WithTimeout(scoped, 30*time.Second)
 		defer stop()
-		active, aliases, err := observeGuestControlAliases(operation, setup.Principal)
-		if err != nil {
-			return false, err
-		}
-		snapshot := guestcontrolwire.FloatingIPAliasSnapshot{ID: crypto.UUIDV4(), Aliases: aliases}
-		if err := session.SyncFloatingIPAliases(operation, snapshot); err != nil {
-			return false, err
-		}
-		_, current, err := observeGuestControlAliases(operation, setup.Principal)
-		if err != nil {
-			return false, err
-		}
-		currentSnapshot := guestcontrolwire.FloatingIPAliasSnapshot{ID: snapshot.ID, Aliases: current}
-		beforeDigest, err := snapshot.Digest()
-		if err != nil {
-			return false, err
-		}
-		afterDigest, err := currentSnapshot.Digest()
-		if err != nil {
-			return false, err
-		}
-		if beforeDigest != afterDigest {
-			return true, nil
-		}
-		if err := session.RecordFloatingIPAliasAcknowledgement(operation, setup, snapshot); err != nil {
-			return false, err
-		}
-		return active, nil
+		return synchronizeGuestControlAliases(operation, setup, session)
 	}
 	// ReceiveRequest itself starts the internal stream reader; wait for its initialization via Sync.
 	active, err := synchronize()
@@ -246,47 +230,23 @@ func serveGuestControlWorkerSession(
 	}
 }
 
-func requireGuestControlWorkerGrants(ctx context.Context, p jailer.GuestControlPrincipal) (returnErr error) {
-	gate, err := hostadmission.AcquireOperation(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { returnErr = errors.Join(returnErr, gate.Release(context.WithoutCancel(ctx))) }()
-	if err := authorizeCaller(callerIdentity{uid: p.OwnerUID, gid: p.OwnerGID}, realAuthorizationDeps()); err != nil {
-		return err
-	}
-	admission, err := jailer.NewFloatingIPAdmissionServer().
-		Open(ctx, p.OwnerUID, p.OwnerGID, jailer.FloatingIPAdmissionRequest{VMID: p.VMID})
-	if err != nil {
-		return err
-	}
-	defer func() { returnErr = errors.Join(returnErr, admission.Release(context.WithoutCancel(ctx))) }()
-	identity, err := admission.Identity(ctx)
-	if err != nil {
-		return err
-	}
-	if err := requireGuestControlRequestIncarnation(p, identity); err != nil {
-		return err
-	}
-	hold, err := admission.RetainTopologyHold(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { returnErr = errors.Join(returnErr, hold.Release(context.WithoutCancel(ctx))) }()
-	vm, err := network.NewFloatingIPServer().
-		OpenVM(ctx, hold, network.FloatingIPVMIncarnation{BootID: p.BootID, LaunchGeneration: p.LaunchGeneration, ExecutionUID: p.ExecutionUID})
-	if err != nil {
-		return err
-	}
-	defer func() { returnErr = errors.Join(returnErr, vm.Release(context.WithoutCancel(ctx))) }()
-	active, err := vm.HasActiveGuestControlDelegations(ctx)
-	if err != nil {
-		return err
-	}
-	if !active {
+func requireGuestControlWorkerGrants(
+	ctx context.Context, setup jailer.GuestControlWorkerSetup, retireIdle bool,
+) error {
+	return withGuestControlAliasAdmission(ctx, setup.Principal, func(
+		admission *jailer.FloatingIPAdmissionLease, identity jailer.FloatingIPVMIdentity,
+	) error {
+		active, err := guestControlWorkerEnabled(ctx, admission, identity)
+		if err != nil || active {
+			return err
+		}
+		if retireIdle {
+			if err := admission.MarkDisconnectedGuestControlWorkerStopping(ctx, setup); err != nil {
+				return err
+			}
+		}
 		return errGuestControlWorkerUnavailable()
-	}
-	return nil
+	})
 }
 
 func errGuestControlWorkerUnavailable() error {

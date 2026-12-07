@@ -207,16 +207,8 @@ func (lease *GuestControlWorkerLease) StopVerified(ctx context.Context) (returnE
 	if !state.store.found || state.store.record.Phase == "stopped" {
 		return nil
 	}
-	target := state.store.record
-	if target.Phase != "stopping" {
-		if target.Revision == ^uint64(0) {
-			return instanceValidationError("worker revision is exhausted")
-		}
-		target.Phase = "stopping"
-		target.Revision++
-		if err := state.store.persist(ctx, target); err != nil {
-			return err
-		}
+	if err := state.store.markStopping(ctx); err != nil {
+		return err
 	}
 	fd, absent, err := reopenGuestControlWorkerProcess(ctx, state.store.record)
 	if err != nil {
@@ -228,7 +220,7 @@ func (lease *GuestControlWorkerLease) StopVerified(ctx context.Context) (returnE
 			return err
 		}
 	}
-	target = state.store.record
+	target := state.store.record
 	if target.Revision == ^uint64(0) {
 		return instanceValidationError("worker revision is exhausted")
 	}
