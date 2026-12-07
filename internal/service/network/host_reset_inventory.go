@@ -216,11 +216,15 @@ func (inventory *hostResetNetworkInventory) readHistory(
 		return networkAuthorityCorruptError("host reset requires all pending network removals to complete", nil)
 	}
 	store := &networkStoreUID{deps: owner.deps, policy: owner.policy, uid: owner.uid, stateFD: fd}
-	if name == "cancelled" {
+	switch name {
+	case "cancelled":
 		names, err = recoverManagedCancellationRecordStages(ctx, store, names)
-		if err != nil {
-			return err
-		}
+	case "topologies", "networkless":
+		// Exclusive host admission serializes both journal writers with reset.
+		names, err = recoverManagedNetworkStages(ctx, store, names, maxNetworkAuthorityRecordBytes)
+	}
+	if err != nil {
+		return err
 	}
 	for _, leaf := range names {
 		id := strings.TrimSuffix(leaf, ".json")

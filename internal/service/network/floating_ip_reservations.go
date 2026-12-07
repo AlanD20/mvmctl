@@ -41,11 +41,11 @@ func primaryIPv4Reservations(
 	); err != nil {
 		return nil, err
 	}
-	names, err := owner.deps.readDirNames(ctx, fd)
-	if err != nil {
-		return nil, networkAuthorityEffectError("enumerate primary address reservations", err)
-	}
 	store := &networkStoreUID{deps: owner.deps, policy: owner.policy, uid: owner.uid, stateFD: fd}
+	names, err := topologyJournalNames(ctx, store)
+	if err != nil {
+		return nil, err
+	}
 	var reserved []netip.Addr
 	for _, name := range names {
 		id := strings.TrimSuffix(name, ".json")

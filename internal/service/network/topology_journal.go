@@ -116,6 +116,36 @@ func (journal *topologyJournal) read(ctx context.Context) (topologyJournalRecord
 	return record, true, nil
 }
 
+// topologyJournalNames returns the census names without exact unpublished stages. A different VM can start
+// teardown without holding the firewall lock, so the census must neither unlink a writer's stage nor require
+// it to remain linked between enumeration and inspection. Only the canonical journal publishes ownership.
+func topologyJournalNames(ctx context.Context, store *networkStoreUID) ([]string, error) {
+	names, err := store.deps.readDirNames(ctx, store.stateFD)
+	if err != nil {
+		return nil, networkAuthorityEffectError("enumerate topology journals", err)
+	}
+	remaining := names[:0]
+	for _, name := range names {
+		if !networkStoreTempNamePattern.MatchString(name) {
+			remaining = append(remaining, name)
+			continue
+		}
+		fd, err := store.deps.openAt2(ctx, store.stateFD, name, unpublishedNetworkStageOpenHow())
+		if errors.Is(err, unix.ENOENT) {
+			continue // The writer published or aborted the stage after enumeration.
+		}
+		if err != nil {
+			return nil, networkAuthorityEffectError("open unpublished topology stage", err)
+		}
+		_, err = inspectUnpublishedNetworkStage(ctx, store, fd, maxNetworkAuthorityRecordBytes, true)
+		if err := appendNetworkAuthorityError(err, "close unpublished topology stage",
+			store.deps.close(context.WithoutCancel(ctx), fd)); err != nil {
+			return nil, err
+		}
+	}
+	return remaining, nil
+}
+
 func readTopologyJournal(
 	ctx context.Context,
 	store *networkStoreUID,

@@ -139,17 +139,30 @@ func openUnpublishedNetworkStage(
 	if err != nil {
 		return -1, unix.Stat_t{}, networkAuthorityEffectError("open unpublished managed network stage", err)
 	}
+	pinned, err := inspectUnpublishedNetworkStage(ctx, store, fd, maxBytes, false)
+	if err != nil {
+		return -1, unix.Stat_t{}, closeRejectedNetworkStoreFD(ctx, store.deps, fd, err)
+	}
+	return fd, pinned, nil
+}
+
+func inspectUnpublishedNetworkStage(
+	ctx context.Context,
+	store *networkStoreUID,
+	fd int,
+	maxBytes int64,
+	allowUnlinked bool,
+) (unix.Stat_t, error) {
 	var pinned unix.Stat_t
 	if err := store.deps.fstat(ctx, fd, &pinned); err != nil {
-		return -1, unix.Stat_t{}, closeRejectedNetworkStoreFD(ctx, store.deps, fd,
-			networkAuthorityEffectError("inspect unpublished managed network stage", err))
+		return unix.Stat_t{}, networkAuthorityEffectError("inspect unpublished managed network stage", err)
 	}
 	// A crash can leave an empty file with permissions restricted by the writer's umask.
 	if pinned.Mode&unix.S_IFMT != unix.S_IFREG || pinned.Mode&07777&^networkStoreRecordMode != 0 ||
-		pinned.Uid != store.policy.expectedUID || pinned.Gid != store.policy.expectedGID || pinned.Nlink != 1 ||
+		pinned.Uid != store.policy.expectedUID || pinned.Gid != store.policy.expectedGID ||
+		(pinned.Nlink != 1 && !(allowUnlinked && pinned.Nlink == 0)) ||
 		pinned.Ino == 0 || pinned.Size < 0 || pinned.Size > maxBytes {
-		return -1, unix.Stat_t{}, closeRejectedNetworkStoreFD(ctx, store.deps, fd,
-			networkAuthorityCorruptError("unsafe unpublished managed network stage", nil))
+		return unix.Stat_t{}, networkAuthorityCorruptError("unsafe unpublished managed network stage", nil)
 	}
-	return fd, pinned, nil
+	return pinned, nil
 }

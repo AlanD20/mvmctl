@@ -90,8 +90,8 @@ func TestHostResetNetworkInventoryRetainsUnsafeRecordStages(t *testing.T) {
 		"oversized cancellation": {directory: "cancelled", prepare: func(t *testing.T, path string) {
 			require.NoError(t, os.WriteFile(path, make([]byte, maxNetworkAuthorityRecordBytes), 0600))
 		}},
-		"staging namespace belongs to topology": {directory: "topologies", prepare: func(t *testing.T, path string) {
-			require.NoError(t, os.WriteFile(path, nil, 0600))
+		"unsafe topology stage": {directory: "topologies", prepare: func(t *testing.T, path string) {
+			require.NoError(t, os.Symlink("missing", path))
 		}},
 	}
 	for name, tc := range tests {

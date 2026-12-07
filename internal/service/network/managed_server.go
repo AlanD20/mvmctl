@@ -1335,11 +1335,11 @@ func (tx *managedNetworkTransaction) checkNetworkTopologyClaims(
 	); err != nil {
 		return err
 	}
-	names, err := owner.deps.readDirNames(ctx, fd)
-	if err != nil {
-		return networkAuthorityEffectError("read network topology claim inventory", err)
-	}
 	store := &networkStoreUID{deps: owner.deps, policy: owner.policy, uid: owner.uid, stateFD: fd}
+	names, err := topologyJournalNames(ctx, store)
+	if err != nil {
+		return err
+	}
 	for _, name := range names {
 		id := strings.TrimSuffix(name, ".json")
 		if name != id+".json" || !vmIDPattern.MatchString(id) {
