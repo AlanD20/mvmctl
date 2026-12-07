@@ -42,24 +42,35 @@ func (service *Service) EnsureManagedNetwork(ctx context.Context, network *model
 func (service *Service) EnsureManagedNetworkWithResult(
 	ctx context.Context, network *model.NetworkItem,
 ) (networkservice.ManagedNetworkResult, error) {
+	expected := *network
 	result, err := service.managed.CreateManagedNetwork(ctx, networkservice.ManagedNetworkCreateRequest{
-		NetworkID: network.ID, Prefix: network.Subnet, Gateway: network.IPv4Gateway, NAT: network.NATEnabled,
-		Uplink: network.NATUplink, UplinkGateway: network.NATUplinkGateway,
+		NetworkID: expected.ID, Prefix: expected.Subnet, Gateway: expected.IPv4Gateway, NAT: expected.NATEnabled,
+		Uplink: expected.NATUplink, UplinkGateway: expected.NATUplinkGateway,
 	})
 	if err != nil {
-		slog.Error("failed to configure root-owned managed network", "network_id", network.ID, "error", err)
+		slog.Error("failed to configure root-owned managed network", "network_id", expected.ID, "error", err)
 		return result, err
 	}
-	network.Bridge, network.BridgeActive, network.IsPresent = result.Bridge, true, true
-	if err := service.repo.Upsert(ctx, network); err != nil {
-		slog.Error("failed to project configured managed network", "network_id", network.ID, "error", err)
+	current, err := service.repo.ProjectManagedNetworkReady(ctx, &expected, result.Bridge)
+	if err != nil {
+		slog.Error("failed to project configured managed network", "network_id", expected.ID, "error", err)
 		return result, errs.WrapMsg(
 			errs.CodeDatabaseError,
 			"root network is configured but local projection failed; retry network sync",
 			err,
-			errs.WithDetails(map[string]any{"network_id": network.ID, "root_applied": true}),
+			errs.WithDetails(map[string]any{"network_id": expected.ID, "root_applied": true}),
 		)
 	}
+	if current == nil {
+		return result, errs.New(
+			errs.CodeNetworkCreateFailed,
+			"root acknowledged network readiness but local network intent changed or was removed",
+			errs.WithClass(errs.ClassConflict),
+			errs.WithDetails(map[string]any{"network_id": expected.ID, "root_applied": true}),
+		)
+	}
+	current.Leases, current.VMs, current.Snapshots = network.Leases, network.VMs, network.Snapshots
+	*network = *current
 	return result, nil
 }
 

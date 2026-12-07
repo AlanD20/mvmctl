@@ -95,6 +95,28 @@ func (r *sqliteRepo) Upsert(ctx context.Context, n *model.NetworkItem) error {
 	return err
 }
 
+func (r *sqliteRepo) ProjectManagedNetworkReady(
+	ctx context.Context, expected *model.NetworkItem, bridge string,
+) (*model.NetworkItem, error) {
+	var current model.NetworkItem
+	err := r.db.GetContext(ctx, &current,
+		`UPDATE networks SET bridge = ?, bridge_active = 1, is_present = 1
+		WHERE id = ? AND deleted_at IS NULL
+			AND subnet = ? AND ipv4_gateway = ? AND nat_enabled = ?
+			AND nat_uplink = ? AND nat_uplink_gateway = ?
+		RETURNING *`,
+		bridge, expected.ID, expected.Subnet, expected.IPv4Gateway, infra.BoolToInt(expected.NATEnabled),
+		expected.NATUplink, expected.NATUplinkGateway,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &current, nil
+}
+
 func (r *sqliteRepo) Delete(ctx context.Context, id string) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM networks WHERE id = ?`, id)
 	return err

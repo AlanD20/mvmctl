@@ -109,6 +109,24 @@ func (r *NetworkRepo) Upsert(_ context.Context, n *model.NetworkItem) error {
 	return nil
 }
 
+func (r *NetworkRepo) ProjectManagedNetworkReady(
+	_ context.Context, expected *model.NetworkItem, bridge string,
+) (*model.NetworkItem, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := r.networks[expected.ID]
+	if n == nil || n.DeletedAt != nil || n.Subnet != expected.Subnet || n.IPv4Gateway != expected.IPv4Gateway ||
+		n.NATEnabled != expected.NATEnabled || n.NATUplink != expected.NATUplink ||
+		n.NATUplinkGateway != expected.NATUplinkGateway {
+		return nil, nil
+	}
+	current := *n
+	current.Bridge, current.BridgeActive, current.IsPresent = bridge, true, true
+	stored := current
+	r.networks[expected.ID] = &stored
+	return &current, nil
+}
+
 func (r *NetworkRepo) UpdateBridgeActive(_ context.Context, networkID string, active bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
