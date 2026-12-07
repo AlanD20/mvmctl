@@ -13,6 +13,8 @@ import (
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
+	"mvmctl/internal/service/jailer"
+	"mvmctl/pkg/errs"
 )
 
 func TestKernelPublicationWaitsUntilRemovalFinishesCallerCleanup(t *testing.T) {
@@ -164,4 +166,122 @@ func TestImportKernelReportsPublishedIdentityWhenDefaultWriteFails(t *testing.T)
 	require.NoError(t, err)
 	require.NotNil(t, current)
 	assert.Equal(t, targetID, current.ID)
+}
+
+func TestImportKernelPreservesExactRootReceiptWhenSQLiteRejectsProjection(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	database := db.New(filepath.Join(root, "test.db"))
+	t.Cleanup(func() { require.NoError(t, database.Close()) })
+	_, err := database.RunMigrationsCtx(ctx)
+	require.NoError(t, err)
+	sqlite := database.DB()
+	repo := NewRepository(sqlite)
+	_, err = sqlite.ExecContext(ctx, `CREATE TRIGGER reject_kernel_projection BEFORE INSERT ON kernels
+		BEGIN SELECT RAISE(ABORT, 'kernel projection rejected'); END`)
+	require.NoError(t, err)
+
+	source := filepath.Join(root, "source")
+	content := []byte("kernel with no SQLite projection")
+	require.NoError(t, os.WriteFile(source, content, 0600))
+	const version, arch = "6.1", "x86_64"
+	id, err := crypto.KernelID(source, version, arch)
+	require.NoError(t, err)
+	kernelsDir := filepath.Join(root, "kernels")
+	service := NewService(repo, kernelsDir)
+	service.protectedKernels = &managedOutputKernelStorage{}
+
+	_, err = service.ImportKernel(ctx, "local", source, version, arch, true)
+	var failure *errs.DomainError
+	require.ErrorAs(t, err, &failure)
+	assert.Equal(t, id, failure.Entity)
+	assert.Equal(t, map[string]any{
+		"protected_kernel_imported": true, "generation": "1",
+		"projection_acknowledged": false, "outcome_unknown": false,
+	}, failure.Details)
+	item, err := repo.Get(ctx, id)
+	require.NoError(t, err)
+	assert.Nil(t, item)
+	managedPath := filepath.Join(kernelsDir, id)
+	got, err := os.ReadFile(managedPath)
+	require.NoError(t, err)
+	assert.Equal(t, content, got)
+
+	require.NoError(t, os.Remove(source))
+	for range 2 {
+		_, acknowledged, err := service.RemoveGeneration(ctx, &model.KernelItem{ID: id, Name: id}, 1)
+		require.NoError(t, err)
+		assert.True(t, acknowledged)
+		_, err = os.Stat(managedPath)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	}
+}
+
+func TestImportKernelBindsObservedGenerationToAuthoritativeFailure(t *testing.T) {
+	tests := map[string]struct {
+		code          errs.Code
+		details       map[string]any
+		wantDetails   map[string]any
+		wantUnchanged bool
+	}{
+		"missing transport reply": {
+			code:        errs.CodeProcessError,
+			details:     map[string]any{"process_started": true, "outcome_unknown": true},
+			wantDetails: map[string]any{"outcome_unknown": true, "observed_generation": "7"},
+		},
+		"committed generation missing": {
+			code:        errs.CodeKernelImportFailed,
+			details:     map[string]any{"outcome_unknown": false, "protected_kernel_imported": true},
+			wantDetails: map[string]any{"outcome_unknown": true, "observed_generation": "7"},
+		},
+		"observed replacement generation": {
+			code:        errs.CodeKernelImportFailed,
+			details:     map[string]any{"outcome_unknown": false, "protected_kernel_imported": true, "generation": "6"},
+			wantDetails: map[string]any{"outcome_unknown": true, "observed_generation": "7"},
+		},
+		"matching committed generation": {
+			code:    errs.CodeKernelImportFailed,
+			details: map[string]any{"outcome_unknown": false, "protected_kernel_imported": true, "generation": "7"},
+			wantDetails: map[string]any{"outcome_unknown": false, "protected_kernel_imported": true,
+				"generation": "7", "projection_acknowledged": false},
+		},
+		"receiver never started": {
+			code:          errs.CodeProcessError,
+			details:       map[string]any{"process_started": false, "outcome_unknown": false},
+			wantUnchanged: true,
+		},
+		"receiver rejected without publication": {
+			code:          errs.CodeKernelImportFailed,
+			details:       map[string]any{"outcome_unknown": false, "protected_kernel_imported": false},
+			wantUnchanged: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			source := filepath.Join(root, "source")
+			require.NoError(t, os.WriteFile(source, []byte("existing immutable kernel bytes"), 0600))
+			const version, arch = "6.1", "x86_64"
+			id, err := crypto.KernelID(source, version, arch)
+			require.NoError(t, err)
+			cause := errs.New(tc.code, "receiver diagnostic", errs.WithEntity(id), errs.WithDetails(tc.details))
+			repo := &managedOutputRepository{}
+			service := NewService(repo, filepath.Join(root, "kernels"))
+			service.protectedKernels = &managedOutputKernelStorage{
+				importErr: cause,
+				observed:  jailer.ProtectedKernelImportResult{KernelID: id, Generation: 7, Imported: true},
+			}
+
+			_, err = service.ImportKernel(t.Context(), "local", source, version, arch, false)
+			var failure *errs.DomainError
+			require.ErrorAs(t, err, &failure)
+			assert.Nil(t, repo.item)
+			if tc.wantUnchanged {
+				assert.Same(t, cause, failure)
+				return
+			}
+			assert.Equal(t, id, failure.Entity)
+			assert.Equal(t, tc.wantDetails, failure.Details)
+		})
+	}
 }

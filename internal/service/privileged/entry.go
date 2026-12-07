@@ -387,6 +387,8 @@ func dispatch(
 		return dispatchHandled, handleProtectedVolumeRemove(ctx, endpoint, caller, deps.control)
 	case jailer.ProtectedKernelImportAction:
 		return dispatchHandled, handleProtectedKernelImport(ctx, endpoint, caller, deps.control)
+	case jailer.ProtectedKernelObserveAction:
+		return dispatchHandled, handleProtectedKernelObserve(ctx, endpoint, caller, deps.control)
 	case jailer.ProtectedKernelRemoveAction:
 		return dispatchHandled, handleProtectedKernelRemove(ctx, endpoint, caller, deps.control)
 	case jailer.ProtectedCacheCleanAction:

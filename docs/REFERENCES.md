@@ -199,7 +199,7 @@ The kernel resolver tries selectors in priority order:
 | `mvm kernel pull` | `TYPE[:VERSION]` or `--type TYPE [--version VERSION]`, `--default, -d`, `--jobs`, `--keep-build-dir`, `--clean-build`, `--config`, `--features` | Pull or build a kernel |
 | `mvm kernel import` | `NAME`, `PATH`, `--version`, `--default, -d` | Register a vmlinux file as a kernel in the database |
 | `mvm kernel default` | `SELECTOR` | Set a kernel as the default |
-| `mvm kernel rm` | `[SELECTORS]...`, `-f, --force` | Remove one or more kernels |
+| `mvm kernel rm` | `[SELECTORS]...`, `-f, --force`, `--exact-id`, `--generation` | Remove kernels or retire one exact protected generation |
 | `mvm kernel inspect` | `SELECTOR`, `--json` | Show detailed information about a kernel |
 
 **`pull` flags:**

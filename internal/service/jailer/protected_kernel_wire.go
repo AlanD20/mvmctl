@@ -3,6 +3,8 @@ package jailer
 const (
 	// ProtectedKernelImportAction explicitly admits a published kernel import.
 	ProtectedKernelImportAction = "jailer-kernel-import"
+	// ProtectedKernelObserveAction verifies the current committed kernel receipt.
+	ProtectedKernelObserveAction = "jailer-kernel-observe"
 	// ProtectedKernelRemoveAction retires an unreferenced protected kernel.
 	ProtectedKernelRemoveAction = "jailer-kernel-remove"
 )
@@ -15,20 +17,23 @@ type ProtectedKernelImportRequest struct {
 
 // ProtectedKernelRemoveRequest grants no bypass of root VM and snapshot references.
 type ProtectedKernelRemoveRequest struct {
-	CacheRoot string `json:"cache_root"`
-	KernelID  string `json:"kernel_id"`
+	CacheRoot  string `json:"cache_root"`
+	KernelID   string `json:"kernel_id"`
+	Generation uint64 `json:"generation,omitempty"`
 }
 
 // ProtectedKernelImportResult acknowledges an admitted protected kernel.
 type ProtectedKernelImportResult struct {
-	KernelID string `json:"kernel_id"`
-	Imported bool   `json:"imported"`
+	KernelID   string `json:"kernel_id"`
+	Generation uint64 `json:"generation"`
+	Imported   bool   `json:"imported"`
 }
 
 // ProtectedKernelRemoveResult acknowledges durable retirement.
 type ProtectedKernelRemoveResult struct {
-	KernelID string `json:"kernel_id"`
-	Removed  bool   `json:"removed"`
+	KernelID   string `json:"kernel_id"`
+	Generation uint64 `json:"generation,omitempty"`
+	Removed    bool   `json:"removed"`
 }
 
 func validateProtectedKernelSelection(cacheRoot, id string) error {
@@ -51,15 +56,16 @@ func (request ProtectedKernelRemoveRequest) Validate() error {
 
 // Validate binds the import acknowledgement to its selected kernel.
 func (result ProtectedKernelImportResult) Validate(id string) error {
-	if result.KernelID != id || !isCanonicalManagedResourceID(id, 64) || !result.Imported {
+	if result.KernelID != id || !isCanonicalManagedResourceID(id, 64) || !result.Imported || result.Generation == 0 {
 		return managedVMResourceValidationError("kernel import acknowledgement differs from selection")
 	}
 	return nil
 }
 
 // Validate binds the retirement acknowledgement to its selected kernel.
-func (result ProtectedKernelRemoveResult) Validate(id string) error {
-	if result.KernelID != id || !isCanonicalManagedResourceID(id, 64) || !result.Removed {
+func (result ProtectedKernelRemoveResult) Validate(request ProtectedKernelRemoveRequest) error {
+	if result.KernelID != request.KernelID || !isCanonicalManagedResourceID(request.KernelID, 64) ||
+		!result.Removed || result.Generation != request.Generation {
 		return managedVMResourceValidationError("kernel retirement acknowledgement differs from selection")
 	}
 	return nil

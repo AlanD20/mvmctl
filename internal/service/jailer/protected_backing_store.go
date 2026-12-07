@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strconv"
 	"sync"
 	"time"
 
@@ -199,14 +200,16 @@ func (admission *protectedBackingAdmission) protect(
 					imported := !unknown && logical.Kernel.Current != nil &&
 						logical.Kernel.Current.Phase == "ready" &&
 						logical.Kernel.Current.Generation == kernelLease.kernelGeneration
+					details := map[string]any{"outcome_unknown": unknown, "protected_kernel_imported": imported}
+					if imported {
+						details["generation"] = strconv.FormatUint(kernelLease.kernelGeneration, 10)
+					}
 					returnErr = errs.WrapMsg(
 						errs.CodeKernelImportFailed,
 						"protected kernel import failed",
 						errors.Join(returnErr, sealErr, readErr),
 						errs.WithEntity(id),
-						errs.WithDetails(
-							map[string]any{"outcome_unknown": unknown, "protected_kernel_imported": imported},
-						),
+						errs.WithDetails(details),
 					)
 				}
 				cancel()

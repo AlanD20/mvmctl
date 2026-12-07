@@ -460,6 +460,47 @@ func TestProtectedKernelSuccessorHeldLeaseExcludesCompetingImportAndCacheRetirem
 	f.assertCurrent(t, 1, 2)
 }
 
+func TestProtectedKernelRecoveryObservesSourceLessCurrentAndRefusesStaleSelection(t *testing.T) {
+	f := newKernelLineageFixture(t)
+	f.retireKernel(t)
+	f.retireCache(t)
+	current, err := f.importKernel(t, t.Context(), 1, true)
+	require.NoError(t, err)
+	require.NoError(t, current.Release(t.Context()))
+	require.NoError(t, os.Remove(filepath.Join(f.paths[1], "kernels", lineageTestKernelID)))
+
+	lookup := func(cacheIndex int, mode protectedKernelLookup) (*protectedBackingLease, error) {
+		owner := openProtectedBranchTestFD(t, f.owner)
+		anchor := openProtectedBranchTestFD(t, f.anchors[cacheIndex])
+		lease, _, err := lookupProtectedBackingInAnchorMode(t.Context(), f.caches[cacheIndex],
+			protectedBackingKernel, lineageTestKernelID, anchor, []int{owner, anchor}, nil, mode)
+		return lease, err
+	}
+	for _, tc := range []struct {
+		name       string
+		cache      int
+		generation uint64
+	}{
+		{name: "replacement generation", cache: 1, generation: 1},
+		{name: "predecessor cache", cache: 0, generation: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lease, err := lookup(tc.cache, protectedKernelLookup{generation: tc.generation})
+			if lease != nil {
+				require.NoError(t, lease.Release(t.Context()))
+			}
+			require.Error(t, err)
+			f.assertCurrent(t, 1, 2)
+		})
+	}
+	observed, err := lookup(1, protectedKernelLookup{observe: true})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), observed.kernelGeneration)
+	assert.Equal(t, lineageTestKernelID, observed.record.ID)
+	require.NoError(t, observed.Release(t.Context()))
+	f.assertCurrent(t, 1, 2)
+}
+
 type kernelRetirementFenceContext struct {
 	context.Context
 	check func()

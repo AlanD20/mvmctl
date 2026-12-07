@@ -102,6 +102,7 @@ type Service struct {
 
 type protectedKernelStorage interface {
 	Import(context.Context, jailer.ProtectedKernelImportRequest) (jailer.ProtectedKernelImportResult, error)
+	Observe(context.Context, jailer.ProtectedKernelImportRequest) (jailer.ProtectedKernelImportResult, error)
 	Remove(context.Context, jailer.ProtectedKernelRemoveRequest) (jailer.ProtectedKernelRemoveResult, error)
 }
 
@@ -606,6 +607,19 @@ func (s *Service) Remove(ctx context.Context, kernel *model.KernelItem, force bo
 func (s *Service) RemoveWithResult(
 	ctx context.Context, kernel *model.KernelItem, force bool,
 ) (removed *model.KernelItem, acknowledged bool, err error) {
+	return s.removeWithResult(ctx, kernel, force, 0)
+}
+
+// RemoveGeneration retires one committed generation after root admits its exact binding.
+func (s *Service) RemoveGeneration(
+	ctx context.Context, item *model.KernelItem, generation uint64,
+) (*model.KernelItem, bool, error) {
+	return s.removeWithResult(ctx, item, false, generation)
+}
+
+func (s *Service) removeWithResult(
+	ctx context.Context, kernel *model.KernelItem, force bool, generation uint64,
+) (removed *model.KernelItem, acknowledged bool, err error) {
 	vms := kernel.VMs
 	hasVMs := len(vms) > 0
 	hasSnapshots := len(kernel.Snapshots) > 0
@@ -638,11 +652,14 @@ func (s *Service) RemoveWithResult(
 		return kernel, err == nil, err
 	}
 	receipt, err := s.protectedKernels.Remove(ctx, jailer.ProtectedKernelRemoveRequest{
-		CacheRoot: filepath.Dir(s.kernelsDir), KernelID: kernel.ID,
+		CacheRoot: filepath.Dir(s.kernelsDir), KernelID: kernel.ID, Generation: generation,
 	})
 	if err != nil {
 		slog.Error("failed to retire protected kernel", "kernel_id", kernel.ID, "error", err)
 		return nil, receipt.Removed, err
+	}
+	if kernel.Path == "" && generation != 0 {
+		kernel.Path = filepath.Join(s.kernelsDir, kernel.ID)
 	}
 	if err := s.removeManagedKernelFile(ctx, kernel); err != nil {
 		return nil, receipt.Removed, errs.WrapMsg(
@@ -1423,18 +1440,17 @@ func (s *Service) publishKernel(
 		return nil, errs.WrapMsg(errs.CodeKernelBuildFailed, "install managed kernel", err)
 	}
 	stagingOwned = false
-	if _, err := s.protectedKernels.Import(ctx, jailer.ProtectedKernelImportRequest{
-		CacheRoot: cacheRoot, KernelID: id,
-	}); err != nil {
-		slog.Error("failed to import protected kernel", "kernel_id", id, "error", err)
-		return nil, err
+	request := jailer.ProtectedKernelImportRequest{CacheRoot: cacheRoot, KernelID: id}
+	receipt, err := s.protectedKernels.Import(ctx, request)
+	if err != nil {
+		return s.resolveKernelImportFailure(ctx, item, request, err)
 	}
 	if err := s.repo.Upsert(ctx, item); err != nil {
-		return nil, err
+		return item, kernelPublicationError(receipt, false, "write kernel projection", err)
 	}
 	if setDefault {
 		if err := s.repo.SetDefault(ctx, id); err != nil {
-			return item, err
+			return item, kernelPublicationError(receipt, true, "select default kernel", err)
 		}
 		item.IsDefault = true
 	}
@@ -1443,12 +1459,60 @@ func (s *Service) publishKernel(
 	}
 	published, err := s.repo.Get(ctx, id)
 	if err != nil {
-		return item, err
+		return item, kernelPublicationError(receipt, true, "reload kernel projection", err)
 	}
 	if published == nil {
-		return item, errs.New(errs.CodeKernelPullFailed, "pulled kernel is missing after setting default")
+		cause := errs.New(errs.CodeKernelNotFound, "pulled kernel is missing after setting default")
+		return item, kernelPublicationError(receipt, true, "reload kernel projection", cause)
 	}
 	return published, nil
+}
+
+// The caller still holds its projection lock. Observe the exact root identity before
+// reporting uncertain publication, without retrying import or changing SQLite.
+func (s *Service) resolveKernelImportFailure(
+	ctx context.Context, item *model.KernelItem, request jailer.ProtectedKernelImportRequest, cause error,
+) (*model.KernelItem, error) {
+	slog.Error("failed to import protected kernel", "kernel_id", item.ID, "error", cause)
+	domain := errs.AsDomainError(cause)
+	if domain != nil && domain.Code == errs.CodeProcessError && domain.Details["process_started"] == false {
+		return nil, cause
+	}
+	authoritativeOutcome := domain != nil && domain.Code == errs.CodeKernelImportFailed &&
+		domain.Entity == request.KernelID && domain.Details["outcome_unknown"] == false
+	if authoritativeOutcome && domain.Details["protected_kernel_imported"] == false {
+		return nil, cause
+	}
+	observeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	observed, observeErr := s.protectedKernels.Observe(observeCtx, request)
+	if observeErr == nil {
+		observeErr = observed.Validate(request.KernelID)
+	}
+	if observeErr == nil && authoritativeOutcome && domain.Details["protected_kernel_imported"] == true &&
+		domain.Details["generation"] == fmt.Sprint(observed.Generation) {
+		return item, kernelPublicationError(observed, false, "finish kernel import", cause)
+	}
+	details := map[string]any{"outcome_unknown": true}
+	message := fmt.Sprintf("publication outcome unknown for kernel %s", item.ID)
+	if observeErr == nil {
+		details["observed_generation"] = fmt.Sprint(observed.Generation)
+		message += fmt.Sprintf(" (observed ready generation %d)", observed.Generation)
+	}
+	return nil, errs.WrapMsg(errs.CodeKernelImportFailed, message, errors.Join(cause, observeErr),
+		errs.WithEntity(item.ID), errs.WithDetails(details))
+}
+
+func kernelPublicationError(
+	receipt jailer.ProtectedKernelImportResult, projected bool, operation string, cause error,
+) error {
+	message := fmt.Sprintf("protected kernel %s generation %d committed but failed to %s",
+		receipt.KernelID, receipt.Generation, operation)
+	return errs.WrapMsg(errs.CodeKernelImportFailed, message, cause, errs.WithEntity(receipt.KernelID),
+		errs.WithDetails(map[string]any{
+			"protected_kernel_imported": true, "generation": fmt.Sprint(receipt.Generation),
+			"projection_acknowledged": projected, "outcome_unknown": false,
+		}))
 }
 
 // --- Version Resolution ---

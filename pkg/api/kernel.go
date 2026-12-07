@@ -264,6 +264,10 @@ func (op *Operation) KernelPull(ctx context.Context, input inputs.KernelPullInpu
 	}
 	kernelItem, err = op.Services.Kernel.PublishPulledKernel(ctx, fetchResult.Path, kernelItem, resolved.SetDefault)
 	if err != nil {
+		if domain := errs.AsDomainError(err); domain != nil && domain.Code == errs.CodeKernelImportFailed {
+			return kernelItem, errs.WrapMsg(errs.CodeKernelPullFailed, domain.Message, err,
+				errs.WithEntity(domain.Entity), errs.WithDetails(domain.Details))
+		}
 		return kernelItem, errs.WrapMsg(errs.CodeKernelPullFailed, "publish pulled kernel", err)
 	}
 	op.AuditLog.LogOperation("kernel.pull", map[string]any{
@@ -306,6 +310,11 @@ func (op *Operation) KernelImport(ctx context.Context, input inputs.KernelImport
 // KernelRemove removes kernels by identifiers.
 func (op *Operation) KernelRemove(ctx context.Context, input inputs.KernelInput) *errs.BatchResult {
 	kernels, err := input.Resolve(ctx, op.Repos.Kernel)
+	if domain := errs.AsDomainError(err); input.Generation != 0 && domain != nil &&
+		domain.Code == errs.CodeKernelNotFound {
+		id := string(input.ExactID)
+		kernels, err = []*model.KernelItem{{ID: id, Name: id}}, nil
+	}
 	if err != nil {
 		return &errs.BatchResult{
 			Items: []errs.OperationResult{
@@ -326,7 +335,7 @@ func (op *Operation) KernelRemove(ctx context.Context, input inputs.KernelInput)
 			})
 			continue
 		}
-		items = append(items, op.removeKernel(ctx, item, input.Force))
+		items = append(items, op.removeKernelGeneration(ctx, item, input.Force, input.Generation))
 	}
 	return &errs.BatchResult{Items: items}
 }
@@ -355,6 +364,12 @@ func (op *Operation) loadKernelRemovalReferences(ctx context.Context, item *mode
 }
 
 func (op *Operation) removeKernel(ctx context.Context, item *model.KernelItem, force bool) errs.OperationResult {
+	return op.removeKernelGeneration(ctx, item, force, 0)
+}
+
+func (op *Operation) removeKernelGeneration(
+	ctx context.Context, item *model.KernelItem, force bool, generation uint64,
+) errs.OperationResult {
 	if !force && (len(item.VMs) > 0 || len(item.Snapshots) > 0) {
 		var refs []string
 		if len(item.VMs) > 0 {
@@ -370,7 +385,14 @@ func (op *Operation) removeKernel(ctx context.Context, item *model.KernelItem, f
 			Exception: fmt.Errorf("kernel in use by %s", strings.Join(refs, ", ")),
 		}
 	}
-	if _, acknowledged, err := op.Services.Kernel.RemoveWithResult(ctx, item, force); err != nil {
+	var acknowledged bool
+	var err error
+	if generation == 0 {
+		_, acknowledged, err = op.Services.Kernel.RemoveWithResult(ctx, item, force)
+	} else {
+		_, acknowledged, err = op.Services.Kernel.RemoveGeneration(ctx, item, generation)
+	}
+	if err != nil {
 		return errs.OperationResult{
 			Status:             "error",
 			Code:               "kernel.remove_failed",

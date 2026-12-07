@@ -51,6 +51,35 @@ func lookupProtectedBackingInAnchor(
 	ctx context.Context, cache *managedCacheLease, kind, id string, anchor int, retained []int,
 	peer *kernelProjectionAdmission,
 ) (_ *protectedBackingLease, _ bool, returnErr error) {
+	return lookupProtectedBackingInAnchorMode(ctx, cache, kind, id, anchor, retained, peer, protectedKernelLookup{})
+}
+
+type protectedKernelLookup struct {
+	generation uint64
+	observe    bool
+}
+
+func lookupProtectedKernelForRecovery(
+	ctx context.Context, cache *managedCacheLease, id string, peer *kernelProjectionAdmission, mode protectedKernelLookup,
+) (*protectedBackingLease, error) {
+	if err := validateActiveManagedCacheLease(cache); err != nil {
+		return nil, err
+	}
+	anchor, retained, err := openProtectedAnchor(ctx, cache.ownerUID, cache.identity, false)
+	if err != nil {
+		return nil, err
+	}
+	lease, _, err := lookupProtectedBackingInAnchorMode(
+		ctx, cache, protectedBackingKernel, id, anchor, retained, peer, mode,
+	)
+	return lease, err
+}
+
+func lookupProtectedBackingInAnchorMode(
+	ctx context.Context, cache *managedCacheLease, kind, id string, anchor int, retained []int,
+	peer *kernelProjectionAdmission, mode protectedKernelLookup,
+) (_ *protectedBackingLease, _ bool, returnErr error) {
+	create := mode == (protectedKernelLookup{})
 	defer func() {
 		if returnErr != nil {
 			returnErr = errors.Join(returnErr, closeProtectedFDs(retained))
@@ -58,13 +87,13 @@ func lookupProtectedBackingInAnchor(
 	}()
 	ownerFD := retained[len(retained)-2]
 	logicalFD, logical, _, err := tryLockProtectedLogicalInAnchor(
-		ctx, cache.ownerUID, cache.identity, kind, id, true, ownerFD, peer,
+		ctx, cache.ownerUID, cache.identity, kind, id, create, ownerFD, peer,
 	)
 	if err != nil {
 		return nil, false, err
 	}
 	retained = append(retained, logical...)
-	use, err := acquireProtectedStoreUse(ctx, anchor, false)
+	use, err := acquireProtectedStoreUseMode(ctx, anchor, false, create)
 	if err != nil {
 		return nil, false, err
 	}
@@ -72,12 +101,16 @@ func lookupProtectedBackingInAnchor(
 	var kernelLogical protectedLogicalRecord
 	if kind == protectedBackingKernel {
 		kernelLogical, err = requireProtectedKernelSelection(ctx, logicalFD, cache.ownerUID, id,
-			protectedCacheIdentity(cache.identity), false)
+			protectedCacheIdentity(cache.identity), mode.observe)
 		if err != nil {
 			return nil, false, err
 		}
 	}
-	cacheLock, err := acquireProtectedLock(ctx, anchor)
+	if mode.generation != 0 && (kernelLogical.Kernel.Current == nil ||
+		kernelLogical.Kernel.Current.Generation != mode.generation) {
+		return nil, false, managedVMResourceValidationError("kernel recovery generation is not current")
+	}
+	cacheLock, err := acquireProtectedLockMode(ctx, anchor, create)
 	if err != nil {
 		return nil, false, err
 	}
@@ -119,24 +152,24 @@ func lookupProtectedBackingInAnchor(
 			return nil, false, err
 		}
 	}
-	metadataKind, err := openProtectedDirectory(ctx, anchor, kind, true, true)
+	metadataKind, err := openProtectedDirectory(ctx, anchor, kind, create, true)
 	if err != nil {
 		return nil, false, err
 	}
 	retained = append(retained, metadataKind)
-	metadata, err := openProtectedDirectory(ctx, metadataKind, id, true, true)
+	metadata, err := openProtectedDirectory(ctx, metadataKind, id, create, true)
 	if err != nil {
 		return nil, false, err
 	}
 	retained = append(retained, metadata)
-	lock, err := acquireProtectedLock(ctx, metadata)
+	lock, err := acquireProtectedLockMode(ctx, metadata, create)
 	if err != nil {
 		return nil, false, err
 	}
 	retained = append(retained, lock)
 	var record protectedBackingRecord
 	err = readProtectedRecord(ctx, metadata, "record.json", &record)
-	if errors.Is(err, unix.ENOENT) {
+	if errors.Is(err, unix.ENOENT) && create {
 		var logical protectedLogicalRecord
 		if err := readProtectedRecord(ctx, logicalFD, "logical.json", &logical); err != nil {
 			return nil, true, err
@@ -176,6 +209,36 @@ func lookupProtectedBackingInAnchor(
 		record.Cache != protectedCacheIdentity(cache.identity) {
 		return nil, true, managedVMResourceValidationError("protected lookup record identity conflicts")
 	}
+	if mode.observe {
+		current := kernelLogical.Kernel.Current
+		if record.Phase != "ready" || record.Generation != current.Generation || record.Backing != current.Backing {
+			return nil, true, managedVMResourceValidationError("kernel backing does not match the ready receipt")
+		}
+		if err := verifyObservedKernel(ctx, store, record, *current); err != nil {
+			return nil, true, err
+		}
+		if err := errors.Join(
+			syncProtectedCacheDirectory(ctx, metadata), syncProtectedCacheDirectory(ctx, logicalFD),
+		); err != nil {
+			return nil, true, err
+		}
+		return &protectedBackingLease{fd: -1, directoryFD: -1, lockFD: lock, logicalFD: logicalFD,
+			metadataFD: metadata, kernelGeneration: current.Generation, record: record, retained: retained}, true, nil
+	}
+	if mode.generation != 0 {
+		current := kernelLogical.Kernel.Current
+		if record.Generation != mode.generation || record.Backing != current.Backing ||
+			(record.Phase != "ready" && record.Phase != "removing" && record.Phase != "removed") {
+			return nil, true, managedVMResourceValidationError("kernel recovery backing differs from committed generation")
+		}
+		if len(record.References) != 0 || len(record.NextReferences) != 0 {
+			return nil, true, managedVMResourceValidationError("kernel retains root VM references")
+		}
+		// Check snapshots before the ordinary lookup can finish a previous removal intent.
+		if err := requireKernelSnapshotReferencesAbsentMode(ctx, cache, id, false); err != nil {
+			return nil, true, err
+		}
+	}
 	if err := validateInitialVolumeRemoval(record); err != nil {
 		return nil, true, err
 	}
@@ -209,6 +272,36 @@ func lookupProtectedBackingInAnchor(
 	retained = nil
 	lease, err := admission.protect(ctx, 0, false, -1, false)
 	return lease, true, err
+}
+
+// verifyObservedKernel uses fixed root-private leaves and the committed receipt to verify the bytes.
+func verifyObservedKernel(
+	ctx context.Context, store int, record protectedBackingRecord, current protectedKernelIncarnation,
+) (returnErr error) {
+	kind, err := openProtectedDirectory(ctx, store, protectedBackingKernel, false, true)
+	if err != nil {
+		return err
+	}
+	defer func() { returnErr = errors.Join(returnErr, unix.Close(kind)) }()
+	directory, err := openProtectedDirectory(ctx, kind, record.ID, false, true)
+	if err != nil {
+		return err
+	}
+	defer func() { returnErr = errors.Join(returnErr, unix.Close(directory)) }()
+	identity, err := protectedIdentity(directory)
+	if err != nil || !sameProtectedNode(identity, record.Directory) {
+		return managedVMResourceAtomicError("observed kernel directory identity changed", err)
+	}
+	disk, err := openProtectedFile(ctx, directory, "disk", unix.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	defer func() { returnErr = errors.Join(returnErr, unix.Close(disk)) }()
+	digest, err := hashProtectedKernel(ctx, disk, current.Backing)
+	if err != nil || digest != current.Digest {
+		return managedVMResourceAtomicError("observed kernel bytes differ from committed receipt", err)
+	}
+	return nil
 }
 
 func (lease *protectedBackingLease) IsRemoved(ctx context.Context) (bool, error) {
