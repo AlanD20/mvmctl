@@ -513,6 +513,48 @@ func syncStagedDirectory(ctx context.Context, root *os.Root) error {
 	return errors.Join(directory.Sync(), directory.Close())
 }
 
+// requireUnrecordedStaging admits only this attempt's staging copy and lock for pre-start cleanup.
+func (stage *stagedImage) requireUnrecordedStaging(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !stage.directoryMade || !stage.rootfsMade || !stage.lockMade || stage.manifestMade {
+		return errs.New(errs.CodeImageError, "pre-start cleanup requires newly owned image staging")
+	}
+	info, err := stage.parent.Lstat(stage.request.ImageID)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "inspect image staging before pre-start cleanup", err)
+	}
+	identity, err := stagedInfoIdentity(info)
+	if err != nil || !stage.directoryIdentity.sameNode(identity) {
+		return errs.WrapMsg(errs.CodeImageError, "image staging directory changed before pre-start cleanup", err)
+	}
+	directory, err := stage.root.Open(".")
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "open staging directory before pre-start cleanup", err)
+	}
+	names, readErr := directory.Readdirnames(3)
+	if errors.Is(readErr, io.EOF) {
+		readErr = nil
+	}
+	if err := errors.Join(readErr, directory.Close()); err != nil || len(names) != 2 {
+		return errs.WrapMsg(errs.CodeImageError, "image staging has unexpected contents before pre-start cleanup", err)
+	}
+	info, err = stage.root.Lstat("rootfs.img")
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "inspect staging copy before pre-start cleanup", err)
+	}
+	identity, err = stagedInfoIdentity(info)
+	if err != nil || identity != stage.rootfsIdentity {
+		return errs.WrapMsg(errs.CodeImageError, "image staging copy changed before pre-start cleanup", err)
+	}
+	lock, err := stagedFileIdentity(stage.lock)
+	if err != nil || !lock.callerFile() || lock.Size != 0 {
+		return errs.WrapMsg(errs.CodeImageError, "image staging lock changed before pre-start cleanup", err)
+	}
+	return stage.requireKnownLeaf(stagedLockLeaf, lock)
+}
+
 func (stage *stagedImage) requireKnownLeaf(name string, identity stagedImageIdentity) error {
 	info, err := stage.root.Lstat(name)
 	if err != nil {

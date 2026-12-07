@@ -50,25 +50,36 @@ func inspectStagedImageSource(
 	if err != nil {
 		return "", err
 	}
-	completed := false
-	preparationFailed := false
-	defer func() { err = errors.Join(err, stage.close(completed || preparationFailed)) }()
+	return stage.inspect(ctx, source, fsType)
+}
+
+func (stage *stagedImage) inspect(
+	ctx context.Context,
+	source imageInspectionSource,
+	fsType string,
+) (osType string, err error) {
+	remove := false
+	defer func() { err = errors.Join(err, stage.close(remove)) }()
 	if stage.recovery != nil {
 		// This hint selects the same requested deblob policy on retry. It never establishes
 		// completion: optimization still replays the exact request against root's own receipt.
 		return stage.recovery.OSType, nil
 	}
 	if err := stage.prepareInspectionSource(ctx, source, fsType); err != nil {
-		preparationFailed = true
+		remove = true
 		return "", err
 	}
-	stage.cleanupKnown = false
 	result, err := loopmountsvc.NewClient().InspectImage(ctx, stage.request)
 	if err != nil {
+		if loopmountsvc.ImageInspectionDidNotStart(err) {
+			checkErr := stage.requireUnrecordedStaging(context.WithoutCancel(ctx))
+			remove = checkErr == nil
+			return "", errors.Join(err, checkErr)
+		}
+		stage.cleanupKnown = false
 		return "", err
 	}
-	stage.cleanupKnown = true
-	completed = true
+	remove = true
 	return result.OSType, nil
 }
 
@@ -326,14 +337,21 @@ func optimizeStagedImage(
 	// The original extracted image is replaced only after an authoritative completed result.
 	completed := false
 	defer func() {
-		cleanupErr := stage.close(completed)
+		remove := completed
+		if !completed && !stage.manifestMade && stage.cleanupKnown {
+			// A failed first record write is retryable only if no record or other remnant appeared.
+			checkErr := stage.requireUnrecordedStaging(context.WithoutCancel(ctx))
+			remove = checkErr == nil
+			returnErr = errors.Join(returnErr, checkErr)
+		}
+		cleanupErr := stage.close(remove)
 		returnErr = errors.Join(returnErr, cleanupErr)
 		if returnErr != nil {
 			returnErr = errors.Join(returnErr, errs.New(
 				errs.CodeImageError,
 				"managed image shrink staging disposition",
 				errs.WithDetails(
-					map[string]any{"image_id": imageID, "staging_retained": !completed || cleanupErr != nil},
+					map[string]any{"image_id": imageID, "staging_retained": !remove || cleanupErr != nil},
 				),
 			))
 		}

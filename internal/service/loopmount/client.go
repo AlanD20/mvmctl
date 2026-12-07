@@ -77,6 +77,20 @@ func (client *Client) InspectImage(
 	)
 }
 
+// ImageInspectionDidNotStart reports positive local evidence that the inspection receiver never started.
+func ImageInspectionDidNotStart(err error) bool {
+	return errors.Is(err, errImageInspectionBeforeStart)
+}
+
+var errImageInspectionBeforeStart = errors.New("image inspection receiver did not start")
+
+func preStartLoopMountFailure(action string, cause error) *errs.DomainError {
+	if action == ImageInspectAction {
+		cause = errors.Join(cause, errImageInspectionBeforeStart)
+	}
+	return unknownLoopMountOutcome(action, false, cause)
+}
+
 // OptimizeImage applies one receiver-ordered plan to a receiver-derived staging image.
 func (client *Client) OptimizeImage(
 	ctx context.Context,
@@ -115,7 +129,7 @@ func exchangeLoopMount[Request any, Result any](
 		return zero, err
 	}
 	if err := ctx.Err(); err != nil {
-		return zero, unknownLoopMountOutcome(action, false, err)
+		return zero, preStartLoopMountFailure(action, err)
 	}
 	if client == nil || client.exchanger == nil {
 		return zero, unknownLoopMountOutcome(
@@ -127,11 +141,11 @@ func exchangeLoopMount[Request any, Result any](
 
 	var frame bytes.Buffer
 	if err := privilegedwire.EncodeRequest(ctx, &frame, action, request, 0); err != nil {
-		return zero, unknownLoopMountOutcome(action, false, err)
+		return zero, preStartLoopMountFailure(action, err)
 	}
 	controlRequest, err := system.NewPrivilegedControlRequest(action, frame.Bytes(), 0, nil)
 	if err != nil {
-		return zero, unknownLoopMountOutcome(action, false, err)
+		return zero, preStartLoopMountFailure(action, err)
 	}
 	outcome := client.exchanger.Exchange(ctx, controlRequest)
 	if outcome == nil {
@@ -175,14 +189,15 @@ func exchangeLoopMount[Request any, Result any](
 		)
 	}
 
-	return zero, unknownLoopMountOutcome(
-		action,
-		outcome.ProcessStarted(),
-		joinLoopMountOutcomeErrors(
-			errors.New("privileged response did not reach authenticated socket EOF"),
-			outcome.Diagnostic(),
-		),
+	diagnostic := outcome.Diagnostic()
+	cause := joinLoopMountOutcomeErrors(
+		errors.New("privileged response did not reach authenticated socket EOF"),
+		diagnostic,
 	)
+	if !outcome.ProcessStarted() && diagnostic != nil && len(outcome.Response()) == 0 {
+		return zero, preStartLoopMountFailure(action, cause)
+	}
+	return zero, unknownLoopMountOutcome(action, outcome.ProcessStarted(), cause)
 }
 
 // unknownLoopMountOutcome converts transport evidence into the stable retry-safety contract. Before start, no effect
