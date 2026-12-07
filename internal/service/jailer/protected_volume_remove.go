@@ -177,10 +177,6 @@ func (storage *protectedVolumeStorage) removeInitialRawFromStore(ctx context.Con
 	if err := storage.backing.BeginInitialVolumeRemoval(ctx); err != nil {
 		return err
 	}
-	// Seal a prior visible record rename before any resumed nonterminal effect.
-	if err := syncProtectedCacheDirectory(ctx, storage.backing.metadataFD); err != nil {
-		return err
-	}
 	quarantine, err := storage.backing.openInitialVolumeQuarantine(ctx, storage.cache, store)
 	if err != nil {
 		return err

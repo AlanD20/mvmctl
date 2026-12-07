@@ -109,7 +109,7 @@ func markProtectedLogicalInitialized(ctx context.Context, directory int) error {
 		return err
 	}
 	if record.Initialized {
-		return nil
+		return syncProtectedCacheDirectory(ctx, directory)
 	}
 	record.Initialized = true
 	return writeProtectedRecord(ctx, directory, "logical.json", record)

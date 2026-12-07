@@ -359,17 +359,25 @@ func (lease *protectedBackingLease) BeginInitialVolumeRemoval(ctx context.Contex
 		return managedVMResourceValidationError("initial volume removal does not hold an admitted source lease")
 	}
 	if lease.record.Phase == "initial-removing" {
-		return validateInitialVolumeRemoval(lease.record)
+		if err := validateInitialVolumeRemoval(lease.record); err != nil {
+			return err
+		}
+		if err := syncProtectedCacheDirectory(ctx, lease.metadataFD); err != nil {
+			return err
+		}
+		return markProtectedLogicalInitialized(ctx, lease.logicalFD)
 	}
 	if lease.record.InitialRemoval != nil {
 		return managedVMResourceValidationError("initial volume removal cannot restart recorded authority")
 	}
-	lease.record.Phase = "initial-removing"
-	lease.record.InitialRemoval = &initialVolumeRemovalProgress{Phase: "preparing"}
-	if err := markProtectedLogicalInitialized(ctx, lease.logicalFD); err != nil {
+	intent := lease.record
+	intent.Phase = "initial-removing"
+	intent.InitialRemoval = &initialVolumeRemovalProgress{Phase: "preparing"}
+	if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", intent); err != nil {
 		return err
 	}
-	return writeProtectedRecord(ctx, lease.metadataFD, "record.json", lease.record)
+	lease.record = intent
+	return markProtectedLogicalInitialized(ctx, lease.logicalFD)
 }
 
 func (lease *protectedBackingLease) IsInitialVolumeRemovalPending(ctx context.Context) (bool, error) {
