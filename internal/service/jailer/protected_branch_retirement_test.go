@@ -487,11 +487,36 @@ func TestProtectedBranchVolumeRefusesUnrecordedOrChangedQuarantine(t *testing.T)
 	}
 }
 
+func TestProtectedBranchPreparedVolumeRemovalRefusesReplacementSource(t *testing.T) {
+	f := newProtectedInitialVolumeFixture(t, true)
+	require.NoError(t, f.storage.backing.BeginInitialVolumeRemoval(t.Context()))
+	quarantine, err := f.storage.backing.openInitialVolumeQuarantine(t.Context(), f.cache.cache, f.branch(t))
+	require.NoError(t, err)
+	progress := f.storage.backing.record.InitialRemoval
+	progress.Receipt, progress.Phase = &f.receipt, "prepared"
+	f.cache.writeObject(t, protectedBackingVolume, f.storage.backing.record)
+
+	require.NoError(t, os.Rename(f.rawPath, f.rawPath+".original"))
+	require.NoError(t, os.WriteFile(f.rawPath, []byte(protectedInitialVolumeBytes), 0600))
+	require.NoError(t, os.Chown(f.rawPath, 1000, 1000))
+	before := protectedCacheTestTree(t, f.cache.root)
+	f.storage.backing.record = f.read(t)
+	err = f.storage.removeInitialRawFromStore(t.Context(), f.input.ID, f.branch(t))
+	require.ErrorContains(t, err, "initial raw volume differs from removal receipt")
+	entries, err := protectedCleanupNames(t.Context(), quarantine)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+	if diff := cmp.Diff(before, protectedCacheTestTree(t, f.cache.root)); diff != "" {
+		t.Errorf("replacement refusal changed source or authority (-want +got):\n%s", diff)
+	}
+}
+
 func TestProtectedBranchVolumeRemovalRecordedInterruptionRecovery(t *testing.T) {
 	// Rationale: Only the retained external receipt distinguishes an applied capture/unlink.
 	for _, stage := range []string{"preparation intent", "quarantine recorded", "receipt prepared", "capture visible", "captured committed", "unlink visible"} {
 		t.Run(stage, func(t *testing.T) {
 			f := newProtectedInitialVolumeFixture(t, true)
+			wantReceipt := f.receipt
 			require.NoError(t, f.storage.backing.BeginInitialVolumeRemoval(t.Context()))
 			if stage != "preparation intent" {
 				quarantine, err := f.storage.backing.openInitialVolumeQuarantine(
@@ -501,8 +526,11 @@ func TestProtectedBranchVolumeRemovalRecordedInterruptionRecovery(t *testing.T) 
 				)
 				require.NoError(t, err)
 				if stage != "quarantine recorded" {
+					// Model an earlier mount instance without requiring a mount operation.
+					wantReceipt.MountID ^= 1 << 63
+					wantReceipt.DirectoryMountID ^= 1 << 63
 					progress := f.storage.backing.record.InitialRemoval
-					progress.Phase, progress.Receipt = "prepared", &f.receipt
+					progress.Phase, progress.Receipt = "prepared", &wantReceipt
 					require.NoError(
 						t,
 						writeProtectedRecord(
@@ -533,6 +561,8 @@ func TestProtectedBranchVolumeRemovalRecordedInterruptionRecovery(t *testing.T) 
 							if stage == "unlink visible" {
 								require.NoError(t, unix.Unlinkat(quarantine, "data.raw", 0))
 							}
+							// The committed capture has already sealed the caller directory.
+							require.NoError(t, os.Remove(filepath.Dir(f.rawPath)))
 						}
 					}
 				}
@@ -542,12 +572,19 @@ func TestProtectedBranchVolumeRemovalRecordedInterruptionRecovery(t *testing.T) 
 			if diff := cmp.Diff(before, protectedCacheTestTree(t, f.cache.root)); diff != "" {
 				t.Errorf("pending source removal was erased by cleanup (-want +got):\n%s", diff)
 			}
+			f.storage.backing.record = f.read(t)
 			require.NoError(t, f.storage.removeInitialRawFromStore(t.Context(), f.input.ID, f.branch(t)))
 			assert.NoFileExists(t, f.rawPath)
+			quarantinePath := filepath.Join(f.cache.cachePath, protectedBackingDirectory, "volume-removals", f.input.ID)
+			entries, err := os.ReadDir(quarantinePath)
+			require.NoError(t, err)
+			assert.Empty(t, entries)
 			got := f.read(t)
 			assert.Equal(t, "removed", got.Phase)
+			require.NotNil(t, got.InitialRemoval)
 			assert.Equal(t, "removed", got.InitialRemoval.Phase)
-			if diff := cmp.Diff(&f.receipt, got.InitialRemoval.Receipt); diff != "" {
+			assert.False(t, got.InitialRemoval.SourceAbsent)
+			if diff := cmp.Diff(&wantReceipt, got.InitialRemoval.Receipt); diff != "" {
 				t.Errorf("recovered exact source receipt (-want +got):\n%s", diff)
 			}
 			require.NoError(t, f.storage.backing.Release(t.Context()))

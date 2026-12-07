@@ -20,7 +20,7 @@ type initialVolumeRemovalReceipt struct {
 	DeviceMajor          uint32 `json:"device_major"`
 	DeviceMinor          uint32 `json:"device_minor"`
 	Inode                uint64 `json:"inode"`
-	MountID              uint64 `json:"mount_id"`
+	MountID              uint64 `json:"mount_id"` // Capture-time evidence.
 	UID                  uint32 `json:"uid"`
 	GID                  uint32 `json:"gid"`
 	Mode                 uint16 `json:"mode"`
@@ -28,7 +28,7 @@ type initialVolumeRemovalReceipt struct {
 	DirectoryDeviceMajor uint32 `json:"directory_device_major"`
 	DirectoryDeviceMinor uint32 `json:"directory_device_minor"`
 	DirectoryInode       uint64 `json:"directory_inode"`
-	DirectoryMountID     uint64 `json:"directory_mount_id"`
+	DirectoryMountID     uint64 `json:"directory_mount_id"` // Capture-time evidence.
 	SourceDigest         string `json:"source_digest,omitempty"`
 }
 
@@ -121,7 +121,7 @@ func (storage *protectedVolumeStorage) protectedSourcePresent(
 		return false, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, raw.Release()) }()
-	if err := requireProtectedSourceIdentity(record, raw); err != nil {
+	if err := requireProtectedSourceIdentity(record, raw.identity); err != nil {
 		return false, err
 	}
 	if err := raw.requireCurrentName(ctx, storage.cache); err != nil {
@@ -130,11 +130,11 @@ func (storage *protectedVolumeStorage) protectedSourcePresent(
 	return true, nil
 }
 
-func requireProtectedSourceIdentity(record protectedBackingRecord, raw *initialRawVolume) error {
+func requireProtectedSourceIdentity(record protectedBackingRecord, identity managedVMConfigStat) error {
 	if record.SourceCTimeSec == 0 || record.Source.Size <= 0 ||
-		unix.Mkdev(raw.identity.deviceMajor, raw.identity.deviceMinor) != record.Source.Device ||
-		raw.identity.inode != record.Source.Inode || raw.identity.size != uint64(record.Source.Size) ||
-		raw.identity.ctime.Sec != record.SourceCTimeSec || int64(raw.identity.ctime.Nsec) != record.SourceCTimeNsec {
+		unix.Mkdev(identity.deviceMajor, identity.deviceMinor) != record.Source.Device ||
+		identity.inode != record.Source.Inode || identity.size != uint64(record.Source.Size) ||
+		identity.ctime.Sec != record.SourceCTimeSec || int64(identity.ctime.Nsec) != record.SourceCTimeNsec {
 		return managedVMResourceValidationError("managed raw volume source changed after protection")
 	}
 	return nil
@@ -211,29 +211,15 @@ func (storage *protectedVolumeStorage) removeInitialRawFromStore(ctx context.Con
 	}
 	receipt := *progress.Receipt
 	imported := storage.backing.record.Source.Inode != 0
-	directory, err := storage.openInitialRemovalSourceDirectory(ctx, receipt)
-	if err != nil {
-		return err
-	}
-	defer func() { returnErr = errors.Join(returnErr, unix.Close(directory)) }()
 	if progress.Phase == "prepared" {
+		directory, err := storage.openInitialRemovalSourceDirectory(ctx, receipt)
+		if err != nil {
+			return err
+		}
+		defer func() { returnErr = errors.Join(returnErr, unix.Close(directory)) }()
 		if !entries["data.raw"] {
-			if imported {
-				if receipt.SourceDigest == "" {
-					return missingInitialVolumeSourceEvidence()
-				}
-				raw, err := storage.openInitialRaw(ctx, id, false)
-				if err != nil {
-					return err
-				}
-				err = errors.Join(
-					requireProtectedSourceIdentity(storage.backing.record, raw),
-					raw.requireCurrentName(ctx, storage.cache),
-					raw.Release(),
-				)
-				if err != nil {
-					return err
-				}
+			if err := storage.checkPreparedInitialVolumeSource(ctx, directory, receipt, imported); err != nil {
+				return err
 			}
 			if err := ctx.Err(); err != nil {
 				return err
@@ -257,6 +243,8 @@ func (storage *protectedVolumeStorage) removeInitialRawFromStore(ctx context.Con
 			return err
 		}
 	}
+	// The captured publication seals both rename parents. Replay now follows the exact
+	// protected quarantine even if the caller has removed or recreated its source directory.
 	match, err := matchInitialVolumeQuarantine(ctx, quarantine, receipt, imported)
 	if err != nil {
 		return err
@@ -304,7 +292,7 @@ func (storage *protectedVolumeStorage) prepareInitialVolumeReceipt(
 	defer func() { returnErr = errors.Join(returnErr, raw.Release()) }()
 	var digest string
 	if storage.backing.record.Source.Inode != 0 {
-		if err := requireProtectedSourceIdentity(storage.backing.record, raw); err != nil {
+		if err := requireProtectedSourceIdentity(storage.backing.record, raw.identity); err != nil {
 			return initialVolumeRemovalReceipt{}, false, err
 		}
 		digest, err = digestInitialVolumeSource(ctx, storage.cache.configDeps, raw.fd, raw.identity)
@@ -334,6 +322,8 @@ func (storage *protectedVolumeStorage) openInitialRemovalSourceDirectory(
 	ctx context.Context,
 	receipt initialVolumeRemovalReceipt,
 ) (int, error) {
+	// The managed opener forbids mount crossings from the admitted cache. The receipt
+	// identifies the same directory by device and inode across reopenings.
 	directory, err := openManagedVMResourceDirectory(
 		ctx,
 		storage.cache.deps,
@@ -346,20 +336,44 @@ func (storage *protectedVolumeStorage) openInitialRemovalSourceDirectory(
 		return -1, err
 	}
 	stat, err := stableManagedVMConfigStat(ctx, storage.cache.configDeps, directory)
-	if err != nil {
-		return -1, errors.Join(err, unix.Close(directory))
-	}
-	mount, err := initialVolumeMountID(directory)
 	if err != nil || stat.deviceMajor != receipt.DirectoryDeviceMajor ||
 		stat.deviceMinor != receipt.DirectoryDeviceMinor ||
-		stat.inode != receipt.DirectoryInode ||
-		mount != receipt.DirectoryMountID {
+		stat.inode != receipt.DirectoryInode {
 		return -1, errors.Join(
 			managedVMResourceAtomicError("initial volume source directory changed during removal", err),
 			unix.Close(directory),
 		)
 	}
 	return directory, nil
+}
+
+func (storage *protectedVolumeStorage) checkPreparedInitialVolumeSource(
+	ctx context.Context,
+	directory int,
+	receipt initialVolumeRemovalReceipt,
+	imported bool,
+) (returnErr error) {
+	fd, err := openManagedVMResourceFile(ctx, storage.cache.deps, directory, receipt.VolumeID+".raw",
+		managedVMRegularFilePolicy{name: "initial raw volume", minimumBytes: 1,
+			maximumBytes: math.MaxInt64, requiredOwnerMode: 0600}, storage.cache.ownerUID)
+	if err != nil {
+		return err
+	}
+	defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
+	identity, err := stableManagedVMConfigStat(ctx, storage.cache.configDeps, fd)
+	if err != nil {
+		return err
+	}
+	if !receipt.matchesRaw(identity) {
+		return managedVMResourceValidationError("initial raw volume differs from removal receipt")
+	}
+	if imported {
+		if receipt.SourceDigest == "" {
+			return missingInitialVolumeSourceEvidence()
+		}
+		return requireProtectedSourceIdentity(storage.backing.record, identity)
+	}
+	return nil
 }
 
 func initialVolumeRemovalEntries(ctx context.Context, directory int) (map[string]bool, error) {
@@ -386,7 +400,9 @@ func matchInitialVolumeQuarantine(
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	fd, err := unix.Openat(directory, "data.raw", unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Openat2(directory, "data.raw", &unix.OpenHow{
+		Flags: managedVMConfigOpenFlags, Resolve: protectedBackingResolve,
+	})
 	if errors.Is(err, unix.ENOENT) {
 		return false, nil
 	}
@@ -399,19 +415,7 @@ func matchInitialVolumeQuarantine(
 	if err != nil {
 		return false, err
 	}
-	mount, err := initialVolumeMountID(fd)
-	if err != nil {
-		return false, err
-	}
-	if identity.deviceMajor != receipt.DeviceMajor ||
-		identity.deviceMinor != receipt.DeviceMinor ||
-		identity.inode != receipt.Inode ||
-		identity.uid != receipt.UID ||
-		identity.gid != receipt.GID ||
-		identity.mode != receipt.Mode ||
-		identity.size != receipt.Size ||
-		identity.nlink != 1 ||
-		mount != receipt.MountID {
+	if !receipt.matchesRaw(identity) {
 		return false, managedVMResourceValidationError(
 			"quarantined volume differs from removal receipt; contents retained",
 		)
@@ -431,6 +435,12 @@ func matchInitialVolumeQuarantine(
 		}
 	}
 	return true, nil
+}
+
+func (receipt initialVolumeRemovalReceipt) matchesRaw(identity managedVMConfigStat) bool {
+	return identity.deviceMajor == receipt.DeviceMajor && identity.deviceMinor == receipt.DeviceMinor &&
+		identity.inode == receipt.Inode && identity.uid == receipt.UID && identity.gid == receipt.GID &&
+		identity.mode == receipt.Mode && identity.size == receipt.Size && identity.nlink == 1
 }
 
 func missingInitialVolumeSourceEvidence() error {
