@@ -40,10 +40,12 @@ func TestInitStopsWhenHostReadinessIsCancelled(t *testing.T) {
 					cancel()
 					return &model.ProbeResult{}
 				}},
-				hostAPI: &testutil.MockHostAPI{HostStatusCheckFunc: func(context.Context) (*results.HostStatusCheck, error) {
-					t.Fatal("canceled preflight reached host status")
-					return nil, nil
-				}},
+				hostAPI: &testutil.MockHostAPI{
+					HostStatusCheckFunc: func(context.Context) (*results.HostStatusCheck, error) {
+						t.Fatal("canceled preflight reached host status")
+						return nil, nil
+					},
+				},
 			}
 			require.ErrorIs(t, state.handleSudoRequired(ctx, &errs.NeedsInteraction{}), context.Canceled)
 			assert.Empty(t, runner.Calls)

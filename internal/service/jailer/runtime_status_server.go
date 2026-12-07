@@ -190,7 +190,10 @@ func (authority *instanceAuthority) observeRuntimeStatusWithDeps(
 				if owner != caller.uid {
 					return nil, unauthorizedInstanceError(id)
 				}
-				return nil, runtimeCensusChangedError(id, "VM authority appeared during runtime status observation; retry")
+				return nil, runtimeCensusChangedError(
+					id,
+					"VM authority appeared during runtime status observation; retry",
+				)
 			}
 		}
 		err = indexLock.Release(context.WithoutCancel(ctx))

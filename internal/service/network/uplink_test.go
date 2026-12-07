@@ -166,7 +166,9 @@ func TestObserveSelectedUplinkDistinguishesReservedNameFromPrefix(t *testing.T) 
 				destination: "0.0.0.0/0", gateway: "192.0.2.1", ifIndex: 10, table: unix.RT_TABLE_MAIN,
 				protocol: unix.RTPROT_STATIC, scope: unix.RT_SCOPE_UNIVERSE, kind: unix.RTN_UNICAST,
 			})}
-			links := []netlink.Message{testRouteLinkMessage(t, linkName(tc.name), tc.alias, 10, unix.IFF_UP, 0, 0, "veth", nil)}
+			links := []netlink.Message{
+				testRouteLinkMessage(t, linkName(tc.name), tc.alias, 10, unix.IFF_UP, 0, 0, "veth", nil),
+			}
 			adapter := testUplinkAdapter(t, &routes, &links)
 			selected, err := observeSelectedUplink(t.Context(), adapter, 41, namespaceIdentity{device: 5, inode: 300})
 			if tc.reserved {

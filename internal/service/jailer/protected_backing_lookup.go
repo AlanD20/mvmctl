@@ -60,7 +60,11 @@ type protectedKernelLookup struct {
 }
 
 func lookupProtectedKernelForRecovery(
-	ctx context.Context, cache *managedCacheLease, id string, peer *kernelProjectionAdmission, mode protectedKernelLookup,
+	ctx context.Context,
+	cache *managedCacheLease,
+	id string,
+	peer *kernelProjectionAdmission,
+	mode protectedKernelLookup,
 ) (*protectedBackingLease, error) {
 	if err := validateActiveManagedCacheLease(cache); err != nil {
 		return nil, err
@@ -229,7 +233,9 @@ func lookupProtectedBackingInAnchorMode(
 		current := kernelLogical.Kernel.Current
 		if record.Generation != mode.generation || record.Backing != current.Backing ||
 			(record.Phase != "ready" && record.Phase != "removing" && record.Phase != "removed") {
-			return nil, true, managedVMResourceValidationError("kernel recovery backing differs from committed generation")
+			return nil, true, managedVMResourceValidationError(
+				"kernel recovery backing differs from committed generation",
+			)
 		}
 		if len(record.References) != 0 || len(record.NextReferences) != 0 {
 			return nil, true, managedVMResourceValidationError("kernel retains root VM references")

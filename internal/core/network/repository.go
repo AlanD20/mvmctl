@@ -17,7 +17,11 @@ type Repository interface {
 	ListAll(ctx context.Context) ([]*model.NetworkItem, error)
 	Upsert(ctx context.Context, network *model.NetworkItem) error
 	// ProjectManagedNetworkReady returns the updated row, or nil if no active row matches the expected intent.
-	ProjectManagedNetworkReady(ctx context.Context, expected *model.NetworkItem, bridge string) (*model.NetworkItem, error)
+	ProjectManagedNetworkReady(
+		ctx context.Context,
+		expected *model.NetworkItem,
+		bridge string,
+	) (*model.NetworkItem, error)
 	UpdateBridgeActive(ctx context.Context, networkID string, active bool) error
 	SetDefault(ctx context.Context, networkID string) error
 	GetDefault(ctx context.Context) (*model.NetworkItem, error)

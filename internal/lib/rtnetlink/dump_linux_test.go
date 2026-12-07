@@ -16,8 +16,14 @@ func TestRouteDumpAdmissionRequiresUninterruptedTerminal(t *testing.T) {
 
 	const sequence, port = 17, 91
 	route := netlink.Message{
-		Header: netlink.Header{Length: 20, Type: unix.RTM_NEWROUTE, Flags: netlink.Multi, Sequence: sequence, PID: port},
-		Data:   []byte{unix.AF_INET, 0, 0, 0},
+		Header: netlink.Header{
+			Length:   20,
+			Type:     unix.RTM_NEWROUTE,
+			Flags:    netlink.Multi,
+			Sequence: sequence,
+			PID:      port,
+		},
+		Data: []byte{unix.AF_INET, 0, 0, 0},
 	}
 	tests := map[string]struct {
 		dataFlags netlink.HeaderFlags
@@ -58,8 +64,14 @@ func TestRouteDumpAdmissionRequiresUninterruptedTerminal(t *testing.T) {
 			require.NoError(t, err)
 
 			terminal := netlink.Message{
-				Header: netlink.Header{Length: 20, Type: netlink.Done, Flags: tc.doneFlags, Sequence: sequence, PID: port},
-				Data:   binary.NativeEndian.AppendUint32(nil, uint32(tc.status)),
+				Header: netlink.Header{
+					Length:   20,
+					Type:     netlink.Done,
+					Flags:    tc.doneFlags,
+					Sequence: sequence,
+					PID:      port,
+				},
+				Data: binary.NativeEndian.AppendUint32(nil, uint32(tc.status)),
 			}
 			data, err = terminal.MarshalBinary()
 			require.NoError(t, err)

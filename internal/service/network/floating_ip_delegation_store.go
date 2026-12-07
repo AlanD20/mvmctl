@@ -132,11 +132,16 @@ func (store *floatingIPDelegationStore) list(ctx context.Context) ([]floatingIPD
 }
 
 // listRecoveringStages requires the host-global firewall mutation lock or exclusive host admission.
-func (store *floatingIPDelegationStore) listRecoveringStages(ctx context.Context) ([]floatingIPDelegationRecord, error) {
+func (store *floatingIPDelegationStore) listRecoveringStages(
+	ctx context.Context,
+) ([]floatingIPDelegationRecord, error) {
 	return store.inventory(ctx, true)
 }
 
-func (store *floatingIPDelegationStore) inventory(ctx context.Context, recoverStages bool) ([]floatingIPDelegationRecord, error) {
+func (store *floatingIPDelegationStore) inventory(
+	ctx context.Context,
+	recoverStages bool,
+) ([]floatingIPDelegationRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, networkAuthorityEffectError("enumerate floating-IP delegation records", err)
 	}

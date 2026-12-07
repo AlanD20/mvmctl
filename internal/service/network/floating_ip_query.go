@@ -193,7 +193,10 @@ func (server *FloatingIPServer) GetFloatingIPPolicyDestination(
 	address, err := netip.ParseAddr(current.IPv4)
 	network := tx.record.configuration.l3
 	if err != nil || !usableIPv4Address(network.prefix.value, address) || address == network.gateway.value {
-		return FloatingIPResult{}, networkAuthorityCorruptError("floating-IP policy address differs from its network", err)
+		return FloatingIPResult{}, networkAuthorityCorruptError(
+			"floating-IP policy address differs from its network",
+			err,
+		)
 	}
 	return current.result(), nil
 }
@@ -217,7 +220,11 @@ func findFloatingIPPolicyDestination(
 		return floatingIPRecord{}, err
 	}
 	defer func() {
-		returnErr = appendNetworkAuthorityError(returnErr, "close floating-IP owner authority", owner.Release(cleanupCtx))
+		returnErr = appendNetworkAuthorityError(
+			returnErr,
+			"close floating-IP owner authority",
+			owner.Release(cleanupCtx),
+		)
 	}()
 	return readFloatingIPPolicyDestination(ctx, owner, id)
 }

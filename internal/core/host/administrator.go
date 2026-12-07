@@ -344,7 +344,10 @@ func guardAdministratorSudo(ctx context.Context) (present bool, returnErr error)
 		return false, err
 	}
 	if string(data) != GenerateSudoersContent(infra.MVMUnixGroup) {
-		return false, errs.New(errs.CodePrivilegeSudoers, "managed sudoers policy differs from the exact installed rule")
+		return false, errs.New(
+			errs.CodePrivilegeSudoers,
+			"managed sudoers policy differs from the exact installed rule",
+		)
 	}
 	return true, nil
 }

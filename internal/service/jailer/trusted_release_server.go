@@ -167,7 +167,10 @@ func (result TrustedReleaseInstallResult) Validate(request TrustedReleaseInstall
 	case TrustedReleaseInstalled, TrustedReleaseUnchanged:
 	case TrustedReleaseReplaced:
 		if !request.AllowReplacement {
-			return errs.New(errs.CodeValidationFailed, "trusted release install result reports an unrequested replacement")
+			return errs.New(
+				errs.CodeValidationFailed,
+				"trusted release install result reports an unrequested replacement",
+			)
 		}
 	default:
 		return errs.New(errs.CodeValidationFailed, "trusted release install outcome is invalid")

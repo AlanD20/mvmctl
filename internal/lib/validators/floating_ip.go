@@ -19,7 +19,10 @@ func FloatingIPName(name string) error {
 		return err
 	}
 	if IsFloatingIPID(name) {
-		return errs.New(errs.CodeValidationFailed, "32 lowercase hexadecimal characters are reserved for floating-IP IDs")
+		return errs.New(
+			errs.CodeValidationFailed,
+			"32 lowercase hexadecimal characters are reserved for floating-IP IDs",
+		)
 	}
 	return nil
 }

@@ -131,7 +131,10 @@ func localImportSourceIdentity(path string) (stagedImageIdentity, error) {
 		return stagedImageIdentity{}, errs.WrapMsg(errs.CodeImageImportFailed, "inspect local image import source", err)
 	}
 	if !info.Mode().IsRegular() {
-		return stagedImageIdentity{}, errs.New(errs.CodeImageImportFailed, "local image import source must be a regular file")
+		return stagedImageIdentity{}, errs.New(
+			errs.CodeImageImportFailed,
+			"local image import source must be a regular file",
+		)
 	}
 	return stagedInfoIdentity(info)
 }

@@ -658,7 +658,10 @@ func TestProtectedKernelSuccessorSameCacheRejectsStaleBinding(t *testing.T) {
 func (f *kernelLineageFixture) reopenBacking(t *testing.T, index int) *protectedBackingLease {
 	t.Helper()
 	logical := openProtectedBranchTestFD(t, f.logicalPath())
-	metadata := openProtectedBranchTestFD(t, filepath.Join(f.anchors[index], protectedBackingKernel, lineageTestKernelID))
+	metadata := openProtectedBranchTestFD(
+		t,
+		filepath.Join(f.anchors[index], protectedBackingKernel, lineageTestKernelID),
+	)
 	directory := openProtectedBranchTestFD(t, filepath.Dir(f.disk(index, "disk")))
 	anchor := openProtectedBranchTestFD(t, f.anchors[index])
 	use, err := acquireProtectedStoreUse(t.Context(), anchor, false)
@@ -1003,7 +1006,10 @@ func TestProtectedKernelInterruptedAbortRetainsExactCopiedExtent(t *testing.T) {
 			assert.Nil(t, terminal.Kernel.Pending)
 			assert.Equal(t, uint64(2), terminal.Kernel.LastGeneration)
 			assertKernelLineageDiff(t, logical.Kernel.Current, terminal.Kernel.Current)
-			metadata := openProtectedBranchTestFD(t, filepath.Join(f.anchors[1], protectedBackingKernel, lineageTestKernelID))
+			metadata := openProtectedBranchTestFD(
+				t,
+				filepath.Join(f.anchors[1], protectedBackingKernel, lineageTestKernelID),
+			)
 			defer func() { require.NoError(t, unix.Close(metadata)) }()
 			var backing protectedBackingRecord
 			require.NoError(t, readProtectedRecord(t.Context(), metadata, "record.json", &backing))
@@ -1036,7 +1042,10 @@ func TestProtectedKernelAbortLeavesGuardedPreCopyRetry(t *testing.T) {
 			var original unix.Stat_t
 			require.NoError(t, unix.Stat(path, &original))
 			require.Zero(t, original.Size)
-			metadata := openProtectedBranchTestFD(t, filepath.Join(f.anchors[1], protectedBackingKernel, lineageTestKernelID))
+			metadata := openProtectedBranchTestFD(
+				t,
+				filepath.Join(f.anchors[1], protectedBackingKernel, lineageTestKernelID),
+			)
 			defer func() { require.NoError(t, unix.Close(metadata)) }()
 			var backing protectedBackingRecord
 			require.NoError(t, readProtectedRecord(t.Context(), metadata, "record.json", &backing))

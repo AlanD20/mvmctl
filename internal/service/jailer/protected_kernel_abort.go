@@ -71,7 +71,9 @@ func (lease *protectedBackingLease) abortKernelImport(ctx context.Context) (retu
 			return managedVMResourceValidationError("kernel copy retains unexpected abort authority")
 		}
 		if candidate.Inode == 0 && record.Backing.Inode != 0 {
-			return managedVMResourceValidationError("recorded kernel candidate is missing; absence is not abort authority")
+			return managedVMResourceValidationError(
+				"recorded kernel candidate is missing; absence is not abort authority",
+			)
 		}
 		if candidate.Inode != 0 && record.Backing.Inode == 0 {
 			if !copying || !validProtectedKernelSourceCheckpoint(record.Source) {

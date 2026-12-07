@@ -219,7 +219,10 @@ func (root *networkStoreRoot) sealRecord(
 		return networkAuthorityEffectError("inspect named network owner directory", err)
 	}
 	if owner.Dev != namedOwner.Dev || owner.Ino != namedOwner.Ino {
-		return networkAuthorityCorruptError("managed network owner directory changed during durability confirmation", nil)
+		return networkAuthorityCorruptError(
+			"managed network owner directory changed during durability confirmation",
+			nil,
+		)
 	}
 	checkFD, found, err := named.openAuthorityRecord(ctx, expected.networkID)
 	if err != nil {

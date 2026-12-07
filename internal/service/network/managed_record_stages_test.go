@@ -35,7 +35,12 @@ func TestManagedNetworkInventoriesRecoverUnpublishedRecordStages(t *testing.T) {
 			fd, err := openNetworkStoreDirectory(t.Context(), fixture.uid.deps, fixture.uid.stateFD,
 				"cancelled", true, fixture.uid.policy)
 			require.NoError(t, err)
-			cancelled := &networkStoreUID{uid: fixture.uid.uid, deps: fixture.uid.deps, policy: fixture.uid.policy, stateFD: fd}
+			cancelled := &networkStoreUID{
+				uid:     fixture.uid.uid,
+				deps:    fixture.uid.deps,
+				policy:  fixture.uid.policy,
+				stateFD: fd,
+			}
 			t.Cleanup(func() { require.NoError(t, cancelled.Release(context.Background())) })
 
 			name, fd, err := createNetworkAuthorityTemp(t.Context(), fixture.uid)

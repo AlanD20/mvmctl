@@ -256,7 +256,11 @@ func (s *Service) optimizeImage(
 		if err := local.intent.checkSource(); err != nil {
 			return nil, warnings, err
 		}
-		binding = &localImportRecovery{Intent: local.intent, Timestamp: timestamp, StandaloneSource: local.standaloneSource}
+		binding = &localImportRecovery{
+			Intent:           local.intent,
+			Timestamp:        timestamp,
+			StandaloneSource: local.standaloneSource,
+		}
 	}
 	optimized := false
 	if typedOptimization && (retained != nil || !skipOptimization || FSCanShrink[fsType] || fsType == "btrfs") {

@@ -23,7 +23,13 @@ func handleVMLaunch(ctx context.Context, endpoint controlEndpoint, caller caller
 	}
 	result, err := jailer.NewVMLifecycleServer().Launch(ctx, caller.uid, caller.gid, request.Body)
 	if err != nil {
-		return deliverOperationError(ctx, endpoint, jailer.VMLaunchAction, jailer.WithLaunchFailureReceipt(err, result), deps)
+		return deliverOperationError(
+			ctx,
+			endpoint,
+			jailer.VMLaunchAction,
+			jailer.WithLaunchFailureReceipt(err, result),
+			deps,
+		)
 	}
 	if err := result.Validate(request.Body); err != nil {
 		return deliverOperationError(ctx, endpoint, jailer.VMLaunchAction, err, deps)

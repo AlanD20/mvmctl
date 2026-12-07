@@ -61,7 +61,10 @@ func recoverManagedCancellationInventory(ctx context.Context, owner *networkStor
 	}
 	for _, name := range names {
 		if id, ok := strings.CutSuffix(name, ".json"); !ok || !networkIDPattern.MatchString(id) {
-			return networkAuthorityCorruptError("network cancellation inventory contains incomplete or unknown state", nil)
+			return networkAuthorityCorruptError(
+				"network cancellation inventory contains incomplete or unknown state",
+				nil,
+			)
 		}
 	}
 	return nil

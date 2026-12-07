@@ -155,7 +155,10 @@ func (d *Handle) GetPendingMigrations(ctx context.Context) (pending []string, in
 	defer func() {
 		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
 			pending = nil
-			inspectErr = errors.Join(inspectErr, errs.WrapMsg(errs.CodeMigrationFailed, "close migration inspection", err))
+			inspectErr = errors.Join(
+				inspectErr,
+				errs.WrapMsg(errs.CodeMigrationFailed, "close migration inspection", err),
+			)
 		}
 	}()
 	currentVersion, err := admittedMigrationVersion(ctx, tx, files)

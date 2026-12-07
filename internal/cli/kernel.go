@@ -289,8 +289,10 @@ func newKernelRemoveCmd(kernelAPI api.KernelAPI) *cobra.Command {
 	}
 
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Remove even if referenced by VMs")
-	cmd.Flags().BoolVar(&exactID, "exact-id", false, "Select one kernel by its full 64-character lowercase hexadecimal ID")
-	cmd.Flags().Uint64Var(&generation, "generation", 0, "Require the reported protected kernel generation for exact retirement")
+	cmd.Flags().
+		BoolVar(&exactID, "exact-id", false, "Select one kernel by its full 64-character lowercase hexadecimal ID")
+	cmd.Flags().
+		Uint64Var(&generation, "generation", 0, "Require the reported protected kernel generation for exact retirement")
 
 	return cmd
 }

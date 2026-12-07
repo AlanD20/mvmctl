@@ -563,7 +563,12 @@ func TestBusySessionPairAllowsUnrelatedInstanceAdmission(t *testing.T) {
 				}
 				pair, err := f.instances.LockActivePair(waitCtx, caller, tc.pairSource, tc.pairTarget)
 				if pair != nil {
-					err = errors.Join(err, pair.source.Release(ctx), pair.destination.Release(ctx), pair.roots.Release(ctx))
+					err = errors.Join(
+						err,
+						pair.source.Release(ctx),
+						pair.destination.Release(ctx),
+						pair.roots.Release(ctx),
+					)
 				}
 				waitResult <- err
 			}()

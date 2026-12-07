@@ -160,7 +160,11 @@ func TestResumeStagedImagePreservesExactIntentAndSource(t *testing.T) {
 				binary.BigEndian.PutUint64(sourceBytes[72:80], tc.qcow2Features)
 			}
 			require.NoError(t, os.WriteFile(originalPath, sourceBytes, 0600))
-			options := LocalImportOptions{Partition: 1, DisabledDetectors: []string{"label", "size"}, SkipOptimization: true}
+			options := LocalImportOptions{
+				Partition:         1,
+				DisabledDetectors: []string{"label", "size"},
+				SkipOptimization:  true,
+			}
 			original, err := PrepareLocalImport(t.Context(), spec, options)
 			require.NoError(t, err)
 

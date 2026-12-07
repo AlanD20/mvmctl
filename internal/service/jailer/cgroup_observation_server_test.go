@@ -54,7 +54,11 @@ func TestVMCgroupObserveRetainsActiveGenerationAndProcess(t *testing.T) {
 			if name == "foreign caller" {
 				caller.UID++
 			}
-			got, err := server.Observe(t.Context(), caller, VMCgroupObserveRequest{VMID: record.vmID, Requested: limits})
+			got, err := server.Observe(
+				t.Context(),
+				caller,
+				VMCgroupObserveRequest{VMID: record.vmID, Requested: limits},
+			)
 			assert.False(t, vmLocked, "observation must release its VM lock")
 			if name == "foreign caller" {
 				require.Error(t, err)
