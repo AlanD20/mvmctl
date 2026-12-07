@@ -69,7 +69,8 @@ func TestExactLabelTrafficRemovalAcknowledgesOnlyMatchingReconciledRemoval(t *te
 			if tc.otherID {
 				id = strings.Repeat("f", 64)
 			}
-			err = mutation.removeLabelTrafficPolicy(ctx, owner, id, "", "", true)
+			_, err = applySelectedPolicyRemoval(ctx, mutation, owner, PolicyRemovalRequest{PolicyID: id}, 0,
+				labelTrafficRemovalPolicies, withoutLabelTrafficPolicy)
 			if tc.otherOwner || tc.otherID || tc.otherEdit {
 				domain := errs.AsDomainError(err)
 				require.NotNil(t, domain)

@@ -158,8 +158,7 @@ func loadLogicalPolicyMutation(
 		return nil, invalidGeneration("logical firewall generation lifecycle is invalid")
 	}
 	var previous *Intent
-	if journal.PriorBoot == nil && beforeIdentity != targetIdentity &&
-		generationRecordIdentityFromCompiled(compiled) == targetIdentity {
+	if journal.PriorBoot == nil && generationRecordIdentityFromCompiled(compiled) == targetIdentity {
 		previous = &journal.Before
 	}
 	return &logicalPolicyMutation{
@@ -169,6 +168,16 @@ func loadLogicalPolicyMutation(
 }
 
 func (mutation *logicalPolicyMutation) publish(ctx context.Context, target Intent, execOwner uint32) error {
+	return mutation.publishIntent(ctx, target, execOwner, false)
+}
+
+func (mutation *logicalPolicyMutation) publishPolicyRemoval(ctx context.Context, target Intent, execOwner uint32) error {
+	return mutation.publishIntent(ctx, target, execOwner, true)
+}
+
+func (mutation *logicalPolicyMutation) publishIntent(
+	ctx context.Context, target Intent, execOwner uint32, keepRemovalPredecessor bool,
+) error {
 	if err := requireLogicalPolicyDelta(mutation.before, target); err != nil {
 		return err
 	}
@@ -186,11 +195,11 @@ func (mutation *logicalPolicyMutation) publish(ctx context.Context, target Inten
 		SchemaVersion: intentJournalSchema, BootID: mutation.binding.bootID, HostNamespace: namespace,
 		Before: mutation.before, Target: target,
 	}
-	if sameProjection {
-		// The journal replacement commits the metadata. Both sides must agree
-		// because the kernel generation cannot distinguish the revisions.
+	if sameProjection && !keepRemovalPredecessor {
 		journal.Before = target
 	}
+	// When the kernel identity is unchanged, replacing and sealing the journal
+	// commits its target. A selected removal also retains its predecessor for exact replay.
 	encodedJournal, err := encodeIntentJournal(journal)
 	if err != nil {
 		return err

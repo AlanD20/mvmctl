@@ -63,7 +63,7 @@ func (client *TrafficPolicyClient) RemoveVMTrafficPolicy(
 func exchangeTrafficPolicy[Request NetworkTrafficPolicyRequest | VMTrafficPolicyRequest |
 	VMHostTrafficPolicyRequest | NetworkHostTrafficPolicyRequest |
 	VMFloatingIPTrafficPolicyRequest | NetworkFloatingIPTrafficPolicyRequest |
-	LabelTrafficPolicyRequest | LabelTrafficPolicyRemoveRequest](
+	LabelTrafficPolicyRequest](
 	ctx context.Context, client *TrafficPolicyClient, action string, request Request, expectedID string,
 ) (TrafficPolicyMutationResult, error) {
 	result, err := exchangeTrafficPolicyFrame[TrafficPolicyMutationResult](ctx, client, action, request)

@@ -362,6 +362,10 @@ func dispatch(
 		return dispatchHandled, handleApplyExecPolicy(ctx, endpoint, caller, deps.control)
 	case jailer.VMExecPolicyRemoveAction:
 		return dispatchHandled, handleRemoveExecPolicy(ctx, endpoint, caller, deps.control)
+	case jailer.VMExecPolicySelectAction:
+		return dispatchHandled, handleSelectPolicyRemoval(
+			ctx, endpoint, caller, deps.control, request.action, firewall.SelectVMExecPolicy,
+		)
 	case jailer.VMExecPolicyListAction:
 		return dispatchHandled, handleListExecPolicies(ctx, endpoint, caller, deps.control)
 	case jailer.VMLabelInspectAction:
@@ -433,7 +437,9 @@ func dispatch(
 	case network.NetworkHostTrafficPolicyRemoveAction:
 		return dispatchHandled, handleRemoveNetworkHostTrafficPolicy(ctx, endpoint, caller, deps.control)
 	case network.LabelTrafficPolicyRemoveByIDAction:
-		return dispatchHandled, handleRemoveLabelTrafficPolicyByID(ctx, endpoint, caller, deps.control)
+		return dispatchHandled, handleSelectPolicyRemoval(
+			ctx, endpoint, caller, deps.control, request.action, firewall.SelectLabelTrafficPolicy,
+		)
 	case network.LabelTrafficPolicyListAction:
 		return dispatchHandled, handleListLabelTrafficPolicies(ctx, endpoint, caller, deps.control)
 	case network.LabelTrafficPolicyApplyAction, network.LabelTrafficPolicyRemoveAction:

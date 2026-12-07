@@ -38,6 +38,7 @@ type inventoryPolicy interface {
 	LabelTrafficPolicy | ExecPolicyIntent
 	inventoryID() string
 	inventoryOwner() uint32
+	inventoryIncarnation() string
 	validateInventoryOwner(uint32) error
 }
 
@@ -185,8 +186,9 @@ func requirePolicyInventoryRepresentable[T inventoryPolicy](ctx context.Context,
 	return privilegedwire.EncodeSuccess(ctx, io.Discard, action, page)
 }
 
-func (policy LabelTrafficPolicy) inventoryID() string    { return policy.ID }
-func (policy LabelTrafficPolicy) inventoryOwner() uint32 { return policy.OwnerUID }
+func (policy LabelTrafficPolicy) inventoryID() string          { return policy.ID }
+func (policy LabelTrafficPolicy) inventoryOwner() uint32       { return policy.OwnerUID }
+func (policy LabelTrafficPolicy) inventoryIncarnation() string { return policy.Incarnation }
 
 func (policy LabelTrafficPolicy) validateInventoryOwner(ownerUID uint32) error {
 	id, err := policy.identity()
@@ -209,8 +211,9 @@ func (policy LabelTrafficPolicy) validateInventoryOwner(ownerUID uint32) error {
 		portInterval{first: policy.Ports.First, last: policy.Ports.Last}, make(map[string]struct{}))
 }
 
-func (policy ExecPolicyIntent) inventoryID() string    { return policy.ID }
-func (policy ExecPolicyIntent) inventoryOwner() uint32 { return policy.OwnerUID }
+func (policy ExecPolicyIntent) inventoryID() string          { return policy.ID }
+func (policy ExecPolicyIntent) inventoryOwner() uint32       { return policy.OwnerUID }
+func (policy ExecPolicyIntent) inventoryIncarnation() string { return policy.Incarnation }
 
 func (policy ExecPolicyIntent) validateInventoryOwner(ownerUID uint32) error {
 	if policy.OwnerUID != ownerUID {

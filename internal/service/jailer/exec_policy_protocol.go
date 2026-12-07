@@ -13,6 +13,7 @@ const (
 	VMExecPolicyApplyAction  = "exec-policy-apply"
 	VMExecPolicyRemoveAction = "exec-policy-remove"
 	VMExecPolicyListAction   = firewall.VMExecPolicyListAction
+	VMExecPolicySelectAction = "exec-policy-remove-selected"
 )
 
 type VMExecPolicyApplyRequest struct {
@@ -100,6 +101,17 @@ func RemoveVMExecPolicy(ctx context.Context, request VMExecPolicyRemoveRequest) 
 			return nil
 		})
 	return err
+}
+
+// SelectVMExecPolicy resolves or revokes the authenticated operator's selection.
+func SelectVMExecPolicy(
+	ctx context.Context, request firewall.PolicyRemovalRequest,
+) (firewall.PolicyRemovalResult, error) {
+	if err := request.Validate(); err != nil {
+		return firewall.PolicyRemovalResult{}, err
+	}
+	return exchangeTrustedRelease(ctx, NewTrustedReleaseClient(), VMExecPolicySelectAction, request, nil, 0,
+		func(result firewall.PolicyRemovalResult) error { return result.Validate(request) })
 }
 
 type VMExecPolicyListRequest = firewall.PolicyInventoryRequest

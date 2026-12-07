@@ -116,38 +116,22 @@ func (server *TrafficPolicyServer) RemoveLabelTrafficPolicy(
 	return TrafficPolicyMutationResult{PolicyID: id}, nil
 }
 
-// LabelTrafficPolicyRemoveRequest identifies an operator-selected exact policy.
-type LabelTrafficPolicyRemoveRequest struct {
-	PolicyID string `json:"policy_id"`
-}
-
-func (request LabelTrafficPolicyRemoveRequest) Validate() error {
-	id := request.PolicyID
-	if len(id) != 64 || !vmIDPattern.MatchString(id[:32]) || !vmIDPattern.MatchString(id[32:]) {
-		return networkAuthorityValidationError("label traffic policy removal requires an exact policy ID")
-	}
-	return nil
-}
-
-func (client *TrafficPolicyClient) RemoveLabelTrafficPolicyByID(
-	ctx context.Context, request LabelTrafficPolicyRemoveRequest,
-) (TrafficPolicyMutationResult, error) {
+func (client *TrafficPolicyClient) SelectLabelTrafficPolicy(
+	ctx context.Context, request firewall.PolicyRemovalRequest,
+) (firewall.PolicyRemovalResult, error) {
 	if err := request.Validate(); err != nil {
-		return TrafficPolicyMutationResult{}, err
+		return firewall.PolicyRemovalResult{}, err
 	}
-	return exchangeTrafficPolicy(ctx, client, LabelTrafficPolicyRemoveByIDAction, request, request.PolicyID)
-}
-
-func (server *TrafficPolicyServer) RemoveLabelTrafficPolicyByID(
-	ctx context.Context, ownerUID uint32, request LabelTrafficPolicyRemoveRequest,
-) (TrafficPolicyMutationResult, error) {
-	if err := request.Validate(); err != nil {
-		return TrafficPolicyMutationResult{}, err
+	result, err := exchangeTrafficPolicyFrame[firewall.PolicyRemovalResult](
+		ctx, client, LabelTrafficPolicyRemoveByIDAction, request,
+	)
+	if err != nil {
+		return firewall.PolicyRemovalResult{}, err
 	}
-	if err := firewall.RemoveLabelTrafficPolicyByID(ctx, ownerUID, request.PolicyID); err != nil {
-		return TrafficPolicyMutationResult{}, err
+	if err := result.Validate(request); err != nil {
+		return firewall.PolicyRemovalResult{}, trafficPolicyResponseError(true, err)
 	}
-	return TrafficPolicyMutationResult{PolicyID: request.PolicyID}, nil
+	return result, nil
 }
 
 type LabelTrafficPolicyListRequest = firewall.PolicyInventoryRequest
