@@ -380,13 +380,18 @@ func (report *cachePruneReport) collectFailure(resource string, outcome results.
 		failure.Code, failure.Class, failure.Message = de.Code, de.Class, de.Message
 		failure.Op, failure.Entity, failure.Details = de.Op, de.Entity, de.Details
 	}
-	switch {
-	case outcome.Name != "":
-		report.FailedIDs = append(report.FailedIDs, outcome.Name)
-	case outcome.ID != "":
-		report.FailedIDs = append(report.FailedIDs, outcome.ID)
-	case failure.Entity != "":
-		report.FailedIDs = append(report.FailedIDs, failure.Entity)
+	target := outcome.Name
+	if target == "" {
+		target = outcome.ID
+	}
+	if target != "" && outcome.Effect == results.MutationAcknowledged {
+		report.PrunedIDs = append(report.PrunedIDs, target)
+	}
+	if target == "" {
+		target = failure.Entity
+	}
+	if target != "" {
+		report.FailedIDs = append(report.FailedIDs, target)
 	}
 	report.failures = append(report.failures, failure)
 }

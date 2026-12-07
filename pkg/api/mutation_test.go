@@ -102,7 +102,7 @@ func TestPruneVMTargetsRetainsEachFailureAndContinues(t *testing.T) {
 		t.Errorf("cache failure details mismatch (-want +got):\n%s", diff)
 	}
 	wantPruned := model.PruneAllResult{
-		PrunedIDs: []string{"vm-c"}, FailedIDs: []string{"vm-a", "vm-b"}, EffectAcknowledged: true,
+		PrunedIDs: []string{"vm-c", "vm-b"}, FailedIDs: []string{"vm-a", "vm-b"}, EffectAcknowledged: true,
 	}
 	if diff := cmp.Diff(wantPruned, *pruned); diff != "" {
 		t.Errorf("cache prune response mismatch (-want +got):\n%s", diff)
