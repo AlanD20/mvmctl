@@ -179,11 +179,11 @@ func TestProtectedBranchInterruptedSnapshotCaptureRetainsRecoveryOutcome(t *test
 				assert.Equal(t, errs.CodeSnapshotCreateFailed, outcome.Code)
 				want := map[string]any{"publication_state": publication, "snapshot_id": id,
 					"source_vm_id": testVMID, "snapshot_stage": stage, "vm_state": "unknown",
-					"snapshot_published": stage == "published"}
+					"snapshot_published": stage == "published", "resume_outcome": "unattempted"}
 				if diff := cmp.Diff(want, outcome.Details); diff != "" {
 					t.Errorf("interrupted capture recovery details (-want +got):\n%s", diff)
 				}
-				assert.Contains(t, outcome.Message, "no automatic resume was attempted")
+				assert.Contains(t, outcome.Message, "resume outcome is unattempted")
 				assert.Contains(t, outcome.Err.Error(), "inspect or remove it before creating a new capture")
 			}
 			if diff := cmp.Diff(before, protectedCacheTestTree(t, f.root)); diff != "" {

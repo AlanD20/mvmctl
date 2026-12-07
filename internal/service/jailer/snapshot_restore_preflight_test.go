@@ -44,6 +44,7 @@ func TestSnapshotRestorePreflightContention(t *testing.T) {
 					require.NoError(t, entry.Release(context.Background()))
 				})
 				source := testManagedLaunchDeviceAuthority()
+				source.CgroupLimits = testManagedVMCgroupLimits()
 				makeNetworklessLaunchDeviceAuthority(&source)
 				source.VMID, source.Rootfs.logicalID = f.prepared.targetVMID, f.prepared.targetVMID
 				source.KernelID = f.prepared.metadata.Source.KernelID
@@ -139,7 +140,7 @@ func TestSnapshotRestorePreflightContention(t *testing.T) {
 				} else {
 					require.NoError(t, result.err)
 					want := model.SnapshotCaptureResult{SnapshotID: id, SourceVMID: source.VMID,
-						Mode: "disks", VCPUCount: 1, MemSizeMiB: 256, RootfsBytes: managedVMRootfsMinBytes,
+						Mode: "disks", VCPUCount: 1, MemSizeMiB: 256, RootfsBytes: managedVMRootfsMinBytes, CgroupLimits: source.CgroupLimits,
 						NetworkPlacement: model.VMNetworkPlacementNetworkless,
 						ReleaseVersion:   infra.QualifiedVMLaunchFirecrackerVersion, ReleaseArchitecture: "x86_64",
 						FirecrackerSHA256: source.FirecrackerSHA256, JailerSHA256: source.JailerSHA256,
