@@ -16,6 +16,12 @@ import (
 	"mvmctl/internal/lib/guestcontrolwire"
 )
 
+// Only a successful rename or unlink followed by failed directory sync creates an unsealed receipt.
+type guestControlAliasPublication struct {
+	record  guestControlAliasReceipt
+	removed bool
+}
+
 type guestControlAliases struct {
 	mu        sync.Mutex
 	kernel    guestControlAliasKernel
@@ -24,6 +30,7 @@ type guestControlAliases struct {
 	active    string
 	announced map[string]guestControlAliasAnnouncement
 	records   map[string]guestControlAliasReceipt
+	unsealed  map[string]guestControlAliasPublication
 	timers    map[string]*time.Timer
 	closed    bool
 }
@@ -38,7 +45,8 @@ func newGuestControlAliases(
 	return &guestControlAliases{kernel: kernel, store: store, bootID: strings.TrimSpace(string(boot)),
 		announced: make(
 			map[string]guestControlAliasAnnouncement,
-		), records: make(map[string]guestControlAliasReceipt), timers: make(map[string]*time.Timer)}, nil
+		), records: make(map[string]guestControlAliasReceipt),
+		unsealed: make(map[string]guestControlAliasPublication), timers: make(map[string]*time.Timer)}, nil
 }
 func guestControlAliasNow() (uint64, error) {
 	var clock unix.Timespec
@@ -56,9 +64,16 @@ func (aliases *guestControlAliases) beginSession(ctx context.Context) (string, e
 	if aliases.closed {
 		return "", errors.New("guest alias manager is closed")
 	}
+	for resource, pending := range aliases.unsealed {
+		if _, known := aliases.records[resource]; !known && pending.record.Lifetime == guestcontrolwire.Finite {
+			if err := aliases.sealPublication(ctx, resource); err != nil {
+				return "", err
+			}
+		}
+	}
 	for _, record := range aliases.records {
 		if record.Lifetime == guestcontrolwire.Finite {
-			if err := aliases.cleanup(ctx, record); err != nil {
+			if err := aliases.cleanup(ctx, record.Resource); err != nil {
 				return "", err
 			}
 		}
@@ -77,6 +92,11 @@ func (aliases *guestControlAliases) recover(ctx context.Context) error {
 	return aliases.recoverLocked(ctx)
 }
 func (aliases *guestControlAliases) recoverLocked(ctx context.Context) error {
+	for resource := range aliases.unsealed {
+		if err := aliases.sealPublication(ctx, resource); err != nil {
+			return err
+		}
+	}
 	records, err := aliases.store.list(ctx)
 	if err != nil {
 		return err
@@ -92,7 +112,7 @@ func (aliases *guestControlAliases) recoverLocked(ctx context.Context) error {
 		aliases.records[record.Resource] = record
 	}
 	for _, record := range records {
-		if err := aliases.cleanup(ctx, record); err != nil {
+		if err := aliases.cleanup(ctx, record.Resource); err != nil {
 			return err
 		}
 	}
@@ -109,9 +129,15 @@ func (aliases *guestControlAliases) sessionLost(session string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), guestControlAliasIOTimeout)
 	defer cancel()
+	for resource, pending := range aliases.unsealed {
+		if _, known := aliases.records[resource]; !known && pending.record.Session == session &&
+			pending.record.Lifetime == guestcontrolwire.Finite {
+			_ = aliases.sealPublication(ctx, resource)
+		}
+	}
 	for _, record := range aliases.records {
 		if record.Session == session && record.Lifetime == guestcontrolwire.Finite {
-			_ = aliases.cleanup(ctx, record)
+			_ = aliases.cleanup(ctx, record.Resource)
 		}
 	}
 }
@@ -129,8 +155,13 @@ func (aliases *guestControlAliases) close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), guestControlAliasIOTimeout)
 	defer cancel()
 	var result error
+	for resource := range aliases.unsealed {
+		if _, known := aliases.records[resource]; !known {
+			result = errors.Join(result, aliases.sealPublication(ctx, resource))
+		}
+	}
 	for _, record := range aliases.records {
-		result = errors.Join(result, aliases.cleanup(ctx, record))
+		result = errors.Join(result, aliases.cleanup(ctx, record.Resource))
 	}
 	return result
 }
@@ -149,33 +180,37 @@ func (aliases *guestControlAliases) reconcile(
 	if err := response.ValidateFor(request); err != nil {
 		return err
 	}
-	current, owned := aliases.records[request.Input.ResourceID]
+	resource := request.Input.ResourceID
+	if response.Result != nil && response.Result.Generation < aliases.knownGeneration(resource) {
+		return errors.New("guest alias result generation regressed")
+	}
+	if err := aliases.sealPublication(ctx, resource); err != nil {
+		return err
+	}
+	current, owned := aliases.records[resource]
 	if owned && current.Session != session && current.Lifetime != guestcontrolwire.Persistent {
 		return errors.New("guest alias retains another session receipt")
 	}
 	if response.Failure != nil {
 		if response.Failure.Code == guestcontrolwire.FailureOutcomeUnknown && owned {
-			return aliases.cleanup(ctx, current)
+			return aliases.cleanup(ctx, current.Resource)
 		}
 		return nil
 	}
 	result := response.Result
-	if owned && result.Generation < current.Generation {
-		return errors.New("guest alias result generation regressed")
-	}
 	now, err := guestControlAliasNow()
 	if err != nil {
 		return err
 	}
 	if result.Ownership != guestcontrolwire.OwnedBySelf || request.Operation == guestcontrolwire.Release {
 		if owned {
-			return aliases.cleanup(ctx, current)
+			return aliases.cleanup(ctx, current.Resource)
 		}
 		return nil
 	}
 	if request.Operation == guestcontrolwire.Inspect {
 		if owned && current.Lifetime == guestcontrolwire.Finite && now >= current.Deadline {
-			return aliases.cleanup(ctx, current)
+			return aliases.cleanup(ctx, current.Resource)
 		}
 		return nil
 	}
@@ -192,7 +227,7 @@ func (aliases *guestControlAliases) reconcile(
 		return err
 	}
 	if owned && (current.Generation != result.Generation || current.Address.IP != address) {
-		if err := aliases.cleanup(ctx, current); err != nil {
+		if err := aliases.cleanup(ctx, current.Resource); err != nil {
 			return err
 		}
 		owned = false
@@ -206,36 +241,20 @@ func (aliases *guestControlAliases) reconcile(
 		if err != nil {
 			return err
 		}
-		if actual == nil {
-			if err := aliases.cleanup(ctx, current); err != nil {
-				return err
-			}
-			owned = false
-		} else {
-			next := current
-			next.Installed = true
-			next.Address = *actual
-			next.Address.Flags = stableGuestControlAliasFlags(actual.Flags)
-			next.Deadline = deadline
-			next.Revision++
-			if next.Revision == 0 {
-				return errors.New("guest alias revision exhausted")
-			}
-			if err := aliases.store.put(ctx, next, &current); err != nil {
-				return err
-			}
-			aliases.records[next.Resource] = next
-			now, err = guestControlAliasNow()
+		if !current.Installed && now < current.Deadline && actual == nil {
+			actual, err = aliases.addPendingAlias(ctx, snapshot, current)
 			if err != nil {
 				return err
 			}
-			if now >= next.Deadline {
-				return aliases.expiredResponse(ctx, next, true)
-			}
-			aliases.schedule(next, now)
-			return aliases.announceOwnedAlias(ctx, next)
+		}
+		if actual != nil {
+			return aliases.finishFiniteAlias(ctx, current, *actual, deadline)
+		}
+		if err := aliases.cleanup(ctx, current.Resource); err != nil {
+			return err
 		}
 	}
+
 	snapshot, err := aliases.kernel.snapshot(ctx)
 	if err != nil {
 		return err
@@ -273,10 +292,9 @@ func (aliases *guestControlAliases) reconcile(
 		Primary:    primary,
 		Address:    desired,
 	}
-	if err := aliases.store.put(ctx, record, nil); err != nil {
+	if err := aliases.publish(ctx, record, nil); err != nil {
 		return err
 	}
-	aliases.records[record.Resource] = record
 	now, err = guestControlAliasNow()
 	if err != nil {
 		return err
@@ -285,30 +303,61 @@ func (aliases *guestControlAliases) reconcile(
 		return aliases.expiredResponse(ctx, record, true)
 	}
 	aliases.schedule(record, now)
-	if err := aliases.kernel.add(ctx, desired); err != nil {
-		return err
-	}
 	snapshot, err = aliases.kernel.snapshot(ctx)
 	if err != nil {
 		return err
 	}
-	actual, err := ownedGuestControlAlias(snapshot, record)
+	actual, err := aliases.addPendingAlias(ctx, snapshot, record)
 	if err != nil {
 		return err
 	}
-	if actual == nil {
-		return errors.New("guest alias absent after add")
+	return aliases.finishFiniteAlias(ctx, record, *actual, deadline)
+}
+
+func (aliases *guestControlAliases) addPendingAlias(
+	ctx context.Context, snapshot guestControlAliasSnapshot, record guestControlAliasReceipt,
+) (*guestControlAliasAddress, error) {
+	link, primary, err := selectGuestControlAliasNIC(snapshot, record.Address.IP)
+	if err != nil {
+		return nil, err
 	}
-	next := record
-	next.Installed = true
-	next.Address = *actual
-	next.Address.Flags = stableGuestControlAliasFlags(actual.Flags)
-	next.Revision++
-	if err := aliases.store.put(ctx, next, &record); err != nil {
+	if record.Installed || record.BootID != aliases.bootID || record.Session != aliases.active ||
+		link.Index != record.Link.Index || link.Name != record.Link.Name || link.MAC != record.Link.MAC ||
+		primary != record.Primary {
+		return nil, errors.New("guest alias installation intent no longer matches the current NIC")
+	}
+	for _, address := range snapshot.Addresses {
+		if address.Label == record.Address.Label {
+			return nil, errors.New("guest alias discriminator is already configured")
+		}
+	}
+	if err := aliases.admitAnnouncementLifetime(ctx, record); err != nil {
+		return nil, err
+	}
+	if err := aliases.kernel.add(ctx, record.Address); err != nil {
+		return nil, err
+	}
+	snapshot, err = aliases.kernel.snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	actual, err := ownedGuestControlAlias(snapshot, record)
+	if err == nil && actual == nil {
+		return nil, errors.New("guest alias absent after add")
+	}
+	return actual, err
+}
+
+func (aliases *guestControlAliases) finishFiniteAlias(
+	ctx context.Context, current guestControlAliasReceipt, actual guestControlAliasAddress, deadline uint64,
+) error {
+	next := current
+	next.Deadline = deadline
+	next, err := aliases.publishInstalledAlias(ctx, current, next, actual)
+	if err != nil {
 		return err
 	}
-	aliases.records[next.Resource] = next
-	now, err = guestControlAliasNow()
+	now, err := guestControlAliasNow()
 	if err != nil {
 		return err
 	}
@@ -318,11 +367,25 @@ func (aliases *guestControlAliases) reconcile(
 	aliases.schedule(next, now)
 	return aliases.announceOwnedAlias(ctx, next)
 }
+
+func (aliases *guestControlAliases) publishInstalledAlias(
+	ctx context.Context, current, next guestControlAliasReceipt, actual guestControlAliasAddress,
+) (guestControlAliasReceipt, error) {
+	next.Installed = true
+	next.Address = actual
+	next.Address.Flags = stableGuestControlAliasFlags(actual.Flags)
+	next.Revision++
+	if next.Revision == 0 {
+		return guestControlAliasReceipt{}, errors.New("guest alias revision exhausted")
+	}
+	return next, aliases.publish(ctx, next, &current)
+}
+
 func (aliases *guestControlAliases) expiredResponse(
 	ctx context.Context, current guestControlAliasReceipt, owned bool,
 ) error {
 	if owned {
-		if err := aliases.cleanup(ctx, current); err != nil {
+		if err := aliases.cleanup(ctx, current.Resource); err != nil {
 			return err
 		}
 	}
@@ -332,7 +395,10 @@ func (aliases *guestControlAliases) schedule(record guestControlAliasReceipt, no
 	if timer := aliases.timers[record.Resource]; timer != nil {
 		timer.Stop()
 	}
-	remaining := time.Duration(record.Deadline - now)
+	var remaining time.Duration
+	if now < record.Deadline {
+		remaining = time.Duration(record.Deadline - now)
+	}
 	aliases.timers[record.Resource] = time.AfterFunc(remaining, func() { aliases.expire(record) })
 }
 func (aliases *guestControlAliases) expire(record guestControlAliasReceipt) {
@@ -353,10 +419,17 @@ func (aliases *guestControlAliases) expire(record guestControlAliasReceipt) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), guestControlAliasIOTimeout)
 	defer cancel()
-	_ = aliases.cleanup(ctx, current)
+	_ = aliases.cleanup(ctx, current.Resource)
 }
 
-func (aliases *guestControlAliases) cleanup(ctx context.Context, record guestControlAliasReceipt) error {
+func (aliases *guestControlAliases) cleanup(ctx context.Context, resource string) error {
+	if err := aliases.sealPublication(ctx, resource); err != nil {
+		return err
+	}
+	record, found := aliases.records[resource]
+	if !found {
+		return nil
+	}
 	snapshot, err := aliases.kernel.snapshot(ctx)
 	if err != nil {
 		return err
@@ -384,17 +457,85 @@ func (aliases *guestControlAliases) cleanup(ctx context.Context, record guestCon
 			return errors.New("guest alias retained after removal")
 		}
 	}
-	if err := aliases.store.remove(ctx, record); err != nil {
+	removed, err := aliases.store.remove(ctx, record)
+	if err != nil {
+		if removed {
+			aliases.unsealed[record.Resource] = guestControlAliasPublication{record: record, removed: true}
+		}
 		return err
 	}
-	if timer := aliases.timers[record.Resource]; timer != nil {
-		timer.Stop()
-		delete(aliases.timers, record.Resource)
-	}
-	delete(aliases.announced, record.Resource)
-	delete(aliases.records, record.Resource)
+	aliases.forget(record.Resource)
 	return nil
 }
+
+func (aliases *guestControlAliases) forget(resource string) {
+	if timer := aliases.timers[resource]; timer != nil {
+		timer.Stop()
+		delete(aliases.timers, resource)
+	}
+	delete(aliases.announced, resource)
+	delete(aliases.records, resource)
+}
+func (aliases *guestControlAliases) knownGeneration(resource string) uint64 {
+	if pending, found := aliases.unsealed[resource]; found {
+		return pending.record.Generation
+	}
+	return aliases.records[resource].Generation
+}
+
+func (aliases *guestControlAliases) publish(
+	ctx context.Context, next guestControlAliasReceipt, previous *guestControlAliasReceipt,
+) error {
+	published, err := aliases.store.put(ctx, next, previous)
+	if err != nil {
+		if published {
+			aliases.unsealed[next.Resource] = guestControlAliasPublication{record: next}
+		}
+		return err
+	}
+	aliases.records[next.Resource] = next
+	return nil
+}
+
+func (aliases *guestControlAliases) sealPublication(ctx context.Context, resource string) error {
+	pending, found := aliases.unsealed[resource]
+	if !found {
+		return nil
+	}
+	record := pending.record
+	if pending.removed {
+		if err := aliases.store.seal(ctx, resource, nil); err != nil {
+			return err
+		}
+		snapshot, err := aliases.kernel.snapshot(ctx)
+		if err != nil {
+			return err
+		}
+		actual, err := ownedGuestControlAlias(snapshot, record)
+		if err != nil {
+			return err
+		}
+		if actual != nil {
+			return errors.New("guest alias reappeared during receipt removal")
+		}
+		aliases.forget(resource)
+	} else {
+		if err := aliases.store.seal(ctx, resource, &record); err != nil {
+			return err
+		}
+		if record.Lifetime == guestcontrolwire.Finite {
+			now, err := guestControlAliasNow()
+			if err != nil {
+				return err
+			}
+			aliases.schedule(record, now)
+		}
+		aliases.records[resource] = record
+	}
+	delete(aliases.unsealed, resource)
+	return nil
+}
+
 func stableGuestControlAliasFlags(flags uint32) uint32 {
 	return flags &^ uint32(unix.IFA_F_DEPRECATED|unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED|unix.IFA_F_OPTIMISTIC)
 }
