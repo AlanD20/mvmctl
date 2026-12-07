@@ -294,7 +294,8 @@ def rc030_packet(evidence, orchestrator, monkeypatch, tmp_path):
 
     monkeypatch.setattr(orchestrator, "_sha256_runner_input", digest)
     monkeypatch.setattr(orchestrator.subprocess, "check_output", git)
-    assert orchestrator.run_host_reboot_phase("pre", task, None)["phase_complete"]
+    pre = orchestrator.run_host_reboot_phase("pre", task, None, state["namespace_path"])
+    assert pre["phase_complete"], pre
     assert orchestrator.run_host_reboot_phase("post", task, envelope)["passed"]
     reboot_seal = hashlib.sha256((task / "post.terminal.json").read_bytes()).hexdigest()
     monkeypatch.setattr(evidence, "RC030_REBOOT_TERMINAL", reboot_seal)
@@ -977,7 +978,8 @@ def test_finalization_joins_current_matrix_and_unchanged_outer_reboot_reader(
     task, envelope, calls, phases, state = _host_reboot_fixture(
         orchestrator, monkeypatch, tmp_path
     )
-    assert orchestrator.run_host_reboot_phase("pre", task, None)["phase_complete"]
+    pre = orchestrator.run_host_reboot_phase("pre", task, None, state["namespace_path"])
+    assert pre["phase_complete"], pre
     assert orchestrator.run_host_reboot_phase("post", task, envelope)["passed"]
     source = dict(
         revision="f" * 40,
