@@ -106,23 +106,44 @@ func inventoryProtectedVMBackings(
 	ownerUID uint32,
 	vmID string,
 	executionUID uint32,
+) ([]protectedInventoryEntry, error) {
+	return inventoryProtectedVMBackingsMode(ctx, policy, ownerUID, vmID, executionUID, false)
+}
+
+// Only the unregistered lifecycle path can admit an absent inventory family. Its retained
+// global index proves no instance was published, and launch prepares the family before effects.
+func inventoryProtectedVMBackingsMode(
+	ctx context.Context,
+	policy instanceAuthorityPolicy,
+	ownerUID uint32,
+	vmID string,
+	executionUID uint32,
+	allowMissingFamilies bool,
 ) (_ []protectedInventoryEntry, returnErr error) {
 	if !isCanonicalManagedResourceID(vmID, 32) {
 		return nil, managedVMResourceValidationError("protected inventory VM identity is invalid")
 	}
 	owner, retained, err := openProtectedInventoryOwner(ctx, policy, ownerUID, false)
+	if allowMissingFamilies && errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, closeProtectedFDs(retained)) }()
 	logical, err := openProtectedDirectory(ctx, owner, "logical", false, true)
+	if allowMissingFamilies && errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	retained = append(retained, logical)
 	var entries []protectedInventoryEntry
 	for _, kind := range protectedInventoryKinds() {
-		found, err := inventoryProtectedVMKind(ctx, owner, logical, ownerUID, kind, vmID, executionUID)
+		found, err := inventoryProtectedVMKind(
+			ctx, owner, logical, ownerUID, kind, vmID, executionUID, allowMissingFamilies,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -143,8 +164,12 @@ func inventoryProtectedVMKind(
 	ownerUID uint32,
 	kind, vmID string,
 	executionUID uint32,
+	allowMissingFamilies bool,
 ) (_ []protectedInventoryEntry, returnErr error) {
 	fd, err := openProtectedDirectory(ctx, logical, kind, false, true)
+	if allowMissingFamilies && errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

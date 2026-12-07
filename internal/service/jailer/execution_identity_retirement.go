@@ -57,21 +57,35 @@ func (lease *vmAuthorityLease) retireExecutionIdentity(
 		*record.GID != retirement.identity.gid {
 		return instanceStateError(retirement.vmID, "execution retirement proof does not match its reservation")
 	}
+	if err := retireExecutionIdentityRecord(ctx, store, state.accounts, record, retirement.identity); err != nil {
+		return err
+	}
+	retirement.consumed = true
+	return nil
+}
+
+// CALLER MUST HOLD: the VM and allocator locks and a proof that VM resources are absent.
+func retireExecutionIdentityRecord(
+	ctx context.Context,
+	store *executionIdentityStore,
+	accounts executionIdentityAccountDeps,
+	record executionIdentityRecord,
+	identity vmExecutionIdentity,
+) error {
 	if record.Phase == executionIdentityRetired {
-		retirement.consumed = true
 		return nil
 	}
 	if record.Phase != executionIdentityReady && record.Phase != executionIdentityRetiring {
 		return instanceStateError(
-			retirement.vmID,
+			record.VMID,
 			"execution allocation outcome is ambiguous; refusing account removal",
 		)
 	}
-	if err := state.accounts.requireProcessAbsence(ctx, retirement.identity); err != nil {
+	if err := accounts.requireProcessAbsence(ctx, identity); err != nil {
 		return err
 	}
 	if record.Phase == executionIdentityReady {
-		if err := state.accounts.requireRecord(ctx, record); err != nil {
+		if err := accounts.requireRecord(ctx, record); err != nil {
 			return err
 		}
 		record.Phase = executionIdentityRetiring
@@ -79,15 +93,11 @@ func (lease *vmAuthorityLease) retireExecutionIdentity(
 			return err
 		}
 	}
-	if err := state.accounts.remove(ctx, record); err != nil {
+	if err := accounts.remove(ctx, record); err != nil {
 		return err
 	}
 	record.Phase = executionIdentityRetired
-	if err := store.write(ctx, record, true); err != nil {
-		return err
-	}
-	retirement.consumed = true
-	return nil
+	return store.write(ctx, record, true)
 }
 
 func removeExecutionIdentityAccount(ctx context.Context, record executionIdentityRecord) error {

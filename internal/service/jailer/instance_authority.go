@@ -129,6 +129,7 @@ type releaseSlotLease struct {
 }
 
 type lockedInstance struct {
+	indexLock   *authorityLock // retained only when an exact removal has no published instance
 	roots       *instanceAuthorityRoots
 	directories *instanceUIDDirectories
 	vmLock      *vmAuthorityLease
@@ -843,17 +844,17 @@ func (authority *instanceAuthority) lockOwnedInstance(
 	caller instanceCaller,
 	vmID string,
 ) (_ *lockedInstance, returnErr error) {
-	return authority.lockOwnedInstanceMode(ctx, caller, vmID, true)
+	return authority.lockOwnedInstanceMode(ctx, caller, vmID, true, missingInstanceError(vmID))
 }
 
 func (authority *instanceAuthority) lockObservedInstance(
 	ctx context.Context, caller instanceCaller, vmID string,
 ) (*lockedInstance, error) {
-	return authority.lockOwnedInstanceMode(ctx, caller, vmID, false)
+	return authority.lockOwnedInstanceMode(ctx, caller, vmID, false, missingInstanceError(vmID))
 }
 
 func (authority *instanceAuthority) lockOwnedInstanceMode(
-	ctx context.Context, caller instanceCaller, vmID string, create bool,
+	ctx context.Context, caller instanceCaller, vmID string, create bool, missingErr error,
 ) (_ *lockedInstance, returnErr error) {
 	if err := validateInstanceCaller(caller); err != nil {
 		return nil, err
@@ -882,18 +883,22 @@ func (authority *instanceAuthority) lockOwnedInstanceMode(
 			roots,
 		)
 	}()
-	candidate := &instanceAdmission{vmID: vmID, missingErr: missingInstanceError(vmID)}
+	candidate := &instanceAdmission{vmID: vmID, missingErr: missingErr}
 	indexLock, err = roots.lockInstanceAdmissions(ctx, caller, candidate)
 	if err != nil {
 		return nil, err
 	}
 	directories, vmLock = candidate.directories, candidate.vmLock
-	if err := indexLock.Release(ctx); err != nil {
+	if candidate.found {
+		if err := indexLock.Release(ctx); err != nil {
+			indexLock = nil
+			return nil, err
+		}
 		indexLock = nil
-		return nil, err
 	}
-	indexLock = nil
-	locked := &lockedInstance{roots: roots, directories: directories, vmLock: vmLock, record: candidate.record}
+	locked := &lockedInstance{
+		indexLock: indexLock, roots: roots, directories: directories, vmLock: vmLock, record: candidate.record,
+	}
 	roots = nil
 	directories = nil
 	vmLock = nil
@@ -1359,7 +1364,8 @@ func (locked *lockedInstance) Release(ctx context.Context) error {
 	if locked == nil {
 		return nil
 	}
-	err := releaseInstanceOperationResources(ctx, nil, locked.vmLock, nil, nil, locked.directories, locked.roots)
+	err := releaseInstanceOperationResources(ctx, nil, locked.vmLock, locked.indexLock, nil, locked.directories, locked.roots)
+	locked.indexLock = nil
 	locked.vmLock = nil
 	locked.directories = nil
 	locked.roots = nil

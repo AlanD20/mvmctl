@@ -459,7 +459,11 @@ func (server *VMLifecycleServer) Remove(
 		return VMCleanupResult{}, instanceStateError(request.VMID, "VM removal context is required")
 	}
 	caller := instanceCaller{uid: ownerUID, gid: ownerGID}
-	locked, err := server.instances.lockOwnedInstance(ctx, caller, request.VMID)
+	var missingErr error
+	if request.Launch != nil {
+		missingErr = missingInstanceError(request.VMID)
+	}
+	locked, err := server.instances.lockOwnedInstanceMode(ctx, caller, request.VMID, true, missingErr)
 	if err != nil {
 		return VMCleanupResult{}, err
 	}
@@ -474,6 +478,13 @@ func (server *VMLifecycleServer) Remove(
 		}
 		returnErr = appendInstanceOperationError(returnErr, "release final VM authority", closeErr)
 	}()
+	if locked.indexLock != nil {
+		readDeps := managedVMCgroupReadDepsFrom(server.instances.cgroupDeps)
+		if err := locked.retireUnregisteredVMExecution(ctx, caller, request.VMID, readDeps); err != nil {
+			return VMCleanupResult{}, err
+		}
+		return VMCleanupResult{VMID: request.VMID, Cleaned: true}, nil
+	}
 	if request.Launch != nil {
 		if err := requireLaunchReceipt(locked.record, *request.Launch); err != nil {
 			return VMCleanupResult{}, err
