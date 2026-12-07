@@ -101,7 +101,10 @@ func (tx *managedNetworkTransaction) finishFloatingIPCreation(
 	ctx context.Context, store *floatingIPStore, record floatingIPRecord,
 ) (FloatingIPResult, error) {
 	if record.Phase != floatingIPUnassociated && record.Phase != floatingIPOwned {
-		return FloatingIPResult{}, networkAuthorityCorruptError("floating-IP creation retry requires root recovery", nil)
+		return FloatingIPResult{}, networkAuthorityCorruptError(
+			"floating-IP creation retry requires root recovery",
+			nil,
+		)
 	}
 	if err := store.seal(ctx, record); err != nil {
 		return FloatingIPResult{}, err

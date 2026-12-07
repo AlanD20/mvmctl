@@ -175,7 +175,11 @@ func (store *floatingIPStore) verifySealedRecord(
 	}
 	cleanup := context.WithoutCancel(ctx)
 	defer func() {
-		returnErr = appendNetworkAuthorityError(returnErr, "close named floating-IP owner", namedParent.Release(cleanup))
+		returnErr = appendNetworkAuthorityError(
+			returnErr,
+			"close named floating-IP owner",
+			namedParent.Release(cleanup),
+		)
 	}()
 	if err := verifyFloatingIPDirectoryIdentity(ctx, parent, namedParent); err != nil {
 		return err
@@ -206,7 +210,10 @@ func verifyFloatingIPDirectoryIdentity(ctx context.Context, pinned, named *netwo
 		return networkAuthorityEffectError("inspect named floating-IP authority directory", err)
 	}
 	if before.Dev != after.Dev || before.Ino != after.Ino {
-		return networkAuthorityCorruptError("floating-IP authority directory changed during durability confirmation", nil)
+		return networkAuthorityCorruptError(
+			"floating-IP authority directory changed during durability confirmation",
+			nil,
+		)
 	}
 	return nil
 }
