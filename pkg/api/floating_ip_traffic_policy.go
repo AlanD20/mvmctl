@@ -51,6 +51,11 @@ func (op *Operation) VMToFloatingIPTrafficPolicyCreate(
 		UpdatedAt:               timestamp,
 	}
 	intent.ID = crypto.VMToFloatingIPTrafficPolicyDigest(*intent)
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	receipt, err := op.trafficPolicyClient.ApplyVMFloatingIPTrafficPolicy(ctx, vmFloatingIPTrafficPolicyRequest(intent))
 	if err != nil {
 		return nil, err
@@ -117,6 +122,11 @@ func (op *Operation) VMToFloatingIPTrafficPolicyRemove(
 				errs.WithEntity(intent.ID),
 			)
 		}
+		unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+		if err != nil {
+			return results.MutationUnattempted, err
+		}
+		defer unlock()
 		if _, err := op.trafficPolicyClient.RemoveVMFloatingIPTrafficPolicy(ctx, request); err != nil {
 			return remoteMutationFailure(err), err
 		}
@@ -199,6 +209,11 @@ func (op *Operation) NetworkToFloatingIPTrafficPolicyCreate(
 		UpdatedAt:               timestamp,
 	}
 	intent.ID = crypto.NetworkToFloatingIPTrafficPolicyDigest(*intent)
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	receipt, err := op.trafficPolicyClient.ApplyNetworkFloatingIPTrafficPolicy(
 		ctx,
 		networkFloatingIPTrafficPolicyRequest(intent),
@@ -268,6 +283,11 @@ func (op *Operation) NetworkToFloatingIPTrafficPolicyRemove(
 				errs.WithEntity(intent.ID),
 			)
 		}
+		unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+		if err != nil {
+			return results.MutationUnattempted, err
+		}
+		defer unlock()
 		if _, err := op.trafficPolicyClient.RemoveNetworkFloatingIPTrafficPolicy(ctx, request); err != nil {
 			return remoteMutationFailure(err), err
 		}

@@ -110,6 +110,11 @@ func (op *Operation) NetworkToVMTrafficPolicyEnsure(
 	}
 	request := networkTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyNetworkTrafficPolicy(ctx, request)
 	if err != nil {
 		return nil, err
@@ -142,6 +147,11 @@ func (op *Operation) NetworkToVMTrafficPolicyRemoveOwned(
 	}
 	request := networkTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := op.trafficPolicyClient.RemoveNetworkTrafficPolicy(ctx, request); err != nil {
 		return err
 	}
@@ -205,6 +215,11 @@ func (op *Operation) VMToVMTrafficPolicyEnsure(
 	}
 	request := vmTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyVMTrafficPolicy(ctx, request)
 	if err != nil {
 		return nil, err
@@ -237,6 +252,11 @@ func (op *Operation) VMToVMTrafficPolicyRemoveOwned(
 	}
 	request := vmTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := op.trafficPolicyClient.RemoveVMTrafficPolicy(ctx, request); err != nil {
 		return err
 	}

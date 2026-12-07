@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -110,7 +111,10 @@ func TestNetworkHostTrafficPolicyRemoveKeepsReplacementAndCompletesEarlierBatchT
 			}
 		},
 	}
-	op := &Operation{Repos: Repos{TrafficPolicy: repo}, trafficPolicyClient: client, AuditLog: &logging.AuditLog{}}
+	op := &Operation{
+		CacheDir: t.TempDir(), Repos: Repos{TrafficPolicy: repo},
+		trafficPolicyClient: client, AuditLog: &logging.AuditLog{},
+	}
 
 	// A successful earlier revocation must preserve a replacement even if a later target fails.
 	input := inputs.NetworkToHostTrafficPolicyInput{Identifiers: []string{
@@ -166,6 +170,7 @@ func TestEnvironmentNetworkHostPolicyBindsSavedIDThroughEnsureAndRemoval(t *test
 		},
 	}
 	op := &Operation{
+		CacheDir:            t.TempDir(),
 		Repos:               Repos{Network: network.NewRepository(database), TrafficPolicy: repo},
 		trafficPolicyClient: client, AuditLog: &logging.AuditLog{},
 	}
@@ -200,4 +205,96 @@ func TestEnvironmentNetworkHostPolicyBindsSavedIDThroughEnsureAndRemoval(t *test
 	require.Nil(t, receipt)
 	require.Empty(t, root)
 	require.True(t, errs.IsNotFound(op.NetworkToHostTrafficPolicyRemoveOwned(ctx, input, ownership)))
+}
+
+type delayedHostPolicyProjection struct {
+	network.TrafficPolicyRepository
+	beforeProject func()
+}
+
+func (repo delayedHostPolicyProjection) ProjectNetworkToHost(
+	ctx context.Context,
+	intent *model.NetworkToHostTrafficAllowIntent,
+) error {
+	repo.beforeProject()
+	return repo.TrafficPolicyRepository.ProjectNetworkToHost(ctx, intent)
+}
+
+func TestWorkflowHostPolicyProjectionSerializesOperatorRemoveAndRecreate(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	networkID := strings.Repeat("a", 64)
+	_, err := database.ExecContext(ctx, `INSERT INTO networks
+ (id,name,subnet,bridge,ipv4_gateway,bridge_active,nat_enabled,is_present)
+ VALUES(?, 'cluster', '10.0.0.0/24', 'mvm0', '10.0.0.1', 1, 1, 1)`, networkID)
+	require.NoError(t, err)
+	repo := network.NewTrafficPolicyRepository(database)
+
+	const claim = "11111111-1111-4111-8111-111111111111"
+	const oldIncarnation = "22222222-2222-4222-8222-222222222222"
+	const newIncarnation = "33333333-3333-4333-8333-333333333333"
+	oldGrant := model.NetworkToHostTrafficAllowIntent{
+		SourceNetworkID: networkID, Protocol: model.TrafficProtocolTCP,
+		DestinationPortStart: 443, DestinationPortEnd: 443,
+		ClaimID: claim, Incarnation: oldIncarnation,
+		CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z",
+	}
+	oldGrant.ID = crypto.NetworkToHostTrafficPolicyDigest(oldGrant)
+	require.NoError(t, repo.ProjectNetworkToHost(ctx, &oldGrant))
+
+	rootClaim, rootIncarnation := claim, oldIncarnation
+	var revokedIncarnations []string
+	client := networkHostRemovalClient{
+		apply: func(
+			_ context.Context, req networkservice.NetworkHostTrafficPolicyRequest,
+		) (networkservice.TrafficPolicyMutationResult, error) {
+			if rootIncarnation == "" {
+				rootClaim, rootIncarnation = req.ClaimID, newIncarnation
+			}
+			return networkservice.TrafficPolicyMutationResult{
+				PolicyID: req.PolicyID(), ClaimID: rootClaim, Incarnation: rootIncarnation,
+			}, nil
+		},
+		remove: func(_ context.Context, req networkservice.NetworkHostTrafficPolicyRequest) error {
+			require.Equal(t, rootClaim, req.ClaimID)
+			require.Equal(t, rootIncarnation, req.Incarnation)
+			revokedIncarnations = append(revokedIncarnations, req.Incarnation)
+			rootClaim, rootIncarnation = "", ""
+			return nil
+		},
+	}
+	cacheDir := t.TempDir()
+	operator := &Operation{
+		CacheDir: cacheDir, Repos: Repos{Network: network.NewRepository(database), TrafficPolicy: repo},
+		trafficPolicyClient: client, AuditLog: &logging.AuditLog{},
+	}
+	removeInput := inputs.NetworkToHostTrafficPolicyInput{Identifiers: []string{oldGrant.ID}}
+	ensureInput := inputs.NetworkToHostTrafficPolicyCreateInput{
+		SourceNetwork: networkID, Protocol: "tcp", DestinationPort: "443",
+	}
+	workflow := *operator
+	workflow.Repos.TrafficPolicy = delayedHostPolicyProjection{
+		TrafficPolicyRepository: repo,
+		beforeProject: func() {
+			// Root acknowledged the old grant. Removal must wait through its delayed SQLite write.
+			waitCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+			defer cancel()
+			require.ErrorIs(t, operator.NetworkToHostTrafficPolicyRemove(waitCtx, removeInput), context.DeadlineExceeded)
+			require.Empty(t, revokedIncarnations)
+		},
+	}
+	ownership := inputs.EnvironmentPolicyOwnershipInput{ClaimID: claim, Incarnation: oldIncarnation}
+	receipt, err := workflow.NetworkToHostTrafficPolicyEnsure(ctx, ensureInput, ownership)
+	require.NoError(t, err)
+	require.Equal(t, oldIncarnation, receipt.Incarnation)
+
+	require.NoError(t, operator.NetworkToHostTrafficPolicyRemove(ctx, removeInput))
+	recreated, err := operator.NetworkToHostTrafficPolicyCreate(ctx, ensureInput)
+	require.NoError(t, err)
+	require.Equal(t, newIncarnation, recreated.Incarnation)
+	require.NoError(t, operator.NetworkToHostTrafficPolicyRemove(ctx, removeInput))
+	require.Equal(t, []string{oldIncarnation, newIncarnation}, revokedIncarnations)
+	current, err := repo.GetNetworkToHost(ctx, oldGrant.ID)
+	require.NoError(t, err)
+	require.Nil(t, current)
 }

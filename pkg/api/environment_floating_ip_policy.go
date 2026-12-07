@@ -25,6 +25,11 @@ func (op *Operation) VMToFloatingIPTrafficPolicyEnsure(
 	request := vmFloatingIPTrafficPolicyRequest(intent)
 	request.DestinationNetworkID = input.DestinationNetwork
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyVMFloatingIPTrafficPolicy(ctx, request)
 	if err != nil {
 		return nil, err
@@ -65,6 +70,11 @@ func (op *Operation) VMToFloatingIPTrafficPolicyRemoveOwned(
 	request := vmFloatingIPTrafficPolicyRequest(intent)
 	request.DestinationNetworkID = input.DestinationNetwork
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := op.trafficPolicyClient.RemoveVMFloatingIPTrafficPolicy(ctx, request); err != nil {
 		return err
 	}
@@ -132,6 +142,11 @@ func (op *Operation) NetworkToFloatingIPTrafficPolicyEnsure(
 	request := networkFloatingIPTrafficPolicyRequest(intent)
 	request.DestinationNetworkID = input.DestinationNetwork
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyNetworkFloatingIPTrafficPolicy(ctx, request)
 	if err != nil {
 		return nil, err
@@ -172,6 +187,11 @@ func (op *Operation) NetworkToFloatingIPTrafficPolicyRemoveOwned(
 	request := networkFloatingIPTrafficPolicyRequest(intent)
 	request.DestinationNetworkID = input.DestinationNetwork
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := op.trafficPolicyClient.RemoveNetworkFloatingIPTrafficPolicy(ctx, request); err != nil {
 		return err
 	}

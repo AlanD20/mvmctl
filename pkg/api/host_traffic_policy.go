@@ -33,6 +33,11 @@ func (op *Operation) VMToHostTrafficPolicyCreate(
 		DestinationPortStart: start, DestinationPortEnd: end, CreatedAt: timestamp, UpdatedAt: timestamp,
 	}
 	intent.ID = crypto.VMToHostTrafficPolicyDigest(*intent)
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyVMHostTrafficPolicy(ctx, vmHostTrafficPolicyRequest(intent))
 	if err != nil {
 		return nil, err
@@ -98,6 +103,11 @@ func (op *Operation) VMToHostTrafficPolicyRemove(
 		if err := requireTrafficPolicyIncarnation(intent.ID, request.Incarnation); err != nil {
 			return results.MutationUnattempted, err
 		}
+		unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+		if err != nil {
+			return results.MutationUnattempted, err
+		}
+		defer unlock()
 		if _, err := op.trafficPolicyClient.RemoveVMHostTrafficPolicy(ctx, request); err != nil {
 			return remoteMutationFailure(err), err
 		}
@@ -162,6 +172,11 @@ func (op *Operation) NetworkToHostTrafficPolicyCreate(
 		DestinationPortStart: start, DestinationPortEnd: end, CreatedAt: timestamp, UpdatedAt: timestamp,
 	}
 	intent.ID = crypto.NetworkToHostTrafficPolicyDigest(*intent)
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyNetworkHostTrafficPolicy(ctx, networkHostTrafficPolicyRequest(intent))
 	if err != nil {
 		return nil, err
@@ -230,6 +245,11 @@ func (op *Operation) NetworkToHostTrafficPolicyRemove(
 		if err := requireTrafficPolicyIncarnation(intent.ID, request.Incarnation); err != nil {
 			return results.MutationUnattempted, err
 		}
+		unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+		if err != nil {
+			return results.MutationUnattempted, err
+		}
+		defer unlock()
 		if _, err := op.trafficPolicyClient.RemoveNetworkHostTrafficPolicy(ctx, request); err != nil {
 			return remoteMutationFailure(err), err
 		}

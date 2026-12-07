@@ -78,7 +78,10 @@ func TestFloatingIPTrafficPolicyAPIRemovalRetainsProjectionOnRootFailureAndRetri
 		require.Equal(t, intent.Incarnation, r.Incarnation)
 		return networkservice.TrafficPolicyMutationResult{PolicyID: r.PolicyID()}, rootErr
 	}}
-	op := &Operation{Repos: Repos{TrafficPolicy: repo}, trafficPolicyClient: client, AuditLog: &logging.AuditLog{}}
+	op := &Operation{
+		CacheDir: t.TempDir(), Repos: Repos{TrafficPolicy: repo},
+		trafficPolicyClient: client, AuditLog: &logging.AuditLog{},
+	}
 	input := inputs.NetworkToFloatingIPTrafficPolicyInput{Identifiers: []string{intent.ID[:12]}}
 	require.ErrorIs(t, op.NetworkToFloatingIPTrafficPolicyRemove(t.Context(), input), rootErr)
 	got, err := repo.GetNetworkToFloatingIP(t.Context(), intent.ID)

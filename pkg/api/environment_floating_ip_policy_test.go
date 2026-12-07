@@ -81,7 +81,10 @@ func TestEnvironmentFloatingIPPolicyCleanupNeedsOnlySavedIdentitiesAndPreservesF
 		require.Equal(t, intent.Incarnation, request.Incarnation)
 		return networkservice.TrafficPolicyMutationResult{PolicyID: intent.ID}, rootErr
 	}}
-	op := &Operation{Repos: Repos{TrafficPolicy: repo}, trafficPolicyClient: client, AuditLog: &logging.AuditLog{}}
+	op := &Operation{
+		CacheDir: t.TempDir(), Repos: Repos{TrafficPolicy: repo},
+		trafficPolicyClient: client, AuditLog: &logging.AuditLog{},
+	}
 	input := inputs.NetworkToFloatingIPTrafficPolicyCreateInput{SourceNetwork: sourceID,
 		DestinationFloatingIP: intent.DestinationFloatingIPID, DestinationNetwork: strings.Repeat("c", 64),
 		Protocol: "tcp", DestinationPort: "6443"}
@@ -170,7 +173,10 @@ func TestEnvironmentFloatingIPPolicyPendingClaimCannotAdoptReplacementNames(t *t
 					},
 				}
 				// A projection attempt would panic: no projection repository is configured before root success.
-				op := &Operation{Repos: Repos{Network: networks, VM: vms}, trafficPolicyClient: client}
+				op := &Operation{
+					CacheDir: t.TempDir(), Repos: Repos{Network: networks, VM: vms},
+					trafficPolicyClient: client,
+				}
 				if missing == "noncanonical destination network" {
 					destinationNetworkID = "destination"
 				}
