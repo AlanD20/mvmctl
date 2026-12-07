@@ -78,6 +78,7 @@ type networkStoreRoot struct {
 
 type networkStoreUID struct {
 	mu         sync.Mutex
+	root       *networkStoreRoot
 	deps       networkStoreDeps
 	policy     networkStorePolicy
 	uid        uint32
@@ -298,13 +299,13 @@ func (root *networkStoreRoot) openUID(ctx context.Context, uid uint32, create bo
 		); err != nil {
 			return nil, closeRejectedNetworkStoreFD(ctx, root.deps, fd, err)
 		}
-		return &networkStoreUID{deps: root.deps, policy: root.policy, uid: uid, stateFD: fd}, nil
+		return &networkStoreUID{root: root, deps: root.deps, policy: root.policy, uid: uid, stateFD: fd}, nil
 	}
 	fd, err := openNetworkStoreDirectory(ctx, root.deps, root.stateFD, name, true, root.policy)
 	if err != nil {
 		return nil, err
 	}
-	return &networkStoreUID{deps: root.deps, policy: root.policy, uid: uid, stateFD: fd}, nil
+	return &networkStoreUID{root: root, deps: root.deps, policy: root.policy, uid: uid, stateFD: fd}, nil
 }
 
 func (root *networkStoreRoot) Release(ctx context.Context) error {

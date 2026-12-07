@@ -19,7 +19,15 @@ func (tx *managedNetworkTransaction) projectNetworkAndFloatingIPReservations(ctx
 	if err != nil {
 		return err
 	}
-	if err := tx.reconcileRetiredFloatingIPs(ctx, store, records); err != nil {
+	// A prior rename can be visible even when the publication-directory sync failed.
+	for _, record := range records {
+		if record.NetworkID == string(tx.key.networkID) && (record.Retired || record.Phase == floatingIPUnassociated) {
+			if err := store.seal(ctx, record); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.reconcileRetiredFloatingIPs(ctx, records); err != nil {
 		return err
 	}
 	if err := tx.firewall.ApplyNetwork(ctx, tx.firewallIntent()); err != nil {
@@ -66,7 +74,7 @@ func (tx *managedNetworkTransaction) projectNetworkAndFloatingIPReservations(ctx
 }
 
 func (tx *managedNetworkTransaction) reconcileRetiredFloatingIPs(
-	ctx context.Context, store *floatingIPStore, records []floatingIPRecord,
+	ctx context.Context, records []floatingIPRecord,
 ) error {
 	var bindings []firewall.FloatingIPBinding
 	for _, record := range records {
@@ -80,10 +88,6 @@ func (tx *managedNetworkTransaction) reconcileRetiredFloatingIPs(
 	}
 	if len(bindings) == 0 {
 		return nil
-	}
-	// A visible tombstone can precede a failed directory sync. Seal it before removing its predecessor.
-	if err := store.owner.deps.fsync(ctx, store.owner.stateFD); err != nil {
-		return networkAuthorityEffectError("sync floating-IP retirement history", err)
 	}
 	return tx.firewall.ReconcileRetiredFloatingIPs(ctx, bindings)
 }

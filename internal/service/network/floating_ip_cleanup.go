@@ -14,6 +14,9 @@ func recoverFloatingIPOwnership(
 		return record, networkAuthorityValidationError("retired floating IP cannot recover ownership")
 	}
 	if record.Phase == floatingIPUnassociated {
+		if err := store.seal(ctx, record); err != nil {
+			return record, err
+		}
 		if err := tx.firewall.FenceFloatingIP(ctx, floatingIPFirewallBinding(record, floatingIPOwner{})); err != nil {
 			return record, err
 		}
