@@ -140,13 +140,8 @@ func (server *VMRootfsExportServer) Export(
 		defer cancel()
 		return VMRootfsExportResult{}, errors.Join(err, output.discard(cleanup))
 	}
-	var parent unix.Stat_t
-	if err := unix.Fstat(output.entry.directory, &parent); err != nil {
-		return VMRootfsExportResult{}, err
-	}
-	progress.OutputDevice, progress.OutputInode = uint64(output.identity.Dev), output.identity.Ino
-	progress.ParentDevice, progress.ParentInode = uint64(parent.Dev), parent.Ino
-	if err := journal.write(ctx, progress); err != nil {
+	finalState, err = publishPreparedVMRootfsExportProgress(ctx, journal, &progress, output)
+	if err != nil {
 		return VMRootfsExportResult{}, err
 	}
 	// Cleanup has its own bounded context. It cannot race unfinished copy I/O:

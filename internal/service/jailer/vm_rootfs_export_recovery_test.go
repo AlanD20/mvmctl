@@ -77,6 +77,85 @@ func (control *rootfsExportTestControl) resume(ctx context.Context) error {
 	return control.resumeError
 }
 
+func TestVMRootfsExportRootFirstProgressFailureRetiresExactPreparedOutput(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		afterRename bool
+		different   bool
+	}{
+		{name: "before_rename"},
+		{name: "after_rename", afterRename: true},
+		{name: "different_visible_intent", afterRename: true, different: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dirs, journal := newVMRootfsExportJournalFixture(t)
+			progress := rootfsExportTestProgress("Running", "prepared")
+			output, err := prepareVMRootfsExportOutput(t.Context(), dirs, progress)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, output.close(context.Background())) })
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			syncErr := errors.New("initial progress sync failed")
+			realSync := journal.deps.fsync
+			var other vmRootfsExportProgress
+			journal.deps.fsync = func(syncCtx context.Context, fd int) error {
+				if (fd == journal.directory) != test.afterRename {
+					return realSync(syncCtx, fd)
+				}
+				journal.deps.fsync = realSync
+				visible, err := journal.read(syncCtx)
+				require.NoError(t, err)
+				if test.afterRename {
+					require.NotNil(t, visible)
+					assert.Equal(t, "prepared", visible.Stage)
+				} else {
+					assert.Nil(t, visible)
+				}
+				if test.different {
+					other = *visible
+					other.Stage = "pause_inflight"
+					require.NoError(t, journal.write(syncCtx, other))
+				}
+				cancel()
+				return syncErr
+			}
+
+			state, err := publishPreparedVMRootfsExportProgress(ctx, journal, &progress, output)
+			require.ErrorIs(t, err, syncErr)
+			require.NoError(t, output.close(t.Context()))
+			copyDirectory := filepath.Join(dirs.policy.rootPath, "var/lib/mvmctl/vm-rootfs-export-data/1000",
+				strings.Repeat("c", 64))
+			_, err = os.Lstat(copyDirectory)
+			assert.ErrorIs(t, err, os.ErrNotExist)
+
+			released, err := exportFixtureServer(dirs).Release(t.Context(), 1000, 1000,
+				VMRootfsExportReleaseRequest{ImageID: strings.Repeat("c", 64)})
+			require.NoError(t, err)
+			assert.True(t, released.Found)
+			assert.True(t, released.Released)
+			assert.Equal(t, test.different, released.SourceRecoveryPending)
+
+			persisted, err := journal.read(t.Context())
+			require.NoError(t, err)
+			record := instanceRecord{ownerUID: 1000, vmID: testVMID}
+			idleErr := requireVMRootfsExportIdle(t.Context(), dirs, record)
+			if test.different {
+				assert.Equal(t, "unknown", state)
+				assert.Error(t, idleErr)
+				require.NotNil(t, persisted)
+				if diff := cmp.Diff(other, *persisted, cmpopts.EquateComparable(protectedBackingBinding{})); diff != "" {
+					t.Errorf("different intent changed (-want +got):\n%s", diff)
+				}
+				return
+			}
+			assert.Equal(t, "Running", state)
+			assert.Nil(t, persisted)
+			assert.NoError(t, idleErr)
+		})
+	}
+}
+
 func TestVMRootfsExportRootRestorationPersistsStateAndIgnoresRequestCancellation(t *testing.T) {
 	for name, test := range map[string]struct {
 		original, current, stage string
