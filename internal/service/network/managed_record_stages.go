@@ -8,9 +8,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// recoverManagedNetworkStages requires the global network index and a verified live or cancellation
-// directory. All writers in these directories retain that index through publication and cleanup.
-// Only a rename to a canonical record name publishes authority. A stage may contain partial bytes.
+// recoverManagedNetworkStages requires a verified inventory directory and the authority serializing all
+// writers in that directory. Only a rename to a canonical record name publishes authority. A stage may
+// contain partial bytes.
 func recoverManagedNetworkStages(
 	ctx context.Context,
 	store *networkStoreUID,
@@ -89,29 +89,16 @@ func removeUnpublishedManagedNetworkStage(
 	if err := ctx.Err(); err != nil {
 		return false, networkAuthorityEffectError("admit unpublished managed network stage", err)
 	}
-	how := &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_CLOEXEC,
-		Resolve: networkStoreResolve | unix.RESOLVE_NO_XDEV,
-	}
-	fd, err := store.deps.openAt2(ctx, store.stateFD, name, how)
+	how := unpublishedNetworkStageOpenHow()
+	fd, pinned, err := openUnpublishedNetworkStage(ctx, store, name, how, maxBytes)
 	if err != nil {
-		return false, networkAuthorityEffectError("open unpublished managed network stage", err)
+		return false, err
 	}
 	cleanup := context.WithoutCancel(ctx)
 	defer func() {
 		returnErr = appendNetworkAuthorityError(returnErr, "close unpublished managed network stage",
 			store.deps.close(cleanup, fd))
 	}()
-	var pinned unix.Stat_t
-	if err := store.deps.fstat(ctx, fd, &pinned); err != nil {
-		return false, networkAuthorityEffectError("inspect unpublished managed network stage", err)
-	}
-	// A crash can leave an empty file with permissions restricted by the writer's umask.
-	if pinned.Mode&unix.S_IFMT != unix.S_IFREG || pinned.Mode&07777&^networkStoreRecordMode != 0 ||
-		pinned.Uid != store.policy.expectedUID || pinned.Gid != store.policy.expectedGID || pinned.Nlink != 1 ||
-		pinned.Ino == 0 || pinned.Size < 0 || pinned.Size > maxBytes {
-		return false, networkAuthorityCorruptError("unsafe unpublished managed network stage", nil)
-	}
 	currentFD, err := store.deps.openAt2(ctx, store.stateFD, name, how)
 	if err != nil {
 		return false, networkAuthorityEffectError("readmit unpublished managed network stage", err)
@@ -132,4 +119,37 @@ func removeUnpublishedManagedNetworkStage(
 		return true, networkAuthorityEffectError("remove unpublished managed network stage", err)
 	}
 	return true, nil
+}
+
+func unpublishedNetworkStageOpenHow() *unix.OpenHow {
+	return &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: networkStoreResolve | unix.RESOLVE_NO_XDEV,
+	}
+}
+
+func openUnpublishedNetworkStage(
+	ctx context.Context,
+	store *networkStoreUID,
+	name string,
+	how *unix.OpenHow,
+	maxBytes int64,
+) (int, unix.Stat_t, error) {
+	fd, err := store.deps.openAt2(ctx, store.stateFD, name, how)
+	if err != nil {
+		return -1, unix.Stat_t{}, networkAuthorityEffectError("open unpublished managed network stage", err)
+	}
+	var pinned unix.Stat_t
+	if err := store.deps.fstat(ctx, fd, &pinned); err != nil {
+		return -1, unix.Stat_t{}, closeRejectedNetworkStoreFD(ctx, store.deps, fd,
+			networkAuthorityEffectError("inspect unpublished managed network stage", err))
+	}
+	// A crash can leave an empty file with permissions restricted by the writer's umask.
+	if pinned.Mode&unix.S_IFMT != unix.S_IFREG || pinned.Mode&07777&^networkStoreRecordMode != 0 ||
+		pinned.Uid != store.policy.expectedUID || pinned.Gid != store.policy.expectedGID || pinned.Nlink != 1 ||
+		pinned.Ino == 0 || pinned.Size < 0 || pinned.Size > maxBytes {
+		return -1, unix.Stat_t{}, closeRejectedNetworkStoreFD(ctx, store.deps, fd,
+			networkAuthorityCorruptError("unsafe unpublished managed network stage", nil))
+	}
+	return fd, pinned, nil
 }

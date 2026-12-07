@@ -96,6 +96,12 @@ func ensureFloatingIPDelegation(
 				"grant identity is retired, changed, or bound to a different incarnation",
 			)
 		}
+		if _, err := store.listRecoveringStages(ctx); err != nil {
+			return floatingIPDelegationRecord{}, err
+		}
+		if err := store.seal(ctx, existing); err != nil {
+			return floatingIPDelegationRecord{}, err
+		}
 		return existing, nil
 	}
 

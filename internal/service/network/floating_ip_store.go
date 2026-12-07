@@ -121,15 +121,27 @@ func (store *floatingIPStore) read(
 }
 
 func (store *floatingIPStore) list(ctx context.Context) ([]floatingIPRecord, error) {
+	return store.inventory(ctx, false)
+}
+
+// listRecoveringStages requires the host-global firewall mutation lock or exclusive host admission.
+func (store *floatingIPStore) listRecoveringStages(ctx context.Context) ([]floatingIPRecord, error) {
+	return store.inventory(ctx, true)
+}
+
+func (store *floatingIPStore) inventory(ctx context.Context, recoverStages bool) ([]floatingIPRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, networkAuthorityEffectError("enumerate floating-IP records", err)
 	}
 	if store == nil {
 		return nil, nil
 	}
-	names, err := store.owner.deps.readDirNames(ctx, store.owner.stateFD)
+	if store.owner == nil || store.owner.stateFD < 0 || store.ambiguous {
+		return nil, networkAuthorityCorruptError("floating-IP inventory authority is unavailable", nil)
+	}
+	names, err := floatingIPInventoryNames(ctx, store.owner, recoverStages)
 	if err != nil {
-		return nil, networkAuthorityEffectError("enumerate floating-IP records", err)
+		return nil, err
 	}
 	slices.Sort(names)
 	items := make([]floatingIPRecord, 0, len(names))
@@ -181,6 +193,9 @@ func (store *floatingIPStore) persist(ctx context.Context, record floatingIPReco
 		return err
 	}
 	owner := store.owner
+	if _, err := floatingIPInventoryNames(ctx, owner, true); err != nil {
+		return err
+	}
 	name, fd, err := createNetworkAuthorityTemp(ctx, owner)
 	if err != nil {
 		return err

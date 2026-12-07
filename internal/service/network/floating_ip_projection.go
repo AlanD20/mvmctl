@@ -15,7 +15,7 @@ func (tx *managedNetworkTransaction) projectNetworkAndFloatingIPReservations(ctx
 		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.release(context.WithoutCancel(ctx))) }()
-	records, err := store.list(ctx)
+	records, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return err
 	}

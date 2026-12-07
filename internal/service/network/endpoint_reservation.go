@@ -49,7 +49,7 @@ func inspectOwnerEndpointReservations(
 	key topologyKey,
 	endpoint endpointL3,
 ) (returnErr error) {
-	addresses, err := floatingIPv4Reservations(ctx, uid, key.networkID)
+	addresses, err := recoverFloatingIPv4Reservations(ctx, uid, key.networkID)
 	if err != nil {
 		return err
 	}

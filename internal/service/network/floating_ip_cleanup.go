@@ -38,7 +38,7 @@ func cleanupFloatingIPVM(
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.release(context.WithoutCancel(ctx))) }()
 	if store != nil {
-		records, err := store.list(ctx)
+		records, err := store.listRecoveringStages(ctx)
 		if err != nil {
 			return err
 		}
@@ -71,7 +71,7 @@ func retireFloatingIPVMDelegations(
 	if store == nil {
 		return nil
 	}
-	grants, err := store.list(ctx)
+	grants, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return err
 	}
@@ -143,7 +143,7 @@ func retireFloatingIPResourceDelegations(
 	if store == nil {
 		return nil
 	}
-	grants, err := store.list(ctx)
+	grants, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return err
 	}
@@ -168,7 +168,7 @@ func requireRetiredFloatingIPDelegations(ctx context.Context, owner *networkStor
 		return networkAuthorityCorruptError("reset delegation inventory disappeared", nil)
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.release(context.WithoutCancel(ctx))) }()
-	grants, err := store.list(ctx)
+	grants, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return err
 	}

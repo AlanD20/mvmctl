@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"mvmctl/pkg/errs"
 )
 
 const floatingIPDelegationDirectory = "floating-ip-delegations"
@@ -16,6 +18,7 @@ const floatingIPDelegationDirectory = "floating-ip-delegations"
 // selected network mutation and host-global firewall locks, in that order, until publication completes.
 type floatingIPDelegationStore struct {
 	owner     *networkStoreUID
+	parent    *networkStoreUID
 	ambiguous bool
 }
 
@@ -47,7 +50,7 @@ func openFloatingIPDelegationStore(
 	}
 	return &floatingIPDelegationStore{owner: &networkStoreUID{
 		deps: owner.deps, policy: owner.policy, uid: owner.uid, stateFD: fd,
-	}}, nil
+	}, parent: owner}, nil
 }
 
 func (store *floatingIPDelegationStore) release(ctx context.Context) error {
@@ -125,6 +128,15 @@ func (store *floatingIPDelegationStore) read(
 }
 
 func (store *floatingIPDelegationStore) list(ctx context.Context) ([]floatingIPDelegationRecord, error) {
+	return store.inventory(ctx, false)
+}
+
+// listRecoveringStages requires the host-global firewall mutation lock or exclusive host admission.
+func (store *floatingIPDelegationStore) listRecoveringStages(ctx context.Context) ([]floatingIPDelegationRecord, error) {
+	return store.inventory(ctx, true)
+}
+
+func (store *floatingIPDelegationStore) inventory(ctx context.Context, recoverStages bool) ([]floatingIPDelegationRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, networkAuthorityEffectError("enumerate floating-IP delegation records", err)
 	}
@@ -134,9 +146,9 @@ func (store *floatingIPDelegationStore) list(ctx context.Context) ([]floatingIPD
 	if store.owner == nil || store.owner.stateFD < 0 || store.ambiguous {
 		return nil, networkAuthorityCorruptError("delegation inventory authority is unavailable", nil)
 	}
-	names, err := store.owner.deps.readDirNames(ctx, store.owner.stateFD)
+	names, err := floatingIPInventoryNames(ctx, store.owner, recoverStages)
 	if err != nil {
-		return nil, networkAuthorityEffectError("enumerate floating-IP delegation records", err)
+		return nil, err
 	}
 	slices.Sort(names)
 	items := make([]floatingIPDelegationRecord, 0, len(names))
@@ -183,7 +195,7 @@ func (store *floatingIPDelegationStore) persist(
 	if err := validateFloatingIPDelegationReplacement(record, previous); err != nil {
 		return err
 	}
-	items, err := store.list(ctx)
+	items, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return err
 	}
@@ -236,20 +248,52 @@ func (store *floatingIPDelegationStore) persist(
 		return abort(networkAuthorityEffectError("publish floating-IP delegation record", err))
 	}
 	cleanup := context.WithoutCancel(ctx)
-	syncErr := owner.deps.fsync(cleanup, owner.stateFD)
+	syncErr := store.syncDirectory(cleanup)
 	_, published, _, publishedFound, observeErr := store.read(cleanup, record.ID)
 	if observeErr != nil || !publishedFound || !bytes.Equal(published, raw) {
 		store.ambiguous = true
-		return networkAuthorityCorruptError(
-			"floating-IP delegation publication outcome is unknown",
-			errors.Join(syncErr, observeErr),
-		)
+		if syncErr != nil {
+			observeErr = errors.Join(syncErr, observeErr)
+		}
+		return networkAuthorityCorruptError("floating-IP delegation publication outcome is unknown", observeErr)
 	}
 	if syncErr != nil {
 		store.ambiguous = true
-		failure := networkAuthorityEffectError("sync floating-IP delegation directory", syncErr)
-		failure.Details = map[string]any{"record_replaced": true, "durability_uncertain": true}
-		return failure
+		syncErr.Details = map[string]any{"record_replaced": true, "durability_uncertain": true}
+		return syncErr
+	}
+	return nil
+}
+
+// seal confirms that the exact visible grant is durable before replay acknowledgement or guest use.
+// The caller retains the host-global firewall mutation lock through the dependent action.
+func (store *floatingIPDelegationStore) seal(ctx context.Context, expected floatingIPDelegationRecord) error {
+	if err := ctx.Err(); err != nil {
+		return networkAuthorityEffectError("seal floating-IP delegation", err)
+	}
+	current, _, before, found, err := store.read(ctx, expected.ID)
+	if err != nil || !found || current != expected {
+		return networkAuthorityCorruptError("floating-IP delegation changed before durability confirmation", err)
+	}
+	if err := store.syncDirectory(ctx); err != nil {
+		return err
+	}
+	current, _, after, found, err := store.read(ctx, expected.ID)
+	if err != nil || !found || current != expected || !sameNetworkAuthorityRecordStat(before, after) {
+		return networkAuthorityCorruptError("floating-IP delegation changed during durability confirmation", err)
+	}
+	return nil
+}
+
+// The directory entry itself can survive a failed parent sync from an earlier creation attempt.
+func (store *floatingIPDelegationStore) syncDirectory(ctx context.Context) *errs.DomainError {
+	owner := store.owner
+	if err := owner.deps.fsync(ctx, owner.stateFD); err != nil {
+		return networkAuthorityEffectError("sync floating-IP delegation directory", err)
+	}
+	parent := store.parent
+	if err := parent.deps.fsync(ctx, parent.stateFD); err != nil {
+		return networkAuthorityEffectError("sync floating-IP delegation parent directory", err)
 	}
 	return nil
 }

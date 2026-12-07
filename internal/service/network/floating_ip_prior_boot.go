@@ -28,7 +28,7 @@ func cleanupPriorBootFloatingIPVM(
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.release(context.WithoutCancel(ctx))) }()
 	if store != nil {
-		records, err := store.list(ctx)
+		records, err := store.listRecoveringStages(ctx)
 		if err != nil {
 			return err
 		}

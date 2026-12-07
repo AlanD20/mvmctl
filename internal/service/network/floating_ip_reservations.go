@@ -67,8 +67,19 @@ func primaryIPv4Reservations(
 	return reserved, nil
 }
 
-func floatingIPv4Reservations(
+func floatingIPv4Reservations(ctx context.Context, owner *networkStoreUID, networkID NetworkID) ([]netip.Addr, error) {
+	return readFloatingIPv4Reservations(ctx, owner, networkID, false)
+}
+
+// recoverFloatingIPv4Reservations requires the host-global firewall mutation lock.
+func recoverFloatingIPv4Reservations(
 	ctx context.Context, owner *networkStoreUID, networkID NetworkID,
+) ([]netip.Addr, error) {
+	return readFloatingIPv4Reservations(ctx, owner, networkID, true)
+}
+
+func readFloatingIPv4Reservations(
+	ctx context.Context, owner *networkStoreUID, networkID NetworkID, recoverStages bool,
 ) (_ []netip.Addr, returnErr error) {
 	store, err := openFloatingIPStore(ctx, owner, false)
 	if err != nil {
@@ -81,7 +92,7 @@ func floatingIPv4Reservations(
 			store.release(context.WithoutCancel(ctx)),
 		)
 	}()
-	records, err := store.list(ctx)
+	records, err := store.inventory(ctx, recoverStages)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +121,7 @@ func requireRetiredFloatingIPs(ctx context.Context, owner *networkStoreUID) (ret
 			store.release(context.WithoutCancel(ctx)),
 		)
 	}()
-	records, err := store.list(ctx)
+	records, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return err
 	}

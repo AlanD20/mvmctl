@@ -333,7 +333,7 @@ func (authority *trafficPolicyAuthority) beginPolicyNetworks(
 		return err
 	}
 	for _, reservation := range reservations {
-		addresses, err := floatingIPv4Reservations(
+		addresses, err := recoverFloatingIPv4Reservations(
 			ctx,
 			networks[reservation.NetworkID].store,
 			NetworkID(reservation.NetworkID),
