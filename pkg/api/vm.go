@@ -888,22 +888,7 @@ func (op *Operation) VMInspect(ctx context.Context, input inputs.VMInput) (*resu
 	if vmItem.ConfigPath == "" {
 		configPath = nil
 	}
-	cgroupState := model.VMCgroupState{
-		Path: vm.CgroupPath(vmItem.ID), Requested: vmItem.CgroupLimits, Status: model.VMCgroupEnforcementInactive,
-	}
-	if vmItem.PID > 0 && system.IsProcessAlive(vmItem.PID, vmItem.ProcessStartTime) {
-		observed, inspectErr := jailer.NewVMCgroupObserveClient().Observe(
-			ctx, jailer.VMCgroupObserveRequest{
-				VMID: vmItem.ID, PID: vmItem.PID, Requested: vmItem.CgroupLimits,
-			},
-		)
-		if inspectErr != nil {
-			cgroupState.Status = model.VMCgroupEnforcementUnavailable
-			cgroupState.Mismatches = []string{inspectErr.Error()}
-		} else {
-			cgroupState = observed.State
-		}
-	}
+	cgroupState := inspectVMCgroup(ctx, vmItem, jailer.NewVMCgroupObserveClient().Observe)
 	return &results.VMInspect{
 		VM: results.VMItemInfo{
 			Name: vmItem.Name, ID: vmItem.ID, Status: string(vmItem.Status),
