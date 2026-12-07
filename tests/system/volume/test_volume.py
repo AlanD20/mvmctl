@@ -1639,7 +1639,10 @@ class TestVolumeRunningVMDependency:
                 check=False,
             )
             assert result.returncode != 0
-            assert "stop the vm" in (result.stdout + result.stderr).lower()
+            assert (
+                f"referencing VM '{vm_name}' must be stopped before removing the volume"
+                in result.stdout + result.stderr
+            )
 
             volumes_while_running = _json_success_data(
                 _run_mvm(runner_vm, "volume", "ls", "--json").stdout,
@@ -1741,7 +1744,10 @@ class TestVolumeRunningVMDependency:
                 check=False,
             )
             assert result.returncode != 0
-            assert "stop the vm" in (result.stdout + result.stderr).lower()
+            assert (
+                f"stop referencing VM '{vm_name}' before growing volume '{vol_name}'"
+                in result.stdout + result.stderr
+            )
 
             vol_list_while_running = _json_success_data(
                 _run_mvm(runner_vm, "volume", "ls", "--json").stdout,

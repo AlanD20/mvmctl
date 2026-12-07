@@ -583,7 +583,10 @@ class TestVolumeHotplugDestructive:
                 runner_vm, "volume", "rm", vol_id, "--force", check=False
             )
             assert result.returncode != 0, result.stdout + result.stderr
-            assert "stop the vm" in (result.stdout + result.stderr).lower()
+            assert (
+                f"referencing VM '{names['vm']}' must be stopped before removing the volume"
+                in result.stdout + result.stderr
+            )
 
             retained = _json_success_data(
                 _run_mvm(runner_vm, "volume", "inspect", vol_id, "--json").stdout, dict
