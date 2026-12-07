@@ -2,8 +2,6 @@ package network
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/netip"
 	"slices"
 
@@ -224,10 +222,6 @@ func acquireTrafficPolicyAuthority(
 	if err != nil {
 		return nil, err
 	}
-	boot, err := readCurrentBootID(ctx)
-	if err != nil {
-		return nil, err
-	}
 	for _, id := range ordered {
 		journal, err := openTopologyJournal(ctx, authority.store, VMID(id))
 		if err != nil {
@@ -244,14 +238,6 @@ func acquireTrafficPolicyAuthority(
 				"traffic policy requires an existing root-owned VM topology; unlaunched endpoint admission is unavailable",
 				errs.WithEntity(id),
 			)
-		}
-		if record.Lifecycle != topologyActive && record.Lifecycle != topologyCleaned {
-			return nil, errs.New(errs.CodePolicyEndpointInvalid,
-				"traffic policy endpoint requires completed topology cleanup or activation", errs.WithEntity(id))
-		}
-		if record.Lifecycle == topologyActive && record.BootID != boot {
-			return nil, errs.New(errs.CodePolicyEndpointInvalid,
-				"active traffic policy endpoint requires current-boot recovery", errs.WithEntity(id))
 		}
 		authority.topologies[id] = record
 	}
@@ -288,8 +274,8 @@ func (authority *trafficPolicyAuthority) beginPolicyNetworks(
 		networks[id] = lease
 	}
 
-	// CRITICAL: Admit durable guest facts against the exact current network records while both VM and network
-	// locks are held. A cleaned journal provides no reusable kernel link or namespace authority.
+	// CRITICAL: Admit durable guest facts while both VM and current network locks are held.
+	// A cleaned journal provides no reusable kernel link or namespace authority.
 	reservations := make([]firewall.EndpointReservation, 0, len(authority.topologies))
 	vmIDs := make([]string, 0, len(authority.topologies))
 	for id := range authority.topologies {
@@ -299,15 +285,8 @@ func (authority *trafficPolicyAuthority) beginPolicyNetworks(
 	for _, id := range vmIDs {
 		record := authority.topologies[id]
 		network := networks[record.NetworkID].record
-		encoded, err := encodeNetworkAuthorityRecord(network)
-		if err != nil {
+		if err := verifyTrafficPolicyTopologyBinding(record, network); err != nil {
 			return err
-		}
-		digest := sha256.Sum256(encoded)
-		if record.OwnerUID != network.ownerUID || record.NetworkDigest != hex.EncodeToString(digest[:]) ||
-			record.Prefix != network.configuration.l3.prefix.value.String() ||
-			record.Gateway != network.configuration.l3.gateway.value.String() {
-			return networkAuthorityCorruptError("policy topology differs from its retained root network authority", nil)
 		}
 		if record.Lifecycle != topologyCleaned {
 			continue
@@ -372,6 +351,20 @@ func (authority *trafficPolicyAuthority) beginPolicyNetworks(
 		}
 	}
 	return nil
+}
+
+// verifyTrafficPolicyTopologyBinding requires a current, live network receipt from managedNetworkLocker.
+// Only cleaned journals can contribute durable endpoint identity across host boots.
+func verifyTrafficPolicyTopologyBinding(record topologyJournalRecord, network networkAuthorityRecord) error {
+	if record.Pending != "" || (record.Lifecycle != topologyActive && record.Lifecycle != topologyCleaned) {
+		return errs.New(errs.CodePolicyEndpointInvalid,
+			"traffic policy endpoint requires completed topology cleanup or activation", errs.WithEntity(record.VMID))
+	}
+	if record.Lifecycle == topologyActive && record.BootID != network.bootID {
+		return errs.New(errs.CodePolicyEndpointInvalid,
+			"active traffic policy endpoint requires current-boot recovery", errs.WithEntity(record.VMID))
+	}
+	return verifyTopologyNetworkBinding(record, network)
 }
 
 func (authority *trafficPolicyAuthority) beginFirewall(ctx context.Context, network *managedNetworkLease) error {
