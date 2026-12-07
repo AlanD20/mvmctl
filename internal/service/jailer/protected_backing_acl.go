@@ -16,6 +16,18 @@ import (
 
 const protectedBackingACL = "system.posix_acl_access"
 
+type protectedBackingACLDeps struct {
+	sealRecord  func(context.Context, int) error
+	writeRecord func(context.Context, int, string, protectedBackingRecord) error
+}
+
+func realProtectedBackingACLDeps() protectedBackingACLDeps {
+	return protectedBackingACLDeps{
+		sealRecord:  syncProtectedCacheDirectory,
+		writeRecord: writeProtectedRecord[protectedBackingRecord],
+	}
+}
+
 func protectedACLBytes(references []protectedBackingReference) ([]byte, error) {
 	permissions := map[uint32]uint16{0: 0}
 	seen := make(map[string]bool, len(references))
@@ -132,7 +144,7 @@ func (lease *protectedBackingLease) grant(
 		if bindPolicy {
 			return writeProtectedRecord(ctx, lease.metadataFD, "record.json", lease.record)
 		}
-		return nil
+		return syncProtectedCacheDirectory(ctx, lease.metadataFD)
 	}
 	references := append(slices.Clone(lease.record.References), protectedBackingReference{
 		VMID: vmID, ExecutionUID: executionUID, Writable: access == vmVolumeReadWrite,
@@ -218,7 +230,10 @@ func (lease *protectedBackingLease) Revoke(ctx context.Context, vmID string, exe
 		}
 	}
 	if len(references) == len(lease.record.References) {
-		return verifyProtectedACL(ctx, lease.fd, references)
+		if err := verifyProtectedACL(ctx, lease.fd, references); err != nil {
+			return err
+		}
+		return syncProtectedCacheDirectory(ctx, lease.metadataFD)
 	}
 	return lease.changeACL(ctx, references)
 }
@@ -233,21 +248,38 @@ func (lease *protectedBackingLease) changeACL(ctx context.Context, references []
 }
 
 func (lease *protectedBackingLease) finishACL(ctx context.Context) error {
+	return lease.finishACLWithDeps(ctx, realProtectedBackingACLDeps())
+}
+
+func (lease *protectedBackingLease) finishACLWithDeps(ctx context.Context, deps protectedBackingACLDeps) error {
+	if lease.record.Phase != "acl" || lease.record.GrowBytes != 0 {
+		return managedVMResourceValidationError("protected backing ACL recovery has conflicting intent")
+	}
 	identity, err := protectedIdentity(lease.fd)
 	if err != nil || identity != lease.record.Backing {
 		return managedVMResourceAtomicError("protected backing identity changed before ACL recovery", err)
 	}
+	// An interrupted publication can expose the intent before the directory sync succeeds.
+	if err := deps.sealRecord(ctx, lease.metadataFD); err != nil {
+		return err
+	}
 	if err := setProtectedACL(ctx, lease.fd, lease.record.NextReferences); err != nil {
 		return err
 	}
-	lease.record.References = lease.record.NextReferences
-	lease.record.NextReferences = nil
-	lease.record.Phase = "ready"
-	if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", lease.record); err != nil {
+	stat, err := stableManagedVMConfigStat(ctx, realManagedFirecrackerConfigDeps(), lease.fd)
+	if err != nil {
 		return err
 	}
-	lease.identity, err = stableManagedVMConfigStat(ctx, realManagedFirecrackerConfigDeps(), lease.fd)
-	return err
+	ready := lease.record
+	ready.References = ready.NextReferences
+	ready.NextReferences = nil
+	ready.Phase = "ready"
+	if err := deps.writeRecord(ctx, lease.metadataFD, "record.json", ready); err != nil {
+		return err
+	}
+	lease.record = ready
+	lease.identity = stat
+	return nil
 }
 
 func (lease *protectedBackingLease) Remove(ctx context.Context) error {

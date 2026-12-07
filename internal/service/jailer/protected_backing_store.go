@@ -606,8 +606,8 @@ func (lease *protectedBackingLease) admitDiskWithGrowth(ctx context.Context, dep
 	if err != nil {
 		return err
 	}
-	if lease.record.Phase == "ready" && lease.canGrow() {
-		// A prior grow may have published this record before its directory sync failed.
+	if lease.record.Phase == "ready" {
+		// ACL and growth completion can be visible before the ready record's directory sync succeeds.
 		return deps.sealRecord(ctx, lease.metadataFD)
 	}
 	return nil
