@@ -3,17 +3,26 @@ package network
 import (
 	"context"
 	"errors"
+	"maps"
 
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/service/firewall"
+	"mvmctl/pkg/errs"
 )
 
 func (server *ManagedNetworkServer) removeManagedNetworkCascade(
 	ctx context.Context, tx *managedNetworkTransaction,
 ) (_ ManagedNetworkRemovalResult, returnErr error) {
+	attempted := false
+	defer func() {
+		if !attempted && returnErr != nil {
+			returnErr = managedNetworkRemovalUnattemptedError(returnErr)
+		}
+	}()
 	result := ManagedNetworkRemovalResult{NetworkID: string(tx.key.networkID), RetiredInventory: tx.found}
 	if !tx.found || tx.removed {
+		attempted = true
 		result.AlreadyAbsent = true
 		if err := tx.completeNetworkAbsence(ctx); err != nil {
 			return ManagedNetworkRemovalResult{}, err
@@ -46,6 +55,7 @@ func (server *ManagedNetworkServer) removeManagedNetworkCascade(
 	if err := tx.sealRemovalCascadeHistory(ctx, store); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
+	attempted = true
 	if err := publishManagedNetworkRetirement(ctx, tx.store, tx.record, plan); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
@@ -274,4 +284,22 @@ func (tx *managedNetworkTransaction) clearManagedNetworkRetirement(ctx context.C
 		}
 	}
 	return networkAuthorityEffectErrorIfPresent("sync completed network removal plan", tx.store.deps.fsync(ctx, fd))
+}
+
+const managedNetworkRemovalUnattemptedDetail = "managed_network_removal_unattempted"
+
+// Call only before the transaction can publish retirement or change network effects.
+func managedNetworkRemovalUnattemptedError(cause error) error {
+	domain := errs.AsDomainError(cause)
+	if domain == nil {
+		domain = errs.WrapMsg(errs.CodeNetworkRemoveFailed, "managed network removal preflight failed", cause)
+	}
+	result := *domain
+	result.Err = cause
+	result.Details = maps.Clone(domain.Details)
+	if result.Details == nil {
+		result.Details = make(map[string]any, 1)
+	}
+	result.Details[managedNetworkRemovalUnattemptedDetail] = true
+	return &result
 }

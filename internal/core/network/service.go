@@ -2,10 +2,12 @@ package network
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 
+	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/model"
 	networkservice "mvmctl/internal/service/network"
 	"mvmctl/pkg/errs"
@@ -15,8 +17,17 @@ import (
 type Service struct {
 	repo        Repository
 	trafficRepo TrafficPolicyRepository
-	managed     *networkservice.ManagedNetworkClient
+	managed     managedNetworkClient
 	floating    *networkservice.FloatingIPClient
+}
+
+type managedNetworkClient interface {
+	CreateManagedNetwork(
+		context.Context, networkservice.ManagedNetworkCreateRequest,
+	) (networkservice.ManagedNetworkResult, error)
+	RemoveManagedNetwork(
+		context.Context, networkservice.ManagedNetworkRemoveRequest,
+	) (networkservice.ManagedNetworkRemovalResult, error)
 }
 
 // NewService binds desired-state repositories to the fixed privileged network client.
@@ -43,6 +54,9 @@ func (service *Service) EnsureManagedNetworkWithResult(
 	ctx context.Context, network *model.NetworkItem,
 ) (networkservice.ManagedNetworkResult, error) {
 	expected := *network
+	if err := service.repo.RequireManagedNetworkAvailable(ctx, expected.ID); err != nil {
+		return networkservice.ManagedNetworkResult{}, err
+	}
 	result, err := service.managed.CreateManagedNetwork(ctx, networkservice.ManagedNetworkCreateRequest{
 		NetworkID: expected.ID, Prefix: expected.Subnet, Gateway: expected.IPv4Gateway, NAT: expected.NATEnabled,
 		Uplink: expected.NATUplink, UplinkGateway: expected.NATUplinkGateway,
@@ -64,7 +78,7 @@ func (service *Service) EnsureManagedNetworkWithResult(
 	if current == nil {
 		return result, errs.New(
 			errs.CodeNetworkCreateFailed,
-			"root acknowledged network readiness but local network intent changed or was removed",
+			"root acknowledged network readiness but local network intent changed or retirement began",
 			errs.WithClass(errs.ClassConflict),
 			errs.WithDetails(map[string]any{"network_id": expected.ID, "root_applied": true}),
 		)
@@ -119,12 +133,35 @@ func (service *Service) RemoveWithResult(
 			errs.WithDetails(map[string]any{"process_started": false}),
 		)
 	}
-	result, err := service.managed.RemoveManagedNetwork(
-		ctx,
-		networkservice.ManagedNetworkRemoveRequest{NetworkID: network.ID, RetireFloatingIPs: force},
-	)
+	request := networkservice.ManagedNetworkRemoveRequest{NetworkID: network.ID, RetireFloatingIPs: force}
+	if err := request.Validate(); err != nil {
+		return networkservice.ManagedNetworkRemovalResult{}, err
+	}
+	attemptID := crypto.UUIDV4()
+	if err := service.repo.ReserveManagedNetworkRemoval(ctx, network.ID, attemptID); err != nil {
+		slog.Error("failed to reserve managed network retirement", "network_id", network.ID, "error", err)
+		return networkservice.ManagedNetworkRemovalResult{}, errs.WrapMsg(
+			errs.CodeDatabaseError, "reserve managed network retirement", err,
+			errs.WithDetails(map[string]any{"process_started": false}),
+		)
+	}
+	result, err := service.managed.RemoveManagedNetwork(ctx, request)
 	if err != nil {
 		slog.Error("failed to remove root-owned network", "network_id", network.ID, "error", err)
+		if networkservice.ManagedNetworkRemovalUnattempted(err) {
+			releaseErr := service.repo.ReleaseManagedNetworkRemoval(context.WithoutCancel(ctx), network.ID, attemptID)
+			if releaseErr != nil {
+				slog.Error(
+					"failed to clear unattempted network retirement",
+					"network_id",
+					network.ID,
+					"error",
+					releaseErr,
+				)
+				err = errors.Join(err, errs.WrapMsg(errs.CodeDatabaseError,
+					"clear unattempted network retirement; retry removal to reconcile", releaseErr))
+			}
+		}
 		return result, err
 	}
 	if result.RetiredInventory {
@@ -148,10 +185,11 @@ func (service *Service) RemoveWithResult(
 			err,
 		)
 	}
-	if hasReferences {
-		return result, service.repo.SoftDelete(ctx, network.ID)
+	if err := service.repo.CompleteManagedNetworkRemoval(ctx, network.ID, hasReferences); err != nil {
+		slog.Error("failed to finalize retired network projection", "network_id", network.ID, "error", err)
+		return result, errs.WrapMsg(errs.CodeDatabaseError, "finalize retired network projection; retry removal", err)
 	}
-	return result, service.repo.Delete(ctx, network.ID)
+	return result, nil
 }
 
 // RemoveMany stops at the first failed exact network transaction.

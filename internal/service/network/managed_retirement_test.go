@@ -92,6 +92,7 @@ func TestForcedNetworkRemovalKeepsEarlierReservationWhenAnotherIsOwned(t *testin
 	server := NewManagedNetworkRemovalServer(unexpectedSnapshotCensus{})
 	_, err := server.removeManagedNetworkCascade(ctx, tx)
 	require.Error(t, err)
+	require.True(t, ManagedNetworkRemovalUnattempted(err))
 	got, _, _, found, err := store.read(ctx, first.ID)
 	require.NoError(t, err)
 	require.True(t, found)

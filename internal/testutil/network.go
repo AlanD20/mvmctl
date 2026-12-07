@@ -8,18 +8,21 @@ import (
 
 	"mvmctl/internal/core/network"
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 // NetworkRepo is an in-memory network repository for testing.
 // Includes soft-delete filtering (deleted_at IS NULL, is_present = 1).
 type NetworkRepo struct {
-	mu       sync.RWMutex
-	networks map[string]*model.NetworkItem
+	mu          sync.RWMutex
+	networks    map[string]*model.NetworkItem
+	retirements map[string]map[string]bool
 }
 
 func NewNetworkRepo() *NetworkRepo {
 	return &NetworkRepo{
-		networks: make(map[string]*model.NetworkItem),
+		networks:    make(map[string]*model.NetworkItem),
+		retirements: make(map[string]map[string]bool),
 	}
 }
 
@@ -105,7 +108,52 @@ func (r *NetworkRepo) ListAll(_ context.Context) ([]*model.NetworkItem, error) {
 func (r *NetworkRepo) Upsert(_ context.Context, n *model.NetworkItem) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if len(r.retirements[n.ID]) != 0 {
+		return errs.New(errs.CodeNetworkCreateFailed, "network retirement is pending or complete")
+	}
 	r.networks[n.ID] = n
+	return nil
+}
+
+func (r *NetworkRepo) RequireManagedNetworkAvailable(_ context.Context, id string) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.retirements[id]) != 0 {
+		return errs.New(errs.CodeNetworkCreateFailed, "network retirement is pending or complete")
+	}
+	return nil
+}
+
+func (r *NetworkRepo) ReserveManagedNetworkRemoval(_ context.Context, id, attemptID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.retirements[id] == nil {
+		r.retirements[id] = make(map[string]bool)
+	}
+	r.retirements[id][attemptID] = true
+	return nil
+}
+
+func (r *NetworkRepo) ReleaseManagedNetworkRemoval(_ context.Context, id, attemptID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if attemptID != "" {
+		delete(r.retirements[id], attemptID)
+	}
+	return nil
+}
+
+func (r *NetworkRepo) CompleteManagedNetworkRemoval(_ context.Context, id string, retainReferences bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.retirements[id] = map[string]bool{"": true}
+	if !retainReferences {
+		delete(r.networks, id)
+	} else if n := r.networks[id]; n != nil {
+		now := time.Now().UTC().Format(time.RFC3339)
+		n.DeletedAt = &now
+		n.IsPresent, n.BridgeActive, n.IsDefault = false, false, false
+	}
 	return nil
 }
 
@@ -115,7 +163,8 @@ func (r *NetworkRepo) ProjectManagedNetworkReady(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := r.networks[expected.ID]
-	if n == nil || n.DeletedAt != nil || n.Subnet != expected.Subnet || n.IPv4Gateway != expected.IPv4Gateway ||
+	if n == nil || n.DeletedAt != nil || len(r.retirements[expected.ID]) != 0 ||
+		n.Subnet != expected.Subnet || n.IPv4Gateway != expected.IPv4Gateway ||
 		n.NATEnabled != expected.NATEnabled || n.NATUplink != expected.NATUplink ||
 		n.NATUplinkGateway != expected.NATUplinkGateway {
 		return nil, nil
@@ -140,6 +189,9 @@ func (r *NetworkRepo) UpdateBridgeActive(_ context.Context, networkID string, ac
 func (r *NetworkRepo) SetDefault(_ context.Context, id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if len(r.retirements[id]) != 0 {
+		return errs.NotFound(errs.CodeNetworkNotFound, "default network target unavailable: "+id)
+	}
 	// Clear existing defaults
 	for _, n := range r.networks {
 		if n.DeletedAt == nil {
@@ -158,7 +210,7 @@ func (r *NetworkRepo) GetDefault(_ context.Context) (*model.NetworkItem, error) 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, n := range r.networks {
-		if n.IsDefault && r.isNotDeleted(n) {
+		if n.IsDefault && r.isNotDeleted(n) && len(r.retirements[n.ID]) == 0 {
 			return n, nil
 		}
 	}

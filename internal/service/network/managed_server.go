@@ -201,6 +201,12 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 func (server *ManagedNetworkServer) RemoveManagedNetwork(
 	ctx context.Context, ownerUID uint32, request ManagedNetworkRemoveRequest,
 ) (_ ManagedNetworkRemovalResult, returnErr error) {
+	attempted := false
+	defer func() {
+		if !attempted && returnErr != nil {
+			returnErr = managedNetworkRemovalUnattemptedError(returnErr)
+		}
+	}()
 	if err := request.Validate(); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
@@ -215,6 +221,8 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 		}
 	}
 	if request.RetireFloatingIPs {
+		// The cascade classifies its own first retirement effect.
+		attempted = true
 		return server.removeManagedNetworkCascade(ctx, tx)
 	}
 	if tx.retirement != nil {
@@ -228,6 +236,7 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 		)
 	}
 	if !tx.found || tx.removed {
+		attempted = true
 		if err := tx.completeNetworkAbsence(ctx); err != nil {
 			return ManagedNetworkRemovalResult{}, err
 		}
@@ -236,6 +245,7 @@ func (server *ManagedNetworkServer) RemoveManagedNetwork(
 	if err := server.admitLiveNetworkRemoval(ctx, tx, nil, false, true); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}
+	attempted = true
 	if err := tx.firewall.ActivateNetworkRemoval(ctx); err != nil {
 		return ManagedNetworkRemovalResult{}, err
 	}

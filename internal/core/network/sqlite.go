@@ -68,12 +68,13 @@ func (r *sqliteRepo) ListAll(ctx context.Context) ([]*model.NetworkItem, error) 
 }
 
 func (r *sqliteRepo) Upsert(ctx context.Context, n *model.NetworkItem) error {
-	_, err := r.db.ExecContext(ctx,
+	result, err := r.db.ExecContext(ctx,
 		`INSERT INTO networks (
 			id, name, subnet, bridge, ipv4_gateway,
 			bridge_active, nat_enabled, nat_uplink, nat_uplink_gateway,
 			is_default, is_present, created_at, updated_at, deleted_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE NOT EXISTS (SELECT 1 FROM managed_network_retirements WHERE network_id = ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			subnet = excluded.subnet,
@@ -90,9 +91,19 @@ func (r *sqliteRepo) Upsert(ctx context.Context, n *model.NetworkItem) error {
 		n.ID, n.Name, n.Subnet, n.Bridge, n.IPv4Gateway,
 		infra.BoolToInt(n.BridgeActive), infra.BoolToInt(n.NATEnabled), n.NATUplink, n.NATUplinkGateway,
 		infra.BoolToInt(n.IsDefault), infra.BoolToInt(n.IsPresent),
-		n.CreatedAt, n.UpdatedAt, n.DeletedAt,
+		n.CreatedAt, n.UpdatedAt, n.DeletedAt, n.ID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return managedNetworkUnavailable(n.ID)
+	}
+	return nil
 }
 
 func (r *sqliteRepo) ProjectManagedNetworkReady(
@@ -104,6 +115,7 @@ func (r *sqliteRepo) ProjectManagedNetworkReady(
 		WHERE id = ? AND deleted_at IS NULL
 			AND subnet = ? AND ipv4_gateway = ? AND nat_enabled = ?
 			AND nat_uplink = ? AND nat_uplink_gateway = ?
+			AND NOT EXISTS (SELECT 1 FROM managed_network_retirements WHERE network_id = networks.id)
 		RETURNING *`,
 		bridge, expected.ID, expected.Subnet, expected.IPv4Gateway, infra.BoolToInt(expected.NATEnabled),
 		expected.NATUplink, expected.NATUplinkGateway,
@@ -169,7 +181,8 @@ func (r *sqliteRepo) SetDefault(ctx context.Context, networkID string) error {
 	result, err := tx.ExecContext(
 		ctx,
 		`UPDATE networks SET is_default = 1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = ? AND deleted_at IS NULL AND is_present = 1`,
+		WHERE id = ? AND deleted_at IS NULL AND is_present = 1
+			AND NOT EXISTS (SELECT 1 FROM managed_network_retirements WHERE network_id = networks.id)`,
 		networkID,
 	)
 	if err != nil {
@@ -189,7 +202,8 @@ func (r *sqliteRepo) SetDefault(ctx context.Context, networkID string) error {
 func (r *sqliteRepo) GetDefault(ctx context.Context) (*model.NetworkItem, error) {
 	var n model.NetworkItem
 	err := r.db.GetContext(ctx, &n,
-		`SELECT * FROM networks WHERE is_default = 1 AND deleted_at IS NULL LIMIT 1`)
+		`SELECT * FROM networks WHERE is_default = 1 AND deleted_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM managed_network_retirements WHERE network_id = networks.id) LIMIT 1`)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

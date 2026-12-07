@@ -92,6 +92,8 @@ func (op *Operation) removeManagedNetwork(
 ) (results.MutationEffect, error) {
 	receipt, err := op.Services.Network.RemoveWithResult(ctx, item, force)
 	switch {
+	case networkservice.ManagedNetworkRemovalUnattempted(err):
+		return results.MutationUnattempted, err
 	case receipt.NetworkID == "":
 		return remoteMutationFailure(err), err
 	case receipt.AlreadyAbsent:

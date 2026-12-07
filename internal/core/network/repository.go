@@ -16,7 +16,11 @@ type Repository interface {
 	Count(ctx context.Context) (int, error)
 	ListAll(ctx context.Context) ([]*model.NetworkItem, error)
 	Upsert(ctx context.Context, network *model.NetworkItem) error
-	// ProjectManagedNetworkReady returns the updated row, or nil if no active row matches the expected intent.
+	RequireManagedNetworkAvailable(ctx context.Context, networkID string) error
+	ReserveManagedNetworkRemoval(ctx context.Context, networkID, attemptID string) error
+	ReleaseManagedNetworkRemoval(ctx context.Context, networkID, attemptID string) error
+	CompleteManagedNetworkRemoval(ctx context.Context, networkID string, retainReferences bool) error
+	// ProjectManagedNetworkReady returns the updated row, or nil if no unfenced active row matches the expected intent.
 	ProjectManagedNetworkReady(
 		ctx context.Context,
 		expected *model.NetworkItem,

@@ -123,6 +123,13 @@ CREATE TABLE networks (
 );
 CREATE INDEX idx_networks_name ON networks(name);
 
+-- NETWORK RETIREMENT: An empty attempt ID is the permanent terminal fence.
+CREATE TABLE managed_network_retirements (
+    network_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    PRIMARY KEY (network_id, attempt_id)
+) WITHOUT ROWID;
+
 -- NETWORK_LEASES: IP allocation tracking
 -- JSON mappings: vm_name -> vm_id (stores ID hash), ip -> ipv4
 -- expires_at is NULL by default: leases are valid for VM's entire lifecycle
