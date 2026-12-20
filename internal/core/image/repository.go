@@ -35,7 +35,7 @@ type Repository interface {
 	SoftDelete(ctx context.Context, imageID string) error
 	// Delete removes an image record permanently.
 	Delete(ctx context.Context, imageID string) error
-	// RetireForPrune rechecks the exact image and current references under the SQLite writer reservation.
+	// RetireForPrune claims the eligible image and excludes new references during file retirement.
 	// The callback retires managed bytes before the eligible row is hard- or soft-deleted.
 	RetireForPrune(ctx context.Context, selected *model.ImageItem, force bool,
 		retireFiles func(context.Context, *model.ImageItem) error) (hardRemoved, filesRetired bool, err error)

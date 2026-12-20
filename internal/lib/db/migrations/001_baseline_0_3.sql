@@ -364,6 +364,50 @@ CREATE INDEX idx_snapshots_kernel ON snapshots(kernel_id);
 CREATE INDEX idx_snapshots_network ON snapshots(network_id);
 CREATE INDEX idx_snapshots_binary ON snapshots(binary_id);
 
+-- A prune claim survives interruption while the filesystem and broker retire the image.
+CREATE TABLE image_prune_claims (
+    image_id TEXT PRIMARY KEY NOT NULL REFERENCES images(id) ON DELETE RESTRICT
+);
+
+CREATE TRIGGER protect_pruning_image BEFORE UPDATE OF
+    id, type, version, name, distro, arch, path, fs_type, fs_uuid, compressed_size,
+    original_size, compression_ratio, compressed_format, minimum_rootfs_size_mib,
+    pulled_at, is_imported, created_at, deleted_at ON images
+WHEN EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
+CREATE TRIGGER prevent_pruning_default BEFORE UPDATE OF is_default ON images
+WHEN NEW.is_default AND EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
+CREATE TRIGGER prevent_vm_instances_insert_pruning_image BEFORE INSERT ON vm_instances
+WHEN EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = NEW.image_id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
+CREATE TRIGGER prevent_vm_instances_update_pruning_image BEFORE UPDATE OF image_id ON vm_instances
+WHEN EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = NEW.image_id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
+CREATE TRIGGER prevent_snapshots_insert_pruning_image BEFORE INSERT ON snapshots
+WHEN EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = NEW.image_id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
+CREATE TRIGGER prevent_snapshots_update_pruning_image BEFORE UPDATE OF image_id ON snapshots
+WHEN EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = NEW.image_id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
 CREATE TABLE network_traffic_policies (
     id TEXT PRIMARY KEY CHECK(length(id) = 64 AND id NOT GLOB '*[^0-9a-f]*'),
     source_network_id TEXT NOT NULL,
