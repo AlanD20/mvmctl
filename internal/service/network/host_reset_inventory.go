@@ -212,11 +212,16 @@ func (inventory *hostResetNetworkInventory) readHistory(
 	if err != nil {
 		return networkAuthorityEffectError("enumerate host reset network history", err)
 	}
-	if name == managedNetworkRetirementDirectory && len(names) != 0 {
-		return networkAuthorityCorruptError("host reset requires all pending network removals to complete", nil)
-	}
 	store := &networkStoreUID{deps: owner.deps, policy: owner.policy, uid: owner.uid, stateFD: fd}
 	switch name {
+	case managedNetworkRetirementDirectory:
+		// Exclusive host admission excludes plan publishers. Never treat a published plan as history.
+		for _, leaf := range names {
+			if !networkStoreTempNamePattern.MatchString(leaf) {
+				return networkAuthorityCorruptError("host reset requires all pending network removals to complete", nil)
+			}
+		}
+		return recoverManagedRetirementStages(ctx, store, names)
 	case "cancelled":
 		names, err = recoverManagedCancellationRecordStages(ctx, store, names)
 	case "topologies", "networkless":

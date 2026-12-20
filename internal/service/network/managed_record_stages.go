@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -168,4 +169,17 @@ func inspectUnpublishedNetworkStage(
 		return unix.Stat_t{}, networkAuthorityCorruptError("unsafe unpublished managed network stage", nil)
 	}
 	return pinned, nil
+}
+
+// The network ID and both digests have a fixed width. Bound even interrupted writes to this owner's plan size.
+func recoverManagedRetirementStages(ctx context.Context, store *networkStoreUID, names []string) error {
+	fixed := strings.Repeat("0", 64)
+	raw, err := json.Marshal(managedNetworkRetirement{
+		Schema: 1, OwnerUID: store.uid, NetworkID: NetworkID(fixed), NetworkDigest: fixed, FloatingIPDigest: fixed,
+	})
+	if err != nil {
+		return networkAuthorityCorruptError("encode network removal plan size bound", err)
+	}
+	_, err = recoverManagedNetworkStages(ctx, store, names, int64(len(raw)))
+	return err
 }

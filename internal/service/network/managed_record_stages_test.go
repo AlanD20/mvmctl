@@ -92,6 +92,9 @@ func TestHostResetNetworkInventoryRetainsUnsafeRecordStages(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, nil, 0600))
 			require.NoError(t, os.Chmod(path, 0640))
 		}},
+		"oversized removal plan": {directory: "removing", prepare: func(t *testing.T, path string) {
+			require.NoError(t, os.WriteFile(path, make([]byte, maxNetworkAuthorityRecordBytes), 0600))
+		}},
 		"oversized cancellation": {directory: "cancelled", prepare: func(t *testing.T, path string) {
 			require.NoError(t, os.WriteFile(path, make([]byte, maxNetworkAuthorityRecordBytes), 0600))
 		}},
@@ -161,4 +164,28 @@ func TestManagedNetworkInventoryRejectsUnknownStageNames(t *testing.T) {
 	require.ErrorContains(t, err, "incomplete or unknown state")
 	_, err = os.Lstat(path)
 	require.NoError(t, err)
+}
+
+func TestHostResetRecoversOnlyUnpublishedRemovalPlans(t *testing.T) {
+	for _, leaf := range []string{"", testNetworkID + ".json", ".mvm-network-unknown.tmp"} {
+		t.Run("additional entry "+leaf, func(t *testing.T) {
+			fixture := newNetworkStoreFixture(t)
+			dir := filepath.Join(filepath.Dir(fixture.recordPath), "removing")
+			require.NoError(t, os.Mkdir(dir, 0700))
+			stage := filepath.Join(dir, ".mvm-network-0123456789abcdef0123456789abcdef.tmp")
+			require.NoError(t, os.WriteFile(stage, []byte(`{"schema":`), 0600))
+			if leaf != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, leaf), []byte("pending"), 0600))
+			}
+			_, err := readHostResetNetworkInventory(t.Context(), fixture.storeRoot)
+			if leaf != "" {
+				require.Error(t, err)
+				require.FileExists(t, stage)
+				require.FileExists(t, filepath.Join(dir, leaf))
+				return
+			}
+			require.NoError(t, err)
+			require.NoFileExists(t, stage)
+		})
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -171,4 +172,65 @@ func TestManagedBridgePreparationRemovalRequiresCurrentBootEvidence(t *testing.T
 	require.Equal(t, link, links.route.mustLink(t, links.hostFD, name))
 	require.NoError(t, tx.discardPreparedBridge(t.Context(), links.hostFD, links.hostNamespace, intent.bootID))
 	require.Nil(t, links.route.link(links.hostFD, name))
+}
+
+func TestManagedBridgeRetryRefreshesAutoUplinkOnlyBeforeCreation(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		created         bool
+		changeNamespace bool
+	}{
+		{name: "absent bridge"},
+		{name: "lost creation acknowledgement", created: true},
+		{name: "different namespace", changeNamespace: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, links, tx, intent := newManagedBridgePreparationTest(t)
+			intent.configuration.nat = true
+			intent.configuration.uplink = &selectedUplink{
+				link: linkIdentity{name: "eth0", ifIndex: 10, namespace: links.hostNamespace},
+				route: routeIPv4Observation{destination: netip.MustParsePrefix("0.0.0.0/0"),
+					ifIndex: 10, table: unix.RT_TABLE_MAIN, kind: unix.RTN_UNICAST},
+			}
+			if test.created {
+				links.route.createError = unix.EIO
+				_, err := tx.prepareManagedBridge(t.Context(), links.hostFD, intent)
+				require.ErrorIs(t, err, unix.EIO)
+			} else {
+				require.NoError(t, tx.publishPreparation(t.Context(), intent))
+			}
+			old, err := store.uid.readPreparation(t.Context(), intent.networkID)
+			require.NoError(t, err)
+			require.NotNil(t, old)
+			tx.preparation = old
+			if test.changeNamespace {
+				intent.managedBridge.namespace.inode++
+				intent.configuration.uplink.link.namespace = intent.managedBridge.namespace
+			}
+			intent.configuration.uplink.link.name = "eth1"
+			intent.configuration.uplink.link.ifIndex = 11
+			intent.configuration.uplink.route.ifIndex = 11
+			record, retryErr := tx.prepareManagedBridge(t.Context(), links.hostFD, intent)
+			current, err := store.uid.readPreparation(t.Context(), intent.networkID)
+			require.NoError(t, err)
+			require.NotNil(t, current)
+			if test.created || test.changeNamespace {
+				require.Error(t, retryErr)
+				require.Equal(t, old, current)
+				if test.created {
+					link := links.route.mustLink(t, links.hostFD, intent.managedBridge.name)
+					require.Equal(t, old.address, link.address)
+					require.Empty(t, link.alias)
+				} else {
+					require.Nil(t, links.route.link(links.hostFD, intent.managedBridge.name))
+				}
+				return
+			}
+			require.NoError(t, retryErr)
+			require.Equal(t, intent.configuration.uplink, current.record.configuration.uplink)
+			link := links.route.mustLink(t, links.hostFD, intent.managedBridge.name)
+			require.Equal(t, current.address, link.address)
+			require.Equal(t, record.managedBridge.ifIndex, link.ifIndex)
+		})
+	}
 }

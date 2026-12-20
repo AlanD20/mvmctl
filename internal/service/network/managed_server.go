@@ -129,7 +129,10 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 			selected := tx.uplink.selected
 			intent.configuration.uplink = &selected
 		}
-		if tx.priorBoot != nil {
+		refreshUplink := tx.preparation != nil && tx.preparation.record.bootID == boot &&
+			sameNetworkCreationIntent(tx.preparation.record, intent) &&
+			tx.preparation.record.managedBridge.namespace == host && !tx.preparation.matches(intent)
+		if tx.priorBoot != nil || refreshUplink {
 			if _, err := tx.inspectPreparedBridge(ctx, fd, intent); err != nil {
 				return ManagedNetworkResult{}, err
 			}
@@ -139,6 +142,11 @@ func (server *ManagedNetworkServer) CreateManagedNetwork(
 				HostNamespace: firewall.NamespaceIdentity{Device: host.device, Inode: host.inode},
 			})
 			if err != nil {
+				return ManagedNetworkResult{}, err
+			}
+		}
+		if refreshUplink && tx.priorBoot == nil {
+			if err := tx.firewall.VerifyNetworkAbsent(ctx); err != nil {
 				return ManagedNetworkResult{}, err
 			}
 		}

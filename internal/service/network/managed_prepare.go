@@ -196,8 +196,24 @@ func (tx *managedNetworkTransaction) prepareManagedBridge(
 	if _, err := tx.inspectPreparedBridge(ctx, fd, intent); err != nil {
 		return networkAuthorityRecord{}, err
 	}
-	if tx.preparation != nil && tx.preparation.record.bootID != intent.bootID {
-		// Observing absence above is required before replacing historical preparation evidence.
+	if tx.preparation != nil && !tx.preparation.matches(intent) {
+		// inspectPreparedBridge rejects every occupied name when the binding differs. On the same
+		// boot only resolved uplink evidence can change, never the pinned host namespace.
+		previous := tx.preparation.record
+		if previous.bootID == intent.bootID {
+			if previous.managedBridge.namespace != intent.managedBridge.namespace {
+				return networkAuthorityRecord{}, networkAuthorityCorruptError("managed bridge namespace changed", nil)
+			}
+			if err := tx.requireNoLiveTopologyClaims(ctx); err != nil {
+				return networkAuthorityRecord{}, err
+			}
+			if err := verifyNamedRouting(ctx, fd, previous, false); err != nil {
+				return networkAuthorityRecord{}, err
+			}
+			if err := tx.requireAbsentBridge(ctx); err != nil {
+				return networkAuthorityRecord{}, err
+			}
+		}
 		if err := tx.clearPreparation(ctx); err != nil {
 			return networkAuthorityRecord{}, err
 		}
