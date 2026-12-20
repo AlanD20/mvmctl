@@ -106,14 +106,12 @@ mvm kernel pull --type official --clean-build
 mvm kernel pull --type official --keep-build-dir
 ```
 
-An explicit `MVM_TEMP_DIR` places official-kernel build work in
-`<MVM_TEMP_DIR>/kernel-build`, with compiled-cache artifacts beside that directory.
-If the variable is unset or empty, the embedded spec's `build_dir` remains in use.
-This override does not change the spec or the managed output location.
+Official builds use a private `kernel-build-<uid>` directory under the managed cache's `tmp/` directory.
+Set `MVM_TEMP_DIR` to choose another parent. The workspace must belong to you and have mode `0700`.
+Use a path without symlinks or group-writable parents. Sticky temporary directories such as `/tmp` are allowed.
 
-`--clean-build` bypasses the compiled-output cache; it does not remove an existing
-source tree or tarball. For a fresh producer run, select a new task-specific scratch
-directory. `--keep-build-dir` retains the build tree after successful compilation.
+A cache hit requires a matching build configuration and artifact digest. Each fresh build extracts a new source
+tree. Use `--clean-build` to skip the compiled cache or `--keep-build-dir` to retain the tree for debugging.
 
 ```bash
 MVM_TEMP_DIR="$PWD/.tmp/kernel-build-run" \

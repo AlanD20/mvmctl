@@ -9,7 +9,7 @@ kernel-official:
   base_config_url_template: "https://raw.githubusercontent.com/firecracker-microvm/firecracker/main/resources/guest_configs/microvm-kernel-ci-{arch}-6.1.config"
   config_fragments: []
   output_name: vmlinux-official
-  build_dir: /tmp/mvmctl/kernel-build
+  build_dir: null
   parallel_jobs: null
   default_configs:
     # Filesystems
@@ -285,7 +285,6 @@ kernel-firecracker:
   list_url_template: "http://spec.ccfc.min.s3.amazonaws.com/?prefix=firecracker-ci/{ci_version}/{arch}/vmlinux-{version}&list-type=2"
   base_config_url_template: "https://raw.githubusercontent.com/firecracker-microvm/firecracker/main/resources/guest_configs/microvm-kernel-ci-{arch}-{version}.config"
   output_name: vmlinux-firecracker
-  build_dir: /tmp/mvmctl/kernel-build
   sha256: null
   sha256_url: null
   config_fragments: []

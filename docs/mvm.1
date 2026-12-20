@@ -534,9 +534,9 @@ under /tmp/mvmctl-<uid>/ready (tmpfs only when /tmp is tmpfs).
 .TP
 .BR MVM_TEMP_DIR
 Override per-operator temporary work directory, warm-pool location and
-official-kernel scratch when set. Kernel builds use <value>/kernel-build;
-unset or empty preserves the embedded spec's build_dir. Ordinary temporary
-work defaults to tmp/ beneath the managed cache, normally ~/.cache/mvmctl/tmp.
+official-kernel scratch when set. Kernel builds use a private kernel-build-<uid>
+directory beneath this path. The default parent is tmp/ beneath the managed
+cache, normally ~/.cache/mvmctl/tmp.
 .SH FILES
 .TP
 .I ~/.cache/mvmctl/

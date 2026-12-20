@@ -27,7 +27,6 @@ const (
 const (
 	KernelBuildLogSuffix = ".build.log"
 	KernelTarballPattern = "linux-%s.tar.xz"
-	KernelSrcDirPattern  = "linux-%s-%s"
 	KernelCacheMarker    = "kernel-cache-%s.marker"
 	KernelCachePath      = "kernel-cache-%s.vmlinux"
 	KernelOutputPattern  = "%s-%s-%s"

@@ -265,23 +265,17 @@ func TestBuildOfficialKernelUsesReceiverStagingLeaf(t *testing.T) {
 				DefaultConfigs: map[string]string{},
 			}
 			service := NewService(&managedOutputRepository{}, managedDir)
-			configHash := service.computeConfigHash(spec, spec.Version, nil, nil)
-			cacheKey := fmt.Sprintf("%s-%s", spec.Version, configHash)
-			for cacheDir, payload := range map[string]string{
-				filepath.Dir(buildDir): "spec-kernel",
-				scratchDir:             "scratch-kernel",
-			} {
-				require.NoError(t, os.MkdirAll(cacheDir, 0755))
-				require.NoError(t, os.WriteFile(
+			cfg := BuildConfig{Spec: spec, Version: spec.Version, Arch: "x86_64"}
+			cacheKey, err := cfg.cacheKey(nil)
+			require.NoError(t, err)
+			for base, payload := range map[string]string{buildDir: "spec-kernel", scratchDir: "scratch-kernel"} {
+				cacheDir := filepath.Join(base, fmt.Sprintf("kernel-build-%d", os.Geteuid()))
+				require.NoError(t, os.MkdirAll(cacheDir, 0700))
+				artifact := filepath.Join(root, payload)
+				require.NoError(t, os.WriteFile(artifact, []byte(payload), 0600))
+				require.NoError(t, publishKernelBuildCache(t.Context(), artifact,
 					filepath.Join(cacheDir, fmt.Sprintf(KernelCacheMarker, cacheKey)),
-					[]byte(cacheKey),
-					0644,
-				))
-				require.NoError(t, os.WriteFile(
-					filepath.Join(cacheDir, fmt.Sprintf(KernelCachePath, cacheKey)),
-					[]byte(payload),
-					0755,
-				))
+					filepath.Join(cacheDir, fmt.Sprintf(KernelCachePath, cacheKey)), cacheKey))
 			}
 
 			result, err := service.BuildOfficialKernel(
