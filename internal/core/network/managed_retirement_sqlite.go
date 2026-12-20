@@ -2,12 +2,11 @@ package network
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"time"
 
 	"github.com/jmoiron/sqlx"
 
+	"mvmctl/internal/lib/db"
 	"mvmctl/pkg/errs"
 )
 
@@ -31,7 +30,7 @@ func managedNetworkUnavailable(networkID string) error {
 
 // ReserveManagedNetworkRemoval commits before root is called. Each attempt owns only its own reservation.
 func (r *sqliteRepo) ReserveManagedNetworkRemoval(ctx context.Context, networkID, attemptID string) error {
-	return r.writeManagedNetworkRetirement(ctx, func(conn *sqlx.Conn) error {
+	return db.WithDurableConnection(ctx, r.db, func(conn *sqlx.Conn) error {
 		_, err := conn.ExecContext(ctx,
 			`INSERT INTO managed_network_retirements (network_id, attempt_id) VALUES (?, ?)`, networkID, attemptID)
 		return err
@@ -40,7 +39,7 @@ func (r *sqliteRepo) ReserveManagedNetworkRemoval(ctx context.Context, networkID
 
 // ReleaseManagedNetworkRemoval consumes one proved no-effect attempt without releasing older uncertain attempts.
 func (r *sqliteRepo) ReleaseManagedNetworkRemoval(ctx context.Context, networkID, attemptID string) error {
-	return r.writeManagedNetworkRetirement(ctx, func(conn *sqlx.Conn) error {
+	return db.WithDurableConnection(ctx, r.db, func(conn *sqlx.Conn) error {
 		_, err := conn.ExecContext(ctx,
 			`DELETE FROM managed_network_retirements WHERE network_id = ? AND attempt_id = ? AND attempt_id <> ''`,
 			networkID, attemptID)
@@ -50,7 +49,7 @@ func (r *sqliteRepo) ReleaseManagedNetworkRemoval(ctx context.Context, networkID
 
 // CompleteManagedNetworkRemoval retires the identity and finalizes the row in one SQLite transaction.
 func (r *sqliteRepo) CompleteManagedNetworkRemoval(ctx context.Context, networkID string, retainReferences bool) error {
-	return r.writeManagedNetworkRetirement(ctx, func(conn *sqlx.Conn) error {
+	return db.WithDurableConnection(ctx, r.db, func(conn *sqlx.Conn) error {
 		tx, err := conn.BeginTxx(ctx, nil)
 		if err != nil {
 			return err
@@ -78,30 +77,4 @@ func (r *sqliteRepo) CompleteManagedNetworkRemoval(ctx context.Context, networkI
 		}
 		return tx.Commit()
 	})
-}
-
-func (r *sqliteRepo) writeManagedNetworkRetirement(
-	ctx context.Context, write func(*sqlx.Conn) error,
-) (returnErr error) {
-	conn, err := r.db.Connx(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { returnErr = errors.Join(returnErr, conn.Close()) }()
-
-	var synchronous int
-	if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous); err != nil {
-		return err
-	}
-	// SQLite's default WAL writer can lose a recent commit on power failure.
-	if synchronous < 2 {
-		if _, err := conn.ExecContext(ctx, "PRAGMA synchronous = FULL"); err != nil {
-			return err
-		}
-		defer func() {
-			_, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("PRAGMA synchronous = %d", synchronous))
-			returnErr = errors.Join(returnErr, err)
-		}()
-	}
-	return write(conn)
 }
