@@ -122,6 +122,10 @@ func (r *VolumeRepo) RemoveConfiguredVolume(
 	return errs.New(errs.CodeDatabaseError, "volume-only test repository cannot remove VM references")
 }
 
+func (r *VolumeRepo) ClaimLiveMutation(ctx context.Context, _, _ string) (func(), error) {
+	return func() {}, ctx.Err()
+}
+
 func (r *VolumeRepo) RequireNoPendingRemoval(ctx context.Context, _ string) error { return ctx.Err() }
 
 func (r *VolumeRepo) GrowConfiguredVolume(

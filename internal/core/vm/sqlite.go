@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 
 	"github.com/jmoiron/sqlx"
 
 	"mvmctl/internal/lib/db"
+	"mvmctl/internal/lib/launchlock"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
 )
@@ -448,46 +451,36 @@ func (r *sqliteRepo) CreateLaunchedWithVolumes(
 	launch func(context.Context, []*model.VolumeItem) (*model.VMItem, error),
 	verify func(context.Context) error,
 ) error {
-	return r.writeLaunchProjection(ctx, verify, func(tx *sqlx.Tx) error {
-		if _, err := tx.ExecContext(ctx, "UPDATE volumes SET id = id WHERE 0"); err != nil {
-			return errs.WrapMsg(errs.CodeDatabaseError, "acquire configured volume writer", err)
-		}
-		volumes := make([]*model.VolumeItem, 0, len(volumeIDs))
-		seen := make(map[string]bool, len(volumeIDs))
-		for _, id := range volumeIDs {
-			var volume model.VolumeItem
-			err := tx.GetContext(ctx, &volume, `SELECT * FROM volumes WHERE id = ?
-				AND NOT EXISTS (SELECT 1 FROM volume_removals WHERE volume_id = volumes.id)`, id)
-			if errors.Is(err, sql.ErrNoRows) {
-				return errs.New(errs.CodeVolumeError, "launch volume is missing or pending removal",
-					errs.WithClass(errs.ClassConflict), errs.WithEntity(id))
-			}
-			if err != nil {
-				return errs.WrapMsg(errs.CodeDatabaseError, "read initial configured volume", err)
-			}
-			if seen[id] || volume.Format != model.VolumeFormatRaw || volume.SizeBytes <= 0 {
-				return errs.New(
-					errs.CodeValidationFailed,
-					"configured launch volume is duplicated or not a valid raw volume",
-					errs.WithEntity(id),
-				)
-			}
-			if !(volume.IsReadOnly && volume.IsShareable) &&
-				(volume.VMID != nil || volume.Status != model.VolumeStatusAvailable) {
-				return errs.New(errs.CodeVolumeError, "launch volume is already configured for another VM",
-					errs.WithClass(errs.ClassConflict), errs.WithEntity(id))
-			}
-			seen[id] = true
-			volumes = append(volumes, &volume)
-		}
-		item, err := launch(ctx, volumes)
+	volumeIDs = slices.Clone(volumeIDs)
+	var claim *os.File
+	var volumes []*model.VolumeItem
+	err := r.writeLaunchProjection(ctx, nil, func(tx *sqlx.Tx) error {
+		var err error
+		volumes, err = launchlock.Drives(ctx, tx, volumeIDs, "")
 		if err != nil {
 			return err
 		}
-		if item == nil || item.ID != vmID {
-			return errs.New(errs.CodeDatabaseError, "launched VM differs from configured VM", errs.WithEntity(vmID))
+		claim, err = launchlock.Acquire(ctx, tx, vmID, volumes)
+		return err
+	})
+	if claim != nil {
+		defer claim.Close()
+	}
+	if err != nil {
+		return err
+	}
+	item, err := launch(ctx, volumes)
+	if err != nil {
+		return err
+	}
+	if item == nil || item.ID != vmID {
+		return errs.New(errs.CodeDatabaseError, "launched VM differs from configured VM", errs.WithEntity(vmID))
+	}
+	item.VolumeIDs = volumeIDs
+	return r.writeLaunchProjection(ctx, verify, func(tx *sqlx.Tx) error {
+		if err := launchlock.Recheck(ctx, tx, volumeIDs, "", volumes); err != nil {
+			return err
 		}
-		item.VolumeIDs = volumeIDs
 		if err := insertLaunchedVM(ctx, tx, item); err != nil {
 			return err
 		}
@@ -537,13 +530,18 @@ func (r *sqliteRepo) writeLaunchProjection(
 			)
 		}
 	}()
-	// The write acquires SQLite's writer before the root check. A later generation's
-	// publication cannot pass this transaction and then be overwritten by it.
+	// Acquire the writer before admission reads so a drive mutation cannot
+	// slip between selection and the launch claim.
+	if _, err := tx.ExecContext(ctx, "UPDATE volumes SET id = id WHERE 0"); err != nil {
+		return errs.WrapMsg(errs.CodeDatabaseError, "acquire launch projection writer", err)
+	}
 	if err := write(tx); err != nil {
 		return err
 	}
-	if err := verify(ctx); err != nil {
-		return err
+	if verify != nil {
+		if err := verify(ctx); err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err

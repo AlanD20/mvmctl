@@ -391,6 +391,11 @@ func (op *Operation) VolumeAttach(
 	var guest pciVolumeReadinessClient
 	var guestErr error
 	if vmItem.Status == model.VMStatusRunning || vmItem.Status == model.VMStatusPaused {
+		release, err := op.Repos.Volume.ClaimLiveMutation(ctx, vmItem.ID, vol.ID)
+		if err != nil {
+			return err
+		}
+		defer release()
 		controller = vm.NewController(vmItem, op.Repos.VM)
 		if vmItem.Status == model.VMStatusRunning {
 			client, err := op.vsockClient(ctx, vmItem)
@@ -656,6 +661,11 @@ func (op *Operation) VolumeDetach(
 				}
 			}
 		}
+		release, claimErr := op.Repos.Volume.ClaimLiveMutation(ctx, vmItem.ID, vol.ID)
+		if claimErr != nil {
+			return claimErr
+		}
+		defer release()
 		ctrl := vm.NewController(vmItem, op.Repos.VM)
 		observed, err := ctrl.ObserveVolume(ctx, vol.ID)
 		if err != nil {
