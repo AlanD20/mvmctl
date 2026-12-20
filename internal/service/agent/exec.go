@@ -201,11 +201,8 @@ func handleExecCommand(
 		cmd, commandErr = newReadyCommand(ctx, req.Command, req.User)
 	} else if binding != nil {
 		cmd, commandErr = newSourceCommand(ctx, req.Command, req.User, binding.account, &sourcePIDFD)
-	} else if req.User != "" && req.User != "root" {
-		// Run as a different user via su.
-		cmd = exec.CommandContext(ctx, "su", "-", req.User, "-c", req.Command)
 	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-c", req.Command)
+		cmd, commandErr = newOrdinaryCommand(ctx, req.Command, req.User)
 	}
 	if commandErr != nil {
 		message := commandErr.Error()
@@ -244,6 +241,17 @@ func handleExecCommand(
 		}
 	}
 
+	if binding == nil && req.Type != requestTypeReady {
+		// WaitDelay can close inherited pipes, but a blocked streaming writer
+		// also needs a deadline. Allow time to report an internal timeout.
+		stop := context.AfterFunc(ctx, func() {
+			if err := conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+				_ = conn.Close() // Best effort when deadlines are unavailable.
+			}
+		})
+		defer stop()
+	}
+
 	if err := cmd.Start(); err != nil {
 		slog.Error("command start failed", "id", req.ID, "error", err)
 		connMu.Lock()
@@ -270,11 +278,11 @@ func handleExecCommand(
 
 	exitCode := 0
 	var err error
-	if req.Type == requestTypeReady {
+	if binding == nil {
 		var cleanupErr error
-		err, cleanupErr = waitReadyCommand(ctx, cmd)
+		err, cleanupErr = waitCommandGroup(ctx, cmd, req.Type == requestTypeReady)
 		if cleanupErr != nil {
-			slog.Error("readiness process group cleanup failed", "id", req.ID, "error", cleanupErr)
+			slog.Error("process group cleanup failed", "id", req.ID, "error", cleanupErr)
 			connMu.Lock()
 			_ = writeFrame(conn, &execResponse{
 				ID: req.ID, Type: responseTypeResult, Status: -1, Error: cleanupErr.Error(),
@@ -349,6 +357,31 @@ func handleExecCommand(
 		DurationMs: int(elapsed.Milliseconds()),
 	})
 	connMu.Unlock()
+}
+
+func newOrdinaryCommand(ctx context.Context, command, username string) (*exec.Cmd, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The waiter owns cancellation while the leader's PID is still reserved.
+	commandCtx := context.WithoutCancel(ctx)
+	var cmd *exec.Cmd
+	if username == "" || username == "root" {
+		cmd = exec.CommandContext(commandCtx, "sh", "-c", command)
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	} else {
+		account, err := (systemDestinationAccountResolver{}).Resolve(ctx, username)
+		if err != nil {
+			return nil, err
+		}
+		cmd, err = loginCommand(commandCtx, account, command)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cmd.SysProcAttr.Setsid = true
+	cmd.WaitDelay = 2 * time.Second
+	return cmd, nil
 }
 
 func configureSourceCommand(cmd *exec.Cmd, pidFD *int) {

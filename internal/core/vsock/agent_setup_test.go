@@ -78,7 +78,8 @@ func TestExecSetupDeadline(t *testing.T) {
 
 func TestAgentSetupCancellation(t *testing.T) {
 	for _, stage := range []string{
-		"CONNECT write", "version response", "TTY acknowledgment", "file-transfer acknowledgment",
+		"CONNECT write", "version response", "exec result", "upgrade result",
+		"TTY acknowledgment", "file-transfer acknowledgment",
 	} {
 		t.Run(stage, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -97,6 +98,11 @@ func TestAgentSetupCancellation(t *testing.T) {
 						_, err = connectGuest(ctx, host, client.item.VmID, client.item.Port, 1)
 					case "version response":
 						_, err = client.Exec(ctx, "true", "root", 0, nil, false)
+					case "exec result":
+						client.skipVersionCheck = true
+						_, err = client.Exec(ctx, "true", "root", 0, nil, false)
+					case "upgrade result":
+						err = client.upgradeExec(ctx, "true", "root", 10)
 					case "TTY acknowledgment":
 						client.skipVersionCheck = true
 						err = client.Shell(ctx, "root")
@@ -129,6 +135,12 @@ func TestExecSessionOutlivesSetupDeadline(t *testing.T) {
 		defer guest.Close()
 		client := NewClient(&model.VsockConfigItem{Port: 1024}, budget)
 		client.dialFn = mockDialFn(t, host)
+		reports := make(chan error, 2)
+		client.OnVersionKnown = func(ctx context.Context, _ string) {
+			// Slow bookkeeping must neither expire nor consume the probe budget.
+			time.Sleep(2 * budget)
+			reports <- ctx.Err()
+		}
 		done := make(chan error, 1)
 		go func() {
 			_, err := client.Exec(t.Context(), "true", "root", 0, nil, false)
@@ -149,5 +161,7 @@ func TestExecSessionOutlivesSetupDeadline(t *testing.T) {
 		time.Sleep(2 * budget)
 		require.NoError(t, SendFrame(guest, execResponse{Type: "result"}))
 		assert.NoError(t, <-done)
+		require.Len(t, reports, 1)
+		assert.NoError(t, <-reports)
 	})
 }

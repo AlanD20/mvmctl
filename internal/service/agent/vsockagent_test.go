@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,6 +22,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -1370,4 +1372,41 @@ func TestOpenPTY(t *testing.T) {
 		err = unlockpt(f)
 		assert.Error(t, err, "unlockpt must fail on /dev/null")
 	})
+}
+
+func TestOrdinaryExecDisconnectKillsChild(t *testing.T) {
+	host, guest := net.Pipe()
+	defer host.Close()
+	defer guest.Close()
+	require.NoError(t, host.SetDeadline(time.Now().Add(5*time.Second)))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		New(9999, "", "").handleConnection(t.Context(), guest)
+	}()
+	require.NoError(t, json.NewEncoder(host).Encode(execRequest{
+		ID: "disconnect", Type: requestTypeExec, NoSync: true,
+		Command: `sleep 30 & echo "$!"; wait`,
+	}))
+	var frame execResponse
+	require.NoError(t, json.NewDecoder(host).Decode(&frame))
+	require.Equal(t, responseTypeStdout, frame.Type)
+	child, err := strconv.Atoi(strings.TrimSpace(frame.Data))
+	require.NoError(t, err)
+	fd, err := unix.PidfdOpen(child, 0)
+	require.NoError(t, err)
+	defer unix.Close(fd)
+	defer unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
+
+	require.NoError(t, host.Close())
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	require.Eventually(t, func() bool {
+		count, pollErr := unix.Poll(fds, 0)
+		return pollErr == nil && count == 1 && fds[0].Revents&unix.POLLIN != 0
+	}, 2*time.Second, 10*time.Millisecond, "child must exit when the peer disconnects")
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("exec handler failed to return after disconnect")
+	}
 }

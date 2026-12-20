@@ -9,13 +9,15 @@ import (
 )
 
 // agentSetup owns the deadline and cancellation watcher until protocol setup completes.
-// Closing or finishing a setup stops the watcher before ending its context.
+// Once connected, only caller cancellation may interrupt the session.
 type agentSetup struct {
 	net.Conn
-	caller context.Context
-	ctx    context.Context
-	cancel context.CancelFunc
-	stop   func() bool
+	caller        context.Context
+	ctx           context.Context
+	cancel        context.CancelFunc
+	stop          func() bool
+	reportVersion func(context.Context, string)
+	version       string
 }
 
 func newAgentSetup(ctx context.Context, timeout time.Duration) *agentSetup {
@@ -52,7 +54,19 @@ func (s *agentSetup) finish() error {
 		return errs.WrapMsg(errs.CodeVsockConnectionFailed, "clear agent setup deadline", err)
 	}
 	s.cancel()
-	return nil
+	conn := s.Conn
+	s.stop = context.AfterFunc(s.caller, func() { _ = conn.Close() })
+	s.notifyVersion()
+	return s.caller.Err()
+}
+
+// Keep database bookkeeping outside the probe budget, even when the
+// operation-specific handshake fails after a successful version probe.
+func (s *agentSetup) notifyVersion() {
+	if s.reportVersion != nil {
+		s.reportVersion(s.caller, s.version)
+		s.reportVersion = nil
+	}
 }
 
 func (s *agentSetup) closeAttempt() error {
@@ -71,6 +85,7 @@ func (s *agentSetup) closeAttempt() error {
 func (s *agentSetup) Close() error {
 	err := s.closeAttempt()
 	s.cancel()
+	s.notifyVersion()
 	return err
 }
 

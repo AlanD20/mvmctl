@@ -222,6 +222,9 @@ func (c *Client) exec(
 	for {
 		var resp execResponse
 		if err := dec.Decode(&resp); err != nil {
+			if ctxErr := setupContextError(ctx); ctxErr != nil {
+				return nil, ctxErr
+			}
 			slog.Error("vsock read exec response failed", "vm_id", c.item.VmID, "error", err)
 			return nil, errs.WrapMsg(errs.CodeVsockExecFailed, "failed to read exec response", err)
 		}
@@ -506,7 +509,7 @@ func (c *Client) ensureAgent(ctx context.Context) (net.Conn, error) {
 		_ = setup.Close()
 		return nil, err
 	}
-	return setup.Conn, nil
+	return setup, nil
 }
 
 // openAgent retries until the agent responds or the probe timeout expires. A successful
@@ -522,6 +525,12 @@ func (c *Client) openAgent(ctx context.Context) (_ *agentSetup, returnErr error)
 	defer func() {
 		if returnErr != nil {
 			_ = setup.Close()
+			if c.upgradeInProgress {
+				c.upgradeInProgress = false
+				if c.OnUpgradeFailed != nil {
+					c.OnUpgradeFailed(ctx, returnErr)
+				}
+			}
 		}
 	}()
 	attempts := 0
@@ -619,9 +628,7 @@ func (c *Client) openAgent(ctx context.Context) (_ *agentSetup, returnErr error)
 			// version is at least as new as the host binary.
 			if c.upgradeInProgress && version.Compare(hostVersion, agentVersion) <= 0 {
 				c.upgradeInProgress = false
-				if c.OnUpgradeCompleted != nil {
-					c.OnUpgradeCompleted(setup.ctx, agentVersion)
-				}
+				setup.reportVersion, setup.version = c.OnUpgradeCompleted, agentVersion
 				c.AgentVersion = agentVersion
 				return setup, nil
 			}
@@ -637,10 +644,6 @@ func (c *Client) openAgent(ctx context.Context) (_ *agentSetup, returnErr error)
 					c.OnUpgradeStarted(ctx, agentVersion, hostVersion)
 				}
 				if upgradeErr := c.upgradeAgent(ctx, agentVersion); upgradeErr != nil {
-					c.upgradeInProgress = false
-					if c.OnUpgradeFailed != nil {
-						c.OnUpgradeFailed(ctx, upgradeErr)
-					}
 					return nil, fmt.Errorf("agent upgrade failed: %w", upgradeErr)
 				}
 				// Wait for agent to restart before retrying the dial loop.
@@ -660,9 +663,7 @@ func (c *Client) openAgent(ctx context.Context) (_ *agentSetup, returnErr error)
 
 			// Agent version is current — use this connection.
 			c.AgentVersion = agentVersion
-			if c.OnVersionKnown != nil {
-				c.OnVersionKnown(setup.ctx, agentVersion)
-			}
+			setup.reportVersion, setup.version = c.OnVersionKnown, agentVersion
 			return setup, nil
 		}
 
@@ -727,7 +728,8 @@ func (c *Client) upgradeExec(ctx context.Context, command, user string, timeout 
 	}
 	defer conn.Close()
 
-	// Apply deadline from context if set.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
@@ -752,6 +754,9 @@ func (c *Client) upgradeExec(ctx context.Context, command, user string, timeout 
 	for {
 		var resp execResponse
 		if err := dec.Decode(&resp); err != nil {
+			if ctxErr := setupContextError(ctx); ctxErr != nil {
+				return ctxErr
+			}
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				// Agent restarted — command succeeded.
 				return nil

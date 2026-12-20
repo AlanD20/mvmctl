@@ -33,6 +33,15 @@ func newSourceCommand(
 	if account.uid != boundAccount.UID || account.gid != boundAccount.GID {
 		return nil, errs.New(errs.CodeProcessError, "source account changed before command launch")
 	}
+	process, err := loginCommand(ctx, account, command)
+	if err != nil {
+		return nil, err
+	}
+	configureSourceCommand(process, pidFD)
+	return process, nil
+}
+
+func loginCommand(ctx context.Context, account destinationAccount, command string) (*exec.Cmd, error) {
 	// The static guest agent resolves local accounts from /etc/passwd. os/user
 	// omits the login shell, so match the shell to the exact resolved account.
 	passwd, err := os.Open("/etc/passwd")
@@ -44,9 +53,7 @@ func newSourceCommand(
 	if err != nil {
 		return nil, err
 	}
-	process := newSourceLoginCommand(ctx, account, shell, command)
-	configureSourceCommand(process, pidFD)
-	return process, nil
+	return newSourceLoginCommand(ctx, account, shell, command), nil
 }
 
 func sourceLoginShell(passwd io.Reader, account destinationAccount) (string, error) {
