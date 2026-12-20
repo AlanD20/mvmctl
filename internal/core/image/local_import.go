@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/disk"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/provisioner"
 	"mvmctl/pkg/errs"
@@ -73,6 +74,16 @@ func PrepareLocalImport(ctx context.Context, spec model.ImageSpec, options Local
 	source, err := localImportSourceIdentity(path)
 	if err != nil {
 		return nil, err
+	}
+	// Retained stages created before conversion checks must pass the same admission.
+	switch spec.Format {
+	case "vhd":
+		err = disk.ValidateVHD(path, source.Size)
+	case "vhdx":
+		err = disk.ValidateVHDX(path, source.Size)
+	}
+	if err != nil {
+		return nil, errs.WrapMsg(errs.CodeImageFormatInvalid, err.Error(), err)
 	}
 	options.DisabledDetectors = slices.Clone(options.DisabledDetectors)
 	slices.Sort(options.DisabledDetectors)

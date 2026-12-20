@@ -973,6 +973,20 @@ func (s *Service) extractDiskImage(ctx context.Context,
 	}
 
 	if fmtFlag := infra.QemuImgFormat[format]; fmtFlag != "" {
+		if format == "vhd" || format == "vhdx" {
+			info, err := os.Stat(inputPath)
+			if err != nil {
+				return "", errs.WrapMsg(errs.CodeImageFormatInvalid, "inspect conversion input", err)
+			}
+			if format == "vhd" {
+				err = disk.ValidateVHD(inputPath, info.Size())
+			} else {
+				err = disk.ValidateVHDX(inputPath, info.Size())
+			}
+			if err != nil {
+				return "", errs.WrapMsg(errs.CodeImageFormatInvalid, err.Error(), err)
+			}
+		}
 		tmpDir, err := os.MkdirTemp(infra.GetTempDir(), "extract-*")
 		if err != nil {
 			return "", fmt.Errorf("create temp dir: %w", err)

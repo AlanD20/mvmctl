@@ -98,6 +98,10 @@ func (fakeRepo) SaveImported(context.Context, *model.ImageItem) (bool, error) {
 	return false, fmt.Errorf("persistence is not supported by this service fixture")
 }
 
+func (fakeRepo) SaveResumedImport(context.Context, *model.ImageItem, string) error {
+	return fmt.Errorf("persistence is not supported by this service fixture")
+}
+
 func (fakeRepo) SavePulled(context.Context, *model.ImageItem) (bool, error) {
 	return false, fmt.Errorf("persistence is not supported by this service fixture")
 }

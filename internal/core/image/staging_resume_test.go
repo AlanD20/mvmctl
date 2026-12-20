@@ -33,6 +33,7 @@ func TestResumeStagedImagePreservesExactIntentAndSource(t *testing.T) {
 	}})
 
 	tests := map[string]struct {
+		priorID       string
 		changeRetry   func(*testing.T, *model.ImageSpec, *LocalImportOptions)
 		changeStage   func(*testing.T, *stagedImage, string)
 		extracted     string
@@ -41,6 +42,21 @@ func TestResumeStagedImagePreservesExactIntentAndSource(t *testing.T) {
 		qcow2Features uint64
 		wantError     bool
 	}{
+		"retained replacement": {priorID: "prior"},
+		"changed replacement": {
+			priorID:     "prior",
+			changeRetry: func(_ *testing.T, _ *model.ImageSpec, o *LocalImportOptions) { o.ReplacesImageID = "other" },
+			wantError:   true,
+		},
+		"lost replacement": {
+			priorID:     "prior",
+			changeRetry: func(_ *testing.T, _ *model.ImageSpec, o *LocalImportOptions) { o.ReplacesImageID = "" },
+			wantError:   true,
+		},
+		"unexpected replacement": {
+			changeRetry: func(_ *testing.T, _ *model.ImageSpec, o *LocalImportOptions) { o.ReplacesImageID = "other" },
+			wantError:   true,
+		},
 		"unchanged":            {},
 		"filesystem extension": {extracted: ".ext4"},
 		"equivalent source and detector set": {
@@ -161,6 +177,7 @@ func TestResumeStagedImagePreservesExactIntentAndSource(t *testing.T) {
 			}
 			require.NoError(t, os.WriteFile(originalPath, sourceBytes, 0600))
 			options := LocalImportOptions{
+				ReplacesImageID:   tc.priorID,
 				Partition:         1,
 				DisabledDetectors: []string{"label", "size"},
 				SkipOptimization:  true,

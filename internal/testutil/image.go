@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -27,6 +28,28 @@ func (r *ImageRepo) SaveImported(_ context.Context, img *model.ImageItem) (bool,
 	_, exists := r.images[img.ID]
 	r.images[img.ID] = img
 	return !exists, nil
+}
+
+func (r *ImageRepo) SaveResumedImport(_ context.Context, img *model.ImageItem, priorID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	found := priorID == ""
+	for _, old := range r.images {
+		if old.ID == img.ID {
+			return errors.New("image already registered")
+		}
+		if old.DeletedAt == nil && old.Type == img.Type && old.Version == img.Version {
+			if found || old.ID != priorID {
+				return errors.New("unexpected image version")
+			}
+			found = true
+		}
+	}
+	if !found {
+		return errors.New("missing prior image")
+	}
+	r.images[img.ID] = img
+	return nil
 }
 
 func (r *ImageRepo) SavePulled(ctx context.Context, img *model.ImageItem) (bool, error) {

@@ -119,6 +119,27 @@ func (r *sqliteRepo) SaveImported(ctx context.Context, img *model.ImageItem) (bo
 	return count == 0, nil
 }
 
+func (r *sqliteRepo) SaveResumedImport(ctx context.Context, img *model.ImageItem, priorID string) error {
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // Commit closes the transaction.
+	var ids []string
+	if err := tx.SelectContext(ctx, &ids, `SELECT id FROM images
+		WHERE id = ? OR (type = ? AND version = ? AND deleted_at IS NULL)`, img.ID, img.Type, img.Version); err != nil {
+		return err
+	}
+	if !((priorID == "" && len(ids) == 0) ||
+		(priorID != "" && priorID != img.ID && len(ids) == 1 && ids[0] == priorID)) {
+		return errs.New(errs.CodeImageImportFailed, "image registration changed during resume")
+	}
+	if err := saveImage(ctx, tx, img); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (r *sqliteRepo) SavePulled(ctx context.Context, img *model.ImageItem) (bool, error) {
 	return r.SaveImported(ctx, img)
 }

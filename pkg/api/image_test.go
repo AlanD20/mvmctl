@@ -50,11 +50,13 @@ func TestImageImportCachedDefaultResult(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		setDefault bool
+		resume     bool
 		failWrite  bool
 	}{
-		"default_write_failure": {setDefault: true, failWrite: true},
-		"selects_cached_image":  {setDefault: true},
-		"retains_old_default":   {},
+		"missing stage cannot select cached image": {setDefault: true, resume: true},
+		"default_write_failure":                    {setDefault: true, failWrite: true},
+		"selects_cached_image":                     {setDefault: true},
+		"retains_old_default":                      {},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
@@ -75,6 +77,20 @@ func TestImageImportCachedDefaultResult(t *testing.T) {
 				require.NoError(t, err)
 			}
 			op := &api.Operation{Repos: api.Repos{Image: repo}}
+			if tc.resume {
+				op.ProvisionerType = provisioner.ProvisionerLoopMount
+				op.Services.Image = image.NewService(repo)
+				result, err := op.ImageImportWithResult(ctx, inputs.ImageImportInput{
+					Name: "cached", Source: source, Format: "raw", Version: "1", SetDefault: true, ResumeID: strings.Repeat("a", 64),
+				}, nil)
+				require.ErrorContains(t, err, "no retained optimization")
+				require.Nil(t, result)
+				current, err := repo.GetDefault(ctx)
+				require.NoError(t, err)
+				require.NotNil(t, current)
+				assert.Equal(t, "old-default", current.ID)
+				return
+			}
 			result, err := op.ImageImport(ctx, inputs.ImageImportInput{
 				Name: "cached", Source: source, Format: "raw", Version: "1", SetDefault: tc.setDefault,
 			}, nil)

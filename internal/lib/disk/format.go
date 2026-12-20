@@ -184,9 +184,17 @@ func ValidateVHD(path string, fileSize int64) error {
 	}
 	defer f.Close()
 
-	f.Seek(fileSize-512, io.SeekStart)
+	// Dynamic and differencing disks also have a leading footer. The VPC
+	// converter may use it in preference to the trailing copy.
+	var leading [64]byte
+	if _, err := f.ReadAt(leading[:], 0); err != nil {
+		return fmt.Errorf("read leading VHD footer: %w", err)
+	}
+	if string(leading[:8]) == "conectix" && binary.BigEndian.Uint32(leading[60:]) == 4 {
+		return fmt.Errorf("differencing VHD images are unsupported")
+	}
 	footer := make([]byte, 512)
-	if _, err := io.ReadFull(f, footer); err != nil {
+	if _, err := f.ReadAt(footer, fileSize-512); err != nil {
 		return fmt.Errorf("read VHD footer: %w", err)
 	}
 
@@ -196,19 +204,104 @@ func ValidateVHD(path string, fileSize int64) error {
 	}
 
 	diskType := binary.BigEndian.Uint32(footer[60:64])
-	if diskType != 2 && diskType != 3 && diskType != 4 {
+	if diskType == 4 {
+		return fmt.Errorf("differencing VHD images are unsupported")
+	}
+	if diskType != 2 && diskType != 3 {
 		return fmt.Errorf("invalid VHD file: unknown disk type %d", diskType)
 	}
 	return nil
 }
 
-// ValidateVHDX validates a VHDX image, checking signature and minimum size.
+// ValidateVHDX requires standalone file parameters in both region table copies.
 func ValidateVHDX(path string, fileSize int64) error {
 	if fileSize < 65536 {
 		return fmt.Errorf("invalid VHDX file: too small")
 	}
 	if !IsVHDX(path) {
 		return fmt.Errorf("invalid VHDX file: missing vhdxfile signature")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for _, offset := range []int64{192 << 10, 256 << 10} {
+		if err := validateVHDXRegion(f, offset, fileSize); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// MS-VHDX region and metadata entries both use 32-byte records and little-endian GUIDs.
+func validateVHDXRegion(f io.ReaderAt, offset, size int64) error {
+	const metadataGUID = "\x06\xa2\x7c\x8b\x90\x47\x9a\x4b\xb8\xfe\x57\x5f\x05\x0f\x88\x6e"
+	var table [65536]byte
+	if _, err := f.ReadAt(table[:], offset); err != nil {
+		return err
+	}
+	count := binary.LittleEndian.Uint32(table[8:])
+	if string(table[:4]) != "regi" || count > 2047 {
+		return fmt.Errorf("invalid VHDX region table")
+	}
+	var metadata int64
+	var length int64
+	for i := 0; i < int(count); i++ {
+		entry := table[16+i*32:]
+		if string(entry[:16]) != metadataGUID {
+			continue
+		}
+		if metadata != 0 {
+			return fmt.Errorf("duplicate VHDX metadata region")
+		}
+		metadata = int64(binary.LittleEndian.Uint64(entry[16:]))
+		length = int64(binary.LittleEndian.Uint32(entry[24:]))
+		if metadata < 1<<20 || length < int64(len(table)) || metadata > size-length {
+			return fmt.Errorf("invalid VHDX metadata bounds")
+		}
+	}
+	if metadata == 0 {
+		return fmt.Errorf("missing VHDX metadata region")
+	}
+	return validateVHDXParameters(f, metadata, length)
+}
+
+func validateVHDXParameters(f io.ReaderAt, metadata, length int64) error {
+	const parametersGUID = "\x37\x67\xa1\xca\x36\xfa\x43\x4d\xb3\xb6\x33\xf0\xaa\x44\xe7\x6b"
+	const parentGUID = "\x2d\x5f\xd3\xa8\x0b\xb3\x4d\x45\xab\xf7\xd3\xd8\x48\x34\xab\x0c"
+	var table [65536]byte
+	if _, err := f.ReadAt(table[:], metadata); err != nil {
+		return err
+	}
+	count := binary.LittleEndian.Uint16(table[10:])
+	if string(table[:8]) != "metadata" || count > 2047 {
+		return fmt.Errorf("invalid VHDX metadata table")
+	}
+	found := false
+	for i := 0; i < int(count); i++ {
+		entry := table[32+i*32:]
+		switch string(entry[:16]) {
+		case parentGUID:
+			return fmt.Errorf("VHDX parent locators are unsupported")
+		case parametersGUID:
+			offset := int64(binary.LittleEndian.Uint32(entry[16:]))
+			var params [8]byte
+			if found || binary.LittleEndian.Uint32(entry[20:]) != 8 || offset < int64(len(table)) || offset > length-8 {
+				return fmt.Errorf("invalid VHDX file parameters")
+			}
+			if _, err := f.ReadAt(params[:], metadata+offset); err != nil {
+				return err
+			}
+			const hasParent = 2
+			if binary.LittleEndian.Uint32(params[4:])&hasParent != 0 {
+				return fmt.Errorf("differencing VHDX images are unsupported")
+			}
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("missing VHDX file parameters")
 	}
 	return nil
 }

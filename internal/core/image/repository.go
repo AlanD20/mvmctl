@@ -27,6 +27,8 @@ type Repository interface {
 	Upsert(ctx context.Context, img *model.ImageItem) error
 	// SaveImported atomically reports whether this call inserted a new image identity.
 	SaveImported(ctx context.Context, img *model.ImageItem) (bool, error)
+	// SaveResumedImport inserts only if the retained ID is unused and the version still matches its prior ID.
+	SaveResumedImport(ctx context.Context, img *model.ImageItem, priorID string) error
 	// SavePulled atomically reports whether this pull inserted a new image identity.
 	SavePulled(ctx context.Context, img *model.ImageItem) (bool, error)
 	// SoftDelete sets deleted_at and is_present=0.

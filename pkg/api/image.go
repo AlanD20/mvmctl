@@ -433,10 +433,9 @@ func (op *Operation) ImageImportWithResult(
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeImageImportFailed, "look up imported image", err)
 	}
-	if input.ResumeID != "" && existing != nil {
-		return nil, errs.New(errs.CodeImageImportFailed, "resume conflicts with an already registered image version")
-	}
-	if !resolved.Force && existing != nil && existing.Path != "" {
+	// A resume must match the retained replacement ID under the staging lock,
+	// even when the previous image is still available in the cache.
+	if input.ResumeID == "" && !resolved.Force && existing != nil && existing.Path != "" {
 		if _, err := os.Stat(existing.Path); err == nil {
 			slog.Info("Image already exists", "path", existing.Path)
 			if resolved.SetDefault {
@@ -619,7 +618,17 @@ func (op *Operation) ImageImportWithResult(
 	tl.Stage("optimize")
 
 	imageItem.IsImported = true
-	created, err := op.Repos.Image.SaveImported(ctx, imageItem)
+	var created bool
+	if input.ResumeID != "" {
+		var priorID string
+		if existing != nil {
+			priorID = existing.ID
+		}
+		err = op.Repos.Image.SaveResumedImport(ctx, imageItem, priorID)
+		created = err == nil
+	} else {
+		created, err = op.Repos.Image.SaveImported(ctx, imageItem)
+	}
 	if err != nil {
 		return nil, errs.WrapMsg(errs.CodeImageImportFailed, "failed to save image", err)
 	}
