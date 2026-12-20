@@ -215,6 +215,13 @@ func (processes *reopenedRecordedProcesses) terminateAndReap(ctx context.Context
 			}
 			process.signalSent = true
 		}
+	}
+	// Signal every retained process before waiting on a potentially stuck relay.
+	for index := len(state.retained) - 1; index >= 0; index-- {
+		process := &state.retained[index]
+		if process.reaped {
+			continue
+		}
 		if err := state.deps.waitReapPIDFD(ctx, process.pidfd); err != nil {
 			return processCleanupRetryableError(state.vmID, "wait and reap recovered "+process.role, err)
 		}

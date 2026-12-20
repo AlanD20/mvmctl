@@ -292,7 +292,7 @@ func TestLaunchAbortTransfersOriginalProcessAuthorityToCleanup(t *testing.T) {
 	require.NoError(t, cleanup.Complete(t.Context()))
 	require.NoError(t, cleanup.Release(t.Context()))
 	if diff := cmp.Diff([]string{
-		"signal:101", "reap:101", "signal:100", "reap:100",
+		"signal:101", "signal:100", "reap:101", "reap:100",
 		"receiver", "relay:101", "firecracker:100",
 	}, fixture.eventsSnapshot()); diff != "" {
 		t.Errorf("cleanup order mismatch (-want +got):\n%s", diff)
