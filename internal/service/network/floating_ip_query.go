@@ -185,11 +185,8 @@ func (server *FloatingIPServer) GetFloatingIPPolicyDestination(
 	if current.NetworkID != before.NetworkID || current.Name != before.Name || current.IPv4 != before.IPv4 {
 		return FloatingIPResult{}, networkAuthorityCorruptError("floating-IP policy destination identity changed", nil)
 	}
-	if current.Phase != floatingIPUnassociated && current.Phase != floatingIPOwned {
-		return FloatingIPResult{}, networkAuthorityCorruptError(
-			"floating-IP policy destination requires completed ownership recovery", nil,
-		)
-	}
+	// Desired policy follows the reservation through ownership changes. Mutation
+	// still requires a stable record in admitFloatingIPPolicyRecord.
 	address, err := netip.ParseAddr(current.IPv4)
 	network := tx.record.configuration.l3
 	if err != nil || !usableIPv4Address(network.prefix.value, address) || address == network.gateway.value {

@@ -214,6 +214,13 @@ func (state *mutationLeaseState) loadIntent(ctx context.Context, committedOnly b
 	case generationRecordCommitted:
 		switch record.committed {
 		case generationRecordIdentityFromCompiled(target):
+			// When both projections match, only the journal commits logical changes.
+			// A retry may see the rename before its directory sync completed.
+			if record.committed == generationRecordIdentityFromCompiled(before) {
+				if err := state.store.sealIntent(ctx, raw, evidence); err != nil {
+					return err
+				}
+			}
 			state.intent, state.compiled = journal.Target, target
 		case generationRecordIdentityFromCompiled(before):
 			state.intent, state.compiled = journal.Before, before

@@ -166,3 +166,32 @@ func writeFloatingIPPublicationStage(t *testing.T, store *networkStoreUID, dir s
 	require.NoError(t, closeErr)
 	return filepath.Join(dir, name)
 }
+
+func TestFloatingIPInventoryIgnoresStageAbortedDuringScan(t *testing.T) {
+	for _, timing := range []string{"before open", "after open"} {
+		t.Run(timing, func(t *testing.T) {
+			fixture, resources := floatingIPStoreFixture(t)
+			resource := floatingIPContractRecord()
+			require.NoError(t, resources.persist(t.Context(), resource, nil))
+			stage := writeFloatingIPPublicationStage(t, resources.owner,
+				filepath.Join(filepath.Dir(fixture.recordPath), floatingIPDirectory), []byte("partial"))
+			open := resources.owner.deps.openAt2
+			resources.owner.deps.openAt2 = func(ctx context.Context, dir int, name string, how *unix.OpenHow) (int, error) {
+				if name != filepath.Base(stage) {
+					return open(ctx, dir, name, how)
+				}
+				if timing == "before open" {
+					require.NoError(t, os.Remove(stage))
+					return open(ctx, dir, name, how)
+				}
+				fd, err := open(ctx, dir, name, how)
+				require.NoError(t, os.Remove(stage))
+				return fd, err
+			}
+			got, err := resources.list(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, []floatingIPRecord{resource}, got)
+			require.NoFileExists(t, stage)
+		})
+	}
+}

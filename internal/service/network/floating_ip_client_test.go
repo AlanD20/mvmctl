@@ -130,3 +130,26 @@ func TestFloatingIPRetiredInventoryAllowsDistinctLifetimesWithReusedNameAndAddre
 	page.Items[1].Retired = false
 	require.Error(t, page.validate(request))
 }
+
+func TestFloatingIPPolicyDestinationDuringTransitionIsReadOnly(t *testing.T) {
+	records := floatingIPAssociationRecords()
+	owned := records[4]
+	renewing := owned
+	renewing.Revision, renewing.Phase, renewing.Operation = 6, floatingIPRenewing, floatingIPRenew
+	renewing.Owner, renewing.BeforeOwner, renewing.TargetOwner = floatingIPOwner{}, owned.Owner, owned.Owner
+	request := FloatingIPPolicyDestinationRequest{ID: owned.ID}
+	for _, record := range []floatingIPRecord{records[1], records[2], records[3], renewing} {
+		t.Run(string(record.Phase), func(t *testing.T) {
+			require.NoError(t, validateFloatingIPRecord(record))
+			result := record.result()
+			require.NoError(t, result.validatePolicyDestination(request))
+			require.Equal(t, "unobserved", result.AuthorityState)
+			for _, removing := range []bool{false, true} {
+				require.Error(t, admitFloatingIPPolicyRecord(record, true, record.OwnerUID,
+					request.ID, record.NetworkID, removing))
+			}
+			result.Phase = "unknown"
+			require.Error(t, result.validatePolicyDestination(request))
+		})
+	}
+}

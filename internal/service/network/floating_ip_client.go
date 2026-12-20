@@ -113,12 +113,25 @@ func (client *FloatingIPClient) GetFloatingIPPolicyDestination(
 	if err := result.validate(result.NetworkID); err != nil {
 		return FloatingIPResult{}, floatingIPResponseError(true, false, err)
 	}
-	if result.ID != request.ID || result.Retired ||
-		(result.Phase != string(floatingIPUnassociated) && result.Phase != string(floatingIPOwned)) {
-		return FloatingIPResult{}, floatingIPResponseError(true, false,
-			networkAuthorityValidationError("floating-IP policy destination acknowledgement differs from its request"))
+	if err := result.validatePolicyDestination(request); err != nil {
+		return FloatingIPResult{}, floatingIPResponseError(true, false, err)
 	}
 	return result, nil
+}
+
+func (result FloatingIPResult) validatePolicyDestination(request FloatingIPPolicyDestinationRequest) error {
+	if result.ID != request.ID || result.Retired {
+		return networkAuthorityValidationError(
+			"floating-IP policy destination acknowledgement differs from its request",
+		)
+	}
+	switch floatingIPPhase(result.Phase) {
+	case floatingIPUnassociated, floatingIPOwned, floatingIPFencing, floatingIPFenced,
+		floatingIPGranting, floatingIPRenewing:
+		return nil
+	default:
+		return networkAuthorityValidationError("floating-IP policy destination has an unknown phase")
+	}
 }
 
 func (result FloatingIPResult) validate(networkID string) error {

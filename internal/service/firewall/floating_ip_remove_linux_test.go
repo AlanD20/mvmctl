@@ -1,6 +1,8 @@
 package firewall
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"strings"
 	"testing"
@@ -265,4 +267,39 @@ func TestDormantFloatingIPRetirementRefusesActiveOrReboundAuthority(t *testing.T
 			}
 		})
 	}
+}
+
+func TestDormantFloatingIPRemovalRetryRequiresDurableIntent(t *testing.T) {
+	ctx := t.Context()
+	store := openTestGenerationRecordStore(t, prepareGenerationRecordTestRoot(t))
+	t.Cleanup(func() { require.NoError(t, store.Release(ctx)) })
+	binding := testGenerationRecordBinding()
+	journal := initialIntentJournal(binding)
+	before := secondaryDurableIntent()
+	before.ActiveNetworks, before.Endpoints = nil, nil
+	before.FloatingIPs[0] = ownerlessFloatingLease(before.FloatingIPs[0])
+	journal.Before = before
+	journal.Target = floatingIPRemovalTarget(before, before.FloatingIPs[0].ID)
+	compiled, err := before.compile()
+	require.NoError(t, err)
+	target, err := journal.Target.compile()
+	require.NoError(t, err)
+	require.Equal(t, generationRecordIdentityFromCompiled(compiled), generationRecordIdentityFromCompiled(target))
+	record := mustCommittedGenerationRecord(t, binding, generationRecordIdentityFromCompiled(compiled))
+	_, _, err = store.writeIntent(ctx, nil, generationRecordFileEvidence{}, journal)
+	require.NoError(t, err)
+
+	state := &mutationLeaseState{
+		store: store, uncertain: true, intent: before,
+		network: &productionGenerationNetworkAuthority{identity: binding.namespace},
+		binding: EndpointBinding{BootID: binding.bootID, HostNamespace: journal.HostNamespace},
+		persistent: &persistentGenerationLease{state: &persistentGenerationLeaseState{
+			active: true, record: record, store: store,
+		}},
+	}
+	fault := errors.New("directory sync failed")
+	store.state.deps.fsync = func(context.Context, int) error { return fault }
+	require.ErrorIs(t, state.loadIntent(ctx, true), fault)
+	require.True(t, state.uncertain)
+	require.Equal(t, before.FloatingIPs, state.intent.FloatingIPs)
 }

@@ -1,6 +1,11 @@
 package network
 
-import "context"
+import (
+	"context"
+	"errors"
+
+	"golang.org/x/sys/unix"
+)
 
 // floatingIPInventoryNames observes only published records. Read-only callers can recognize an
 // unpublished stage but must retain all files. Recovery requires the host-global firewall mutation
@@ -19,13 +24,17 @@ func floatingIPInventoryNames(ctx context.Context, store *networkStoreUID, recov
 			remaining = append(remaining, name)
 			continue
 		}
-		fd, _, err := openUnpublishedNetworkStage(ctx, store, name, unpublishedNetworkStageOpenHow(),
-			maxNetworkAuthorityRecordBytes)
-		if err != nil {
-			return nil, err
+		fd, err := store.deps.openAt2(ctx, store.stateFD, name, unpublishedNetworkStageOpenHow())
+		if errors.Is(err, unix.ENOENT) {
+			continue // The writer published or aborted the stage after enumeration.
 		}
-		if err := store.deps.close(context.WithoutCancel(ctx), fd); err != nil {
-			return nil, networkAuthorityEffectError("close unpublished floating-IP stage", err)
+		if err != nil {
+			return nil, networkAuthorityEffectError("open unpublished floating-IP stage", err)
+		}
+		_, err = inspectUnpublishedNetworkStage(ctx, store, fd, maxNetworkAuthorityRecordBytes, true)
+		if err := appendNetworkAuthorityError(err, "close unpublished floating-IP stage",
+			store.deps.close(context.WithoutCancel(ctx), fd)); err != nil {
+			return nil, err
 		}
 	}
 	return remaining, nil
