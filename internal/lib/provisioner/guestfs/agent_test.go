@@ -133,8 +133,60 @@ func runGuestAgentFixture(t *testing.T, root, command string) (*system.RunResult
 	require.NoError(t, err)
 	// Use the temporary root in place of the GuestFS appliance's chroot.
 	body, ok := strings.CutPrefix(script, "cd / || exit 1\n")
+	// The fixture is owned by the test user instead of guest root.
+	owner := strconv.Itoa(os.Geteuid()) + ":" + strconv.Itoa(os.Getegid())
+	body = strings.Replace(body, "agent_owner=0:0", "agent_owner="+owner, 1)
 	require.True(t, ok, "expected a guest-root-relative shell command, got %q", script)
 	return system.DefaultRunner.Run(t.Context(), []string{"sh", "-c", body}, system.RunCmdOpts{
 		Cwd: root, Capture: true, Check: true,
 	})
+}
+
+func TestGuestAgentPreflightRefusesUnsafeDestinations(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ path, kind string }{
+		"config_parent":      {"etc/mvmctl", "symlink"},
+		"binary_parent":      {"usr/bin", "writable"},
+		"binary":             {"usr/bin/mvm-agent", "symlink"},
+		"token":              {"etc/mvmctl/agent.token", "hardlink"},
+		"unit":               {"etc/systemd/system/mvm-agent.service", "directory"},
+		"init_parent":        {"etc/init.d", "symlink"},
+		"foreign_enablement": {"etc/systemd/system/sysinit.target.wants/mvm-agent.service", "symlink"},
+		"guest_control":      {"etc/mvmctl/guest-control.json", "control"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "usr/lib/systemd"), 0755))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "usr/lib/systemd/systemd"), nil, 0755))
+			path := filepath.Join(root, tc.path)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+			command := guestAgentFixtureCommands(t)[2]
+			switch tc.kind {
+			case "hardlink":
+				other := filepath.Join(root, "other")
+				require.NoError(t, os.WriteFile(other, nil, 0600))
+				require.NoError(t, os.Link(other, path))
+			case "directory", "writable":
+				require.NoError(t, os.Mkdir(path, 0755))
+				if tc.kind == "writable" {
+					require.NoError(t, os.Chmod(path, 0775))
+				}
+			case "control":
+				commands, err := buildScript(
+					ProvisioningConfig{GuestControlAgent: []byte("private")},
+					"/dev/sda",
+					false,
+					t.TempDir(),
+				)
+				require.NoError(t, err)
+				command = commands[2]
+				fallthrough
+			case "symlink":
+				require.NoError(t, os.Symlink("foreign", path))
+			}
+			result, err := runGuestAgentFixture(t, root, command)
+			require.Error(t, err)
+			assert.Contains(t, result.Stderr, "unsafe managed agent path: "+tc.path)
+		})
+	}
 }

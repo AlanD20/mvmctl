@@ -77,7 +77,9 @@ func (adapter *rootfsImageShrinkAdapter) OptimizeImage(
 		return outcome, rootfsAtomicError("image shrink durable authority is missing", nil)
 	}
 	if transaction.record.Phase == imageShrinkPrepared && (plan.DeblobOS != nil || plan.FixFstab) {
-		content, contentErr := (&rootfsVMProvisionAdapter{deps: adapter.deps}).ProvisionVM(ctx, lease, filesystem,
+		// Enforce the offline shrink constraint before a writable content mount.
+		provisioner := &rootfsVMProvisionAdapter{deps: adapter.deps, requireRawForShrink: plan.Shrink}
+		content, contentErr := provisioner.ProvisionVM(ctx, lease, filesystem,
 			VMProvisionPlan{DeblobOS: plan.DeblobOS, FixFstab: plan.FixFstab})
 		contentErr = appendRootfsCleanupError(
 			contentErr,

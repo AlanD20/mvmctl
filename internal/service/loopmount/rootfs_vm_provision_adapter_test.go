@@ -1856,3 +1856,21 @@ func (fixture *testRootfsVMProvisionFixture) adapter() *rootfsVMProvisionAdapter
 	}
 	return &rootfsVMProvisionAdapter{deps: deps}
 }
+
+func TestPartitionedShrinkRejectsContentCleanupBeforeWritableMount(t *testing.T) {
+	t.Parallel()
+	fixture := newTestRootfsVMProvisionFixture(t)
+	lease := fixture.base.lease
+	lease.imageShrink = &imageShrinkTransaction{record: &imageShrinkRecord{Phase: imageShrinkPrepared}}
+	adapter := rootfsImageShrinkAdapter{deps: fixture.adapter().deps}
+	outcome, err := adapter.OptimizeImage(
+		t.Context(),
+		lease,
+		FilesystemExt4,
+		ImageOptimizePlan{FixFstab: true, Shrink: true},
+	)
+	require.ErrorContains(t, err, "extracted raw filesystem")
+	assert.Equal(t, imageOptimizeEffectStateUnchanged, outcome.state)
+	assert.Zero(t, fixture.rootfsMountCalls)
+	assert.Zero(t, fixture.truncateCalls)
+}

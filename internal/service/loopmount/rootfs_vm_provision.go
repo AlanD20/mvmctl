@@ -57,7 +57,8 @@ const (
 )
 
 type rootfsVMProvisionAdapter struct {
-	deps rootfsVMProvisionDeps
+	requireRawForShrink bool
+	deps                rootfsVMProvisionDeps
 }
 
 type rootfsAgentInitLayout uint8
@@ -360,6 +361,11 @@ func (adapter *rootfsVMProvisionAdapter) ProvisionVM(
 	sourcePath, sourceBytes, kind, err := activeRootfsProvisionSource(ctx, adapter.deps, source, filesystem)
 	if err != nil {
 		return outcome, err
+	}
+	if adapter.requireRawForShrink && kind != rootfsMountSourceRaw {
+		return outcome, rootfsValidationError(
+			"image shrink requires the extracted raw filesystem, not a partition table",
+		)
 	}
 	if plan.ResizeBytes != 0 && kind == rootfsMountSourcePartition &&
 		(targetBytes > admittedBytes || lease.originallyRequestedGrow(targetBytes)) {

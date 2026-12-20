@@ -71,10 +71,13 @@ func RunDeferred(ctx context.Context, cfg ProvisioningConfig) error {
 		return fmt.Errorf("guestfs: root device detection failed: %w", err)
 	}
 
+	if cfg.Shrink && rootDevice != "/dev/sda" && rootDevice != "/dev/vda" {
+		return errs.New(errs.CodeGuestfsError, "guestfs: shrink requires an extracted raw filesystem")
+	}
+
 	// Phase 0: file truncation (before guestfish mount) — only when resizing
 	if needsResize {
-		if len(cfg.agentFiles) > 0 {
-			preflight := guestAgentCommand(agentPreflightScript)
+		if preflight := cfg.agentPreflight(); preflight != "" {
 			input := fmt.Sprintf("run\nmount-ro %s /\n%s\n", rootDevice, preflight)
 			if _, err := guestfishRun(ctx, cfg.RootfsPath, true, input); err != nil {
 				return fmt.Errorf("guestfs: agent preflight before resizing: %w", err)
@@ -153,8 +156,8 @@ func buildScript(cfg ProvisioningConfig, rootDevice string, needsResize bool, tm
 	cmds = append(cmds, "run")
 	cmds = append(cmds, fmt.Sprintf("mount %s /", rootDevice))
 
-	if len(cfg.agentFiles) > 0 {
-		cmds = append(cmds, guestAgentCommand(agentPreflightScript))
+	if preflight := cfg.agentPreflight(); preflight != "" {
+		cmds = append(cmds, preflight)
 	}
 
 	// Resize (grow) — before other modifications
@@ -269,7 +272,8 @@ func buildScript(cfg ProvisioningConfig, rootDevice string, needsResize bool, tm
 	}
 
 	if len(cfg.agentFiles) > 0 {
-		cmds = append(cmds, "# Install managed agent")
+		cmds = append(cmds, "# Install managed agent", cfg.agentPreflight(),
+			"mkdir-p "+infra.GuestAgentConfigDirectory, "chmod 0700 "+infra.GuestAgentConfigDirectory)
 		for _, file := range cfg.agentFiles {
 			name := strings.ReplaceAll(file.Path, "/", "_")
 			tmpFile := filepath.Join(tmpDir, name)
@@ -279,7 +283,7 @@ func buildScript(cfg ProvisioningConfig, rootDevice string, needsResize bool, tm
 			// Use the guest shell so conventional guest path aliases still work.
 			cmds = append(cmds, fmt.Sprintf(`sh "mkdir -p %s"`, filepath.Dir(file.Path)),
 				fmt.Sprintf("upload %s %s", tmpFile, file.Path),
-				fmt.Sprintf("chmod %o %s", file.Mode, file.Path))
+				fmt.Sprintf("chmod 0%o %s", file.Mode, file.Path))
 		}
 		cmds = append(cmds, guestAgentCommand(agentEnableScript))
 	}
@@ -289,7 +293,8 @@ func buildScript(cfg ProvisioningConfig, rootDevice string, needsResize bool, tm
 		if err := os.WriteFile(temporary, cfg.GuestControlAgent, 0600); err != nil {
 			return nil, fmt.Errorf("write Guest Control agent provisioning file: %w", err)
 		}
-		cmds = append(cmds, "mkdir-p "+infra.GuestAgentConfigDirectory, "chmod 0700 "+infra.GuestAgentConfigDirectory,
+		cmds = append(cmds, cfg.agentPreflight(), "mkdir-p "+infra.GuestAgentConfigDirectory,
+			"chmod 0700 "+infra.GuestAgentConfigDirectory,
 			"chown 0 0 "+infra.GuestAgentConfigDirectory,
 			fmt.Sprintf("upload %s %s", temporary, infra.GuestControlAgentMaterialPath),
 			"chmod 0600 "+infra.GuestControlAgentMaterialPath, "chown 0 0 "+infra.GuestControlAgentMaterialPath)
