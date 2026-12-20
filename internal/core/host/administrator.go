@@ -127,7 +127,7 @@ func AdministratorInit(
 			return result, administratorFailure("persist administrator mutation outcome", err)
 		}
 	}
-	if err := verifyAdministratorGroupAuthority(ctx, journal); err != nil {
+	if err := verifyAdministratorGroupAuthority(ctx, journal, ""); err != nil {
 		return result, administratorFailure("verify recorded operator group", err)
 	}
 	if err := ensureAdministratorEffects(ctx, journal, result); err != nil {

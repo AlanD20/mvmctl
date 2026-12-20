@@ -30,7 +30,7 @@ func reserveAdministratorGroup(ctx context.Context) (string, error) {
 	if !errors.As(err, &unknown) {
 		return "", err
 	}
-	localIDs, err := reservedLocalGroupIDs(ctx)
+	localIDs, err := reservedLocalGroupIDs(ctx, "")
 	if err != nil {
 		return "", err
 	}
@@ -150,7 +150,7 @@ func administratorGroupRangeValue(value string) (uint64, error) {
 
 // A primary GID in /etc/passwd is occupied even when the matching group entry
 // is absent. NSS group lookups cannot detect that condition on their own.
-func reservedLocalGroupIDs(ctx context.Context) (_ map[string]bool, returnErr error) {
+func reservedLocalGroupIDs(ctx context.Context, member string) (_ map[string]bool, returnErr error) {
 	dir, err := openAdministratorDirectory(ctx, []string{"etc"}, -1)
 	if err != nil {
 		return nil, err
@@ -165,6 +165,11 @@ func reservedLocalGroupIDs(ctx context.Context) (_ map[string]bool, returnErr er
 		data, err := readAdministratorFile(dir, database.name, 0644)
 		if err != nil {
 			return nil, err
+		}
+		if database.name == "group" {
+			if err := checkAdministratorGroupGrowth(len(data)+administratorGroupRowSize, member); err != nil {
+				return nil, err
+			}
 		}
 		for _, line := range strings.Split(string(data), "\n") {
 			if line == "" {
@@ -204,9 +209,11 @@ func ensureAdministratorGroup(
 		return nil, err
 	}
 	return reconcileAdministratorGroup(ctx, *journal.GroupGID, administratorGroupCreation{
-		snapshot:       resetGroupSnapshot,
-		checkAvailable: checkAdministratorGroupAvailable,
-		checkIdentity:  verifyAdministratorGroupLookups,
+		snapshot: resetGroupSnapshot,
+		checkAvailable: func(ctx context.Context, gid string) error {
+			return checkAdministratorGroupAvailable(ctx, gid, journal.Operator)
+		},
+		checkIdentity: verifyAdministratorGroupLookups,
 		create: func(ctx context.Context, gid string) error {
 			return runAdministratorCommand(ctx,
 				[]string{"/usr/sbin/groupadd", "--system", "--gid", gid, infra.MVMUnixGroup})
@@ -255,7 +262,7 @@ func reconcileAdministratorGroup(
 	return changes, effects.seal(ctx)
 }
 
-func checkAdministratorGroupAvailable(ctx context.Context, gid string) error {
+func checkAdministratorGroupAvailable(ctx context.Context, gid, member string) error {
 	if _, err := user.LookupGroup(infra.MVMUnixGroup); err == nil {
 		return errors.New("unrecorded nonlocal operator group exists")
 	} else {
@@ -264,7 +271,7 @@ func checkAdministratorGroupAvailable(ctx context.Context, gid string) error {
 			return err
 		}
 	}
-	localIDs, err := reservedLocalGroupIDs(ctx)
+	localIDs, err := reservedLocalGroupIDs(ctx, member)
 	if err != nil {
 		return err
 	}
@@ -287,8 +294,19 @@ func verifyAdministratorGroupLookups(expectedGID string) error {
 	return nil
 }
 
-func verifyAdministratorGroupAuthority(ctx context.Context, journal *administratorJournal) error {
-	gid, _, _, err := resetGroupSnapshot(ctx)
+const administratorGroupRowSize = len("\n" + infra.MVMUnixGroup + ":x:4294967294:,\n")
+
+// Leave room for a new group row, delimiters and the member even when shadow
+// must start another row. Reset must still be able to read the changed file.
+func checkAdministratorGroupGrowth(size int, member string) error {
+	if size > administratorAccountLimit-administratorGroupRowSize-len(member) {
+		return errors.New("local group database has insufficient space for a recoverable operator group change")
+	}
+	return nil
+}
+
+func verifyAdministratorGroupAuthority(ctx context.Context, journal *administratorJournal, addMember string) error {
+	gid, _, _, err := readAdministratorGroupSnapshot(ctx, addMember)
 	if err != nil {
 		return err
 	}
@@ -318,7 +336,7 @@ func ensureAdministratorMembership(
 	}
 	var changes []*model.HostStateChangeItem
 	if !member {
-		if err := verifyAdministratorGroupAuthority(ctx, journal); err != nil {
+		if err := verifyAdministratorGroupAuthority(ctx, journal, operator.name); err != nil {
 			return nil, err
 		}
 		if err := runAdministratorCommand(ctx,

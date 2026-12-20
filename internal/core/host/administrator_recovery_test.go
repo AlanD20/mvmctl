@@ -2,6 +2,7 @@ package host
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -126,4 +127,85 @@ func requireRootAdministratorFixture(t *testing.T) {
 	if os.Geteuid() != 0 || os.Getegid() != 0 {
 		t.Skip("fixture requires root-owned files in the test temporary directory")
 	}
+}
+
+func TestAdministratorAccountFilesHaveIndependentBounds(t *testing.T) {
+	requireRootAdministratorFixture(t)
+	dir := openAdministratorFixture(t)
+	data := []byte(strings.Repeat("x", 65537))
+	for _, name := range []string{"passwd", "group"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir.Name(), name)
+			require.NoError(t, os.WriteFile(path, data, 0644))
+			require.NoError(t, os.Chmod(path, 0644))
+			got, err := readAndSealAdministratorFile(t.Context(), dir, name, 0644, nil)
+			require.NoError(t, err)
+			assert.Equal(t, data, got)
+			require.NoError(t, os.Truncate(path, 4*1024*1024+1))
+			_, err = readAdministratorFile(dir, name, 0644)
+			require.Error(t, err)
+		})
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir.Name(), "journal.json"), data, 0600))
+	_, err := readAdministratorFile(dir, "journal.json", 0600)
+	require.Error(t, err)
+}
+
+func TestAdministratorGroupGrowthReservesMembershipSpace(t *testing.T) {
+	const size = 4*1024*1024 - 32
+	require.NoError(t, checkAdministratorGroupGrowth(size, "alice"))
+	require.Error(t, checkAdministratorGroupGrowth(size, strings.Repeat("a", 32)))
+}
+
+func TestInterruptedResetRequiresCommittedSetupAndOriginalOperator(t *testing.T) {
+	operator := AdministratorOperator{name: "alice", uid: "51001", gid: "51002"}
+	gid := "900"
+	journal := administratorJournal{
+		Operator: operator.name, UID: operator.uid, GID: operator.gid, GroupGID: &gid,
+		Completed: 6, EnrollmentID: "current",
+	}
+	require.NoError(t, validateResetJournal(&journal, operator))
+	other := operator
+	other.uid = "51003"
+	require.Error(t, validateResetJournal(&journal, other))
+	journal.Completed = 5
+	require.Error(t, validateResetJournal(&journal, operator))
+	journal.Completed, journal.Pending = 6, true
+	require.Error(t, validateResetJournal(&journal, operator))
+	journal.Pending, journal.EnrollmentID = false, ""
+	require.Error(t, validateResetJournal(&journal, operator))
+}
+
+func TestResetRecoversInitialMembershipOnlyBeforeReversionReceipt(t *testing.T) {
+	account, err := user.Lookup("nobody")
+	if err != nil {
+		t.Skipf("need a non-root account for identity verification: %v", err)
+	}
+	gid := "900"
+	journal := administratorJournal{
+		Operator: account.Username, UID: account.Uid, GID: account.Gid, GroupGID: &gid,
+		Completed: 6, EnrollmentID: "current", MemberExisted: true, GroupExisted: true,
+	}
+	load := func() ([]*administratorEnrollment, error) {
+		return loadResetEnrollments(t.Context(), openAdministratorFixture(t), &journal)
+	}
+	records, err := load()
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.True(t, records[0].MemberExisted)
+	assert.Equal(t, account.Uid, records[0].UID)
+	assert.Equal(t, "current", records[0].EnrollmentID)
+
+	journal.Initialized = true
+	_, err = load()
+	require.Error(t, err)
+	journal.Initialized, journal.MemberExisted = false, false
+	journal.ResetState, journal.ResetStep = "restoring", 1
+	records, err = load()
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.False(t, records[0].MemberExisted)
+	journal.ResetStep = 2
+	_, err = load()
+	require.Error(t, err)
 }

@@ -18,6 +18,9 @@ import (
 
 const administratorJournalLimit = 64 * 1024
 
+// Match the Jailer account inventory bound without enlarging managed records.
+const administratorAccountLimit = 4 * 1024 * 1024
+
 type administratorJournal struct {
 	Version         int     `json:"version"`
 	Operator        string  `json:"operator"`
@@ -122,11 +125,15 @@ func inspectAdministratorFile(
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return nil, err
 	}
+	limit := int64(administratorJournalLimit)
+	if name == "group" || name == "passwd" {
+		limit = administratorAccountLimit
+	}
 	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&07777 != mode ||
-		stat.Uid != 0 || stat.Gid != 0 || stat.Nlink != 1 || stat.Size < 0 || stat.Size > administratorJournalLimit {
+		stat.Uid != 0 || stat.Gid != 0 || stat.Nlink != 1 || stat.Size < 0 || stat.Size > limit {
 		return nil, errors.New("unsafe administrator file metadata")
 	}
-	data, err = io.ReadAll(io.LimitReader(file, administratorJournalLimit+1))
+	data, err = io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		return nil, err
 	}
