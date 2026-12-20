@@ -195,6 +195,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep SQLite available during VM startup and image cleanup. Protect selected drives and SSH keys through launch.
+- Resume interrupted image replacements against the original registration. Reject differencing VHD and VHDX files.
+- Verify official kernel cache contents in a private workspace and check guest agent paths before installation.
+- Recover interrupted host setup, bridge preparation and network cleanup. Preserve floating-IP policy listings
+  through ownership changes.
+- Cancel guest commands on disconnect and signal both the console relay and Firecracker before waiting for exit.
+
 - Floating IP delegation reports the committed grant when Guest Control worker startup fails. Repeating the
   same grant retries the worker for the current VM launch.
 - Repeating a committed Floating IP association can finish guest synchronization for the same VM launch.

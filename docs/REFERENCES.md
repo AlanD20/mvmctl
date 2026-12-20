@@ -322,8 +322,9 @@ Interrupted optimization can resume from exact retained staging intent and resou
 is required before publication, which requires atomic exchange and preserves the original until durable completion.
 Unknown or changed remnants remain for recovery rather than being adopted or recursively removed.
 For a local-file import, use `mvm image import NAME ORIGINAL_SOURCE --resume FULL_IMAGE_ID` with the original
-import options. Failed local imports include `image_id` in their JSON error details. Resume requires the original
-unchanged standalone file, an unregistered ID, and intact retained optimization state. QCOW2 imports with backing or
+import options. For an interrupted replacement, omit `--force` and leave the previous image registered.
+Differencing VHD and VHDX images are unsupported. Failed local imports include `image_id` in their JSON error details.
+Resume requires the original unchanged standalone file, an unregistered ID, and intact retained optimization state. QCOW2 imports with backing or
 external data files can run from scratch. Fresh standalone imports use a temporary input copy, which needs extra
 space when the filesystem cannot reflink it. Preserve the original source and retained files for recovery.
 Unprivileged archive construction remains separate; passing registered journeys does not establish every interruption
@@ -791,8 +792,9 @@ Mounted data and changed cache paths block complete clean.
 `mvm run provision` is removed.
 
 Ordinary VM prune rechecks that the selected VM is inactive before retirement. Image prune includes eligible
-retired image records. Binary prune consults root-owned VM and snapshot references, including owners outside
-the current cache.
+retired image records. If image cleanup is interrupted, retry the same prune. New references and
+replacement remain blocked until retirement finishes. Binary prune consults root-owned VM and snapshot references,
+including owners outside the current cache.
 
 Omit `RESOURCE` to get an error unless `--all` is passed. Each per-resource prune subcommand (`vm`, `network`, `image`, `kernel`, `binary`, `misc`) prompts for confirmation unless `--force` is set.
 
@@ -1104,7 +1106,7 @@ The security model applies to the net cloud-init mode only:
 | `MVM_LOG_LEVEL` | Set log verbosity (`DEBUG`, `INFO`, `WARN`, `ERROR`) | `WARN` |
 | `MVM_ASSET_MIRROR` | Local artifact mirror; a new Firecracker/Jailer install still fetches the official checksum sidecar for root verification | (not set) |
 | `MVM_WARM_POOL` | Warm image pool backend (`disk` for cache-backed; otherwise under `/tmp/mvmctl-<uid>/ready`, on tmpfs only when `/tmp` is tmpfs) | (not set) |
-| `MVM_TEMP_DIR` | Override the per-operator temporary work directory, warm-pool location, and official-kernel scratch (`<value>/kernel-build`) | Managed cache `tmp/` for ordinary temporary work; official-kernel build uses embedded `build_dir` when unset or empty |
+| `MVM_TEMP_DIR` | Parent for temporary work, warm images and the private `kernel-build-<uid>` workspace | Managed cache `tmp/` for temporary work and official kernel builds |
 
 Generic image/kernel downloads look up mirror entries by URL filename, not full origin. Configured checksums are
 verified, but Firecracker CI kernel downloads have no upstream SHA-256 configured. Different CI releases can publish
