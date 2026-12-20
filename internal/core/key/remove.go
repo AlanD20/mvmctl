@@ -40,8 +40,7 @@ func (s *Service) removeKey(ctx context.Context, dir *os.File, selected *model.S
 	if err != nil || key == nil {
 		return err
 	}
-	if key.ID != selected.ID || key.ManagedKeyIdentity != selected.ManagedKeyIdentity ||
-		key.PublicKeyPath != selected.PublicKeyPath {
+	if !sameCatalogKeyOwner(key, selected) {
 		return fmt.Errorf("key catalog entry changed before removal")
 	}
 	entries, err := s.managedEntries(key)
@@ -52,6 +51,12 @@ func (s *Service) removeKey(ctx context.Context, dir *os.File, selected *model.S
 	if dir != nil && len(entries) != 0 {
 		if err := s.checkManagedFileReferences(ctx, key, nil, len(entries) == 2, false); err != nil {
 			return err
+		}
+		// Preflight both entries so an existing mismatch leaves the pair intact.
+		for _, entry := range entries {
+			if _, err := verifyKeyEntry(ctx, dir, entry.name, entry.identity); err != nil {
+				return err
+			}
 		}
 		removeFiles = func(ctx context.Context) error { return removeManagedEntries(ctx, dir, entries) }
 	}
@@ -102,12 +107,6 @@ func (s *Service) verifyManagedEntries(ctx context.Context, dir *os.File, key *m
 }
 
 func removeManagedEntries(ctx context.Context, dir *os.File, entries []managedKeyEntry) error {
-	// Preflight both entries so an existing mismatch leaves the pair intact.
-	for _, entry := range entries {
-		if _, err := verifyKeyEntry(ctx, dir, entry.name, entry.identity); err != nil {
-			return err
-		}
-	}
 	for _, entry := range entries {
 		if err := removeProvenKeyEntry(ctx, dir, entry.name, entry.identity); err != nil {
 			return fmt.Errorf("remove managed key entry %q: %w", entry.name, err)

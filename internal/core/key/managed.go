@@ -9,9 +9,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 // An explicit output directory remains caller-owned even if it is the default cache.
@@ -21,6 +25,56 @@ const keyDigestLength = 2 * sha256.Size
 // A directory flock serializes writers sharing this catalog, including overwrites.
 // Closing the returned descriptor releases it without leaving a lock path behind.
 func lockKeysDirectory(ctx context.Context, path string) (*os.File, error) {
+	return lockKeyDirectoryMode(ctx, path, unix.LOCK_EX)
+}
+
+// HoldLaunchKeys rechecks the provisioned keys and prevents retirement until
+// the caller closes the hold after registering the VM. Acquire before the VM
+// writer transaction to preserve the directory-before-catalog lock order.
+func (s *Service) HoldLaunchKeys(
+	ctx context.Context, selected []*model.SSHKeyItem, provisioned []string,
+) (io.Closer, error) {
+	dir, err := lockKeyDirectoryMode(ctx, s.keysDir, unix.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	if dir == nil {
+		return nil, errs.New(errs.CodeKeyError, "managed key directory is unavailable")
+	}
+	if err := s.checkLaunchKeys(ctx, dir, selected, provisioned); err != nil {
+		return nil, errors.Join(err, dir.Close())
+	}
+	return dir, nil
+}
+
+func (s *Service) checkLaunchKeys(
+	ctx context.Context, dir *os.File, selected []*model.SSHKeyItem, provisioned []string,
+) error {
+	for _, key := range selected {
+		current, err := s.repo.Get(ctx, key.ID)
+		if err != nil {
+			return err
+		}
+		if current == nil || !current.IsPresent || current.Fingerprint != key.ID || !sameCatalogKeyOwner(current, key) {
+			return errs.New(errs.CodeVMSSHKeyNotFound, "selected SSH key changed before launch",
+				errs.WithClass(errs.ClassConflict), errs.WithEntity(key.ID))
+		}
+		if err := s.verifyManagedEntries(ctx, dir, current); err != nil {
+			return err
+		}
+	}
+	actual, err := ReadSelectedPublicKeys(ctx, selected)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(actual, provisioned) {
+		return errs.New(errs.CodeKeyError, "selected SSH key contents changed before launch",
+			errs.WithClass(errs.ClassConflict))
+	}
+	return nil
+}
+
+func lockKeyDirectoryMode(ctx context.Context, path string, mode int) (*os.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -44,7 +98,7 @@ func lockKeysDirectory(ctx context.Context, path string) (*os.File, error) {
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		err = unix.Flock(fd, mode|unix.LOCK_NB)
 		if err == nil {
 			return os.NewFile(uintptr(fd), path), nil
 		}

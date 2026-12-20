@@ -87,81 +87,72 @@ func (r *sqliteRepo) Upsert(ctx context.Context, k *model.SSHKeyItem) error {
 	return err
 }
 
-func (r *sqliteRepo) Replace(ctx context.Context, previous, next *model.SSHKeyItem) (returnErr error) {
-	conn, err := r.db.Connx(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { returnErr = errors.Join(returnErr, conn.Close()) }()
-	var synchronous int
-	if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous); err != nil {
-		return err
-	}
-	// The catalog must survive a power failure before retiring durable key files.
-	if synchronous < 2 {
-		if _, err := conn.ExecContext(ctx, "PRAGMA synchronous = FULL"); err != nil {
+func (r *sqliteRepo) durableKeyWrite(ctx context.Context, write func(*sqlx.Tx) error) error {
+	return db.WithDurableConnection(ctx, r.db, func(conn *sqlx.Conn) (returnErr error) {
+		tx, err := conn.BeginTxx(ctx, nil)
+		if err != nil {
 			return err
 		}
 		defer func() {
-			_, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf("PRAGMA synchronous = %d", synchronous))
-			returnErr = errors.Join(returnErr, err)
+			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				returnErr = errors.Join(returnErr, err)
+			}
 		}()
-	}
-
-	tx, err := conn.BeginTxx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-			returnErr = errors.Join(returnErr, err)
+		// Acquire SQLite's writer before reading the owner or VM references.
+		if _, err := tx.ExecContext(ctx, `UPDATE ssh_keys SET is_default = is_default WHERE 0`); err != nil {
+			return err
 		}
-	}()
-	// Acquire SQLite's writer before reading the owner or VM references.
-	if _, err := tx.ExecContext(ctx, `UPDATE ssh_keys SET is_default = is_default WHERE 0`); err != nil {
-		return err
-	}
-	var row model.SSHKeyItem
-	var current *model.SSHKeyItem
-	err = tx.GetContext(ctx, &row, `SELECT * FROM ssh_keys WHERE name = ?`, next.Name)
-	switch {
-	case err == nil:
-		current = &row
-	case !errors.Is(err, sql.ErrNoRows):
-		return err
-	}
-	if !sameCatalogKeyOwner(current, previous) {
-		return errs.New(
-			errs.CodeKeyError,
-			"key catalog owner changed before replacement",
-			errs.WithClass(errs.ClassConflict),
-		)
-	}
+		if err := write(tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
 
+func (r *sqliteRepo) Replace(ctx context.Context, previous, next *model.SSHKeyItem) error {
 	replacement := *next
-	query := keyInsert
-	if current != nil {
-		if keyReplacementRetiresReference(current, next) {
-			if err := guardKeyReferences(ctx, tx, current); err != nil {
+	err := r.durableKeyWrite(ctx, func(tx *sqlx.Tx) error {
+		var row model.SSHKeyItem
+		var current *model.SSHKeyItem
+		err := tx.GetContext(ctx, &row, `SELECT * FROM ssh_keys WHERE name = ?`, next.Name)
+		switch {
+		case err == nil:
+			current = &row
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		if !sameCatalogKeyOwner(current, previous) {
+			return errs.New(
+				errs.CodeKeyError,
+				"key catalog owner changed before replacement",
+				errs.WithClass(errs.ClassConflict),
+			)
+		}
+
+		query := keyInsert
+		if current != nil {
+			if keyReplacementRetiresReference(current, next) {
+				if err := guardKeyReferences(ctx, tx, current); err != nil {
+					return err
+				}
+			}
+			replacement.IsDefault = replacement.IsDefault || current.IsDefault
+			if current.ID == next.ID {
+				query += keyUpdateByID
+			} else if _, err := tx.ExecContext(ctx, `DELETE FROM ssh_keys WHERE id = ?`, current.ID); err != nil {
 				return err
 			}
 		}
-		replacement.IsDefault = replacement.IsDefault || current.IsDefault
-		if current.ID == next.ID {
-			query += keyUpdateByID
-		} else if _, err := tx.ExecContext(ctx, `DELETE FROM ssh_keys WHERE id = ?`, current.ID); err != nil {
+		// A different row with the candidate fingerprint causes a uniqueness error and rolls back retirement.
+		if _, err := tx.ExecContext(ctx, query, keyFields(&replacement)...); err != nil {
 			return err
 		}
+		return nil
+	})
+	if err == nil {
+		next.IsDefault = replacement.IsDefault
 	}
-	// A different row with the candidate fingerprint causes a uniqueness error and rolls back retirement.
-	if _, err := tx.ExecContext(ctx, query, keyFields(&replacement)...); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	next.IsDefault = replacement.IsDefault
-	return nil
+	return err
 }
 
 func guardKeyReferences(ctx context.Context, tx *sqlx.Tx, key *model.SSHKeyItem) error {
@@ -181,46 +172,52 @@ func guardKeyReferences(ctx context.Context, tx *sqlx.Tx, key *model.SSHKeyItem)
 
 func (r *sqliteRepo) Retire(
 	ctx context.Context, expected *model.SSHKeyItem, removeFiles func(context.Context) error,
-) (returnErr error) {
-	tx, err := r.db.BeginTxx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-			returnErr = errors.Join(returnErr, err)
+) error {
+	// Keep the exact owner for retry, but durably exclude it from launches
+	// before the first unlink. A failed final commit leaves it unavailable.
+	pending := removeFiles != nil
+	retire := func(tx *sqlx.Tx) error {
+		var current model.SSHKeyItem
+		err := tx.GetContext(ctx, &current, `SELECT * FROM ssh_keys WHERE name = ?`, expected.Name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
 		}
-	}()
-	if _, err := tx.ExecContext(ctx, `UPDATE ssh_keys SET is_default = is_default WHERE 0`); err != nil {
-		return err
-	}
-	var current model.SSHKeyItem
-	err = tx.GetContext(ctx, &current, `SELECT * FROM ssh_keys WHERE name = ?`, expected.Name)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !sameCatalogKeyOwner(&current, expected) {
-		return errs.New(
-			errs.CodeKeyError,
-			"key catalog owner changed before removal",
-			errs.WithClass(errs.ClassConflict),
-		)
-	}
-	if err := guardKeyReferences(ctx, tx, &current); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM ssh_keys WHERE id = ?`, current.ID); err != nil {
-		return err
-	}
-	if removeFiles != nil {
-		if err := removeFiles(ctx); err != nil {
+		if err != nil {
 			return err
 		}
+		if !sameCatalogKeyOwner(&current, expected) {
+			return errs.New(
+				errs.CodeKeyError,
+				"key catalog owner changed before removal",
+				errs.WithClass(errs.ClassConflict),
+			)
+		}
+		if err := guardKeyReferences(ctx, tx, &current); err != nil {
+			return err
+		}
+		if pending {
+			_, err := tx.ExecContext(ctx, `UPDATE ssh_keys SET is_present = 0, is_default = 0,
+				updated_at = CURRENT_TIMESTAMP WHERE id = ?`, current.ID)
+			return err
+		}
+		if removeFiles != nil {
+			if current.IsPresent {
+				return errs.New(errs.CodeKeyError, "key reactivated during retirement")
+			}
+			if err := removeFiles(ctx); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM ssh_keys WHERE id = ?`, current.ID)
+		return err
 	}
-	return tx.Commit()
+	if pending {
+		if err := r.durableKeyWrite(ctx, retire); err != nil {
+			return err
+		}
+		pending = false
+	}
+	return r.durableKeyWrite(ctx, retire)
 }
 
 func (r *sqliteRepo) SetDefault(ctx context.Context, id string) error {

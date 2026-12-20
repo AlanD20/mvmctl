@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
@@ -190,4 +191,32 @@ func TestService_GetPubkey(t *testing.T) {
 			t.Errorf("GetPubkey() mismatch (-want +got):\n%s", diff)
 		}
 	})
+}
+
+func TestLaunchHoldGuardsProvisionedKeysUntilRegistration(t *testing.T) {
+	ctx := t.Context()
+	repo := key.NewRepository(testutil.NewInMemoryDB(t))
+	svc := key.NewService(repo, t.TempDir())
+	public, _, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	selected, err := ssh.NewPublicKey(public)
+	require.NoError(t, err)
+	content := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(selected)))
+	item, err := svc.Import(ctx, "operator", setupPubKeyFile(t, content), content, false, false, nil)
+	require.NoError(t, err)
+	keys := []*model.SSHKeyItem{item}
+	_, err = svc.HoldLaunchKeys(ctx, keys, []string{"restrict " + content})
+	require.ErrorContains(t, err, "contents changed")
+
+	hold, err := svc.HoldLaunchKeys(ctx, keys, []string{content})
+	require.NoError(t, err)
+	timeout, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	err = svc.Remove(timeout, item)
+	require.NoError(t, hold.Close())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.FileExists(t, item.PublicKeyPath)
+	require.NoError(t, svc.Remove(ctx, item))
+	_, err = svc.HoldLaunchKeys(ctx, keys, []string{content})
+	assert.ErrorContains(t, err, "selected SSH key changed")
 }

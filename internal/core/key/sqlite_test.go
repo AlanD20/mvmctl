@@ -218,3 +218,46 @@ func TestReplaceKeyGuardsCatalogOwnerAndRetainedVMReferences(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedKeyRetirementSurvivesCatalogFailure(t *testing.T) {
+	for name, tc := range map[string]struct {
+		failedWrite string
+		present     bool
+	}{
+		"before cleanup": {"UPDATE OF is_present", true},
+		"after cleanup":  {"DELETE", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			db := testutil.NewInMemoryDB(t)
+			repo := key.NewRepository(db)
+			svc := key.NewService(repo, t.TempDir())
+			const content = "ssh-ed25519 YWJj original"
+			item, err := svc.Import(ctx, "operator", setupPubKeyFile(t, content), content, false, true, nil)
+			require.NoError(t, err)
+			_, err = db.ExecContext(ctx, `CREATE TRIGGER fail_retirement BEFORE `+tc.failedWrite+`
+				ON ssh_keys BEGIN SELECT RAISE(ABORT, 'retirement interrupted'); END`)
+			require.NoError(t, err)
+			require.ErrorContains(t, svc.Remove(ctx, item), "retirement interrupted")
+			saved, err := repo.Get(ctx, item.ID)
+			require.NoError(t, err)
+			require.NotNil(t, saved)
+			assert.Equal(t, tc.present, saved.IsPresent)
+			assert.Equal(t, tc.present, saved.IsDefault)
+			assert.Equal(t, item.ManagedKeyIdentity, saved.ManagedKeyIdentity)
+			if tc.present {
+				assert.FileExists(t, item.PublicKeyPath)
+			} else {
+				assert.NoFileExists(t, item.PublicKeyPath)
+			}
+
+			_, err = db.ExecContext(ctx, "DROP TRIGGER fail_retirement")
+			require.NoError(t, err)
+			require.NoError(t, svc.Remove(ctx, saved))
+			saved, err = repo.Get(ctx, item.ID)
+			require.NoError(t, err)
+			assert.Nil(t, saved)
+			assert.NoFileExists(t, item.PublicKeyPath)
+		})
+	}
+}

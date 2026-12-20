@@ -219,6 +219,14 @@ func (op *Operation) vmBuilderCreate(
 	// Cleanup begins only after execution returns so it cannot race a launch.
 	var vmInstance *model.VMItem
 	execErr := op.vmBuilderExecute(ctx, builder, resolved)
+	if execErr == nil && len(resolved.SSHKeys) > 0 {
+		hold, err := op.Services.Key.HoldLaunchKeys(ctx, resolved.SSHKeys, builder.provisionedKeys)
+		if err != nil {
+			execErr = fmt.Errorf("check SSH keys before launch: %w", err)
+		} else {
+			defer hold.Close()
+		}
+	}
 	if execErr == nil {
 		emitProgress(builder.onProgress, "firecracker", "running", "Starting Firecracker microVM...")
 		launch := func(ctx context.Context, configured []*model.VolumeItem) (*model.VMItem, error) {
@@ -303,6 +311,7 @@ func (op *Operation) vmBuilderExecute(
 		return fmt.Errorf("read selected SSH keys: %w", err)
 	}
 
+	builder.provisionedKeys = pubkeys
 	if err := builder.selectNetworkIdentity(uint32(os.Geteuid())); err != nil {
 		return err
 	}
@@ -1190,7 +1199,7 @@ func (op *Operation) vmRespawnFirecracker(
 	if v.ImageID != "" && v.Image == nil {
 		return fmt.Errorf("image info is required for VM respawn")
 	}
-	// Managed network projection uses the SQLite connection before launch takes its writer.
+	// Managed network projection uses the SQLite connection before launch claims the configured drives.
 	if v.NetworkPlacement == model.VMNetworkPlacementManaged {
 		if err := op.Services.Network.EnsureManagedNetwork(ctx, v.Network); err != nil {
 			return fmt.Errorf("ensure managed network before VM respawn: %w", err)
@@ -1233,7 +1242,7 @@ func (op *Operation) vmRespawnFirecracker(
 			v.VolumeIDs = append(v.VolumeIDs, volume.ID)
 		}
 		fcConfig.ExtraDrives = volume.VolumesToDrives(volumes)
-		// Select drives only from the configuration read under this writer.
+		// Select drives only from the configuration read under the launch claim.
 		spawner := vm.NewFirecrackerSpawner(fcConfig)
 		if err := spawner.WriteToFile(); err != nil {
 			return nil, fmt.Errorf("write firecracker config: %w", err)
@@ -1498,6 +1507,7 @@ type VMCreateBuilder struct {
 	onProgress    event.OnProgressCallback
 	resolved      *inputs.ResolvedVMCreateInput
 
+	provisionedKeys  []string
 	spawner          *vm.FirecrackerSpawner
 	cloudInitResult  *cloudInitResult
 	resourcesCreated map[string]bool

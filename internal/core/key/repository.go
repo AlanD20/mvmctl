@@ -32,8 +32,9 @@ type Repository interface {
 	// UpdateManyIsPresent bulk updates the is_present flag for multiple keys.
 	UpdateManyIsPresent(ctx context.Context, ids []string, present bool) error
 
-	// Retire removes an unchanged, unreferenced key. Its optional file
-	// cleanup runs before commit and must not query the repository.
+	// Retire removes an unchanged, unreferenced key. Before optional file
+	// cleanup it commits the unavailable owner for retry. Cleanup runs under
+	// the catalog writer and must not query the repository.
 	Retire(ctx context.Context, expected *model.SSHKeyItem, removeFiles func(context.Context) error) error
 
 	// SetDefault sets an SSH key as default (does NOT clear other defaults).
