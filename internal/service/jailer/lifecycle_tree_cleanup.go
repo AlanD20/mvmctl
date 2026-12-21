@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/instancerecord"
 )
 
 type jailCleanupDirectory uint8
@@ -29,11 +30,21 @@ const (
 
 // removeStoppedJailTree runs only after the retained process authorities have proved exit.
 // It opens only receiver-derived names and never traverses an unexpected directory or mount.
-func removeStoppedJailTree(ctx context.Context, record instanceRecord) (returnErr error) {
+func removeStoppedJailTree(ctx context.Context, record instanceRecord) error {
+	return resolveStoppedJailTree(ctx, record, true)
+}
+
+// A pre-activation record from an earlier boot cannot establish who created a visible tree.
+func requireStoppedJailTreeAbsent(ctx context.Context, record instanceRecord) error {
+	return resolveStoppedJailTree(ctx, record, false)
+}
+
+func resolveStoppedJailTree(ctx context.Context, record instanceRecord, remove bool) (returnErr error) {
 	if record.lifecycle != instanceLifecycleCleaning || record.launch == nil || !vmIDPattern.MatchString(record.vmID) {
-		return instanceStateError(record.vmID, "cleaning authority is required to remove the stopped jail tree")
+		return instanceStateError(record.vmID, "cleaning authority is required to reconcile the stopped jail tree")
 	}
 	deps := realJailDestinationDeps()
+	syncParent := realInstanceAuthorityDeps().fsync
 	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
@@ -46,12 +57,19 @@ func removeStoppedJailTree(ctx context.Context, record instanceRecord) (returnEr
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		resolve := uint64(unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS)
+		if (!remove || record.launch.jailTree != nil) && (name == "jailer" || name == "firecracker") {
+			resolve |= unix.RESOLVE_NO_XDEV
+		}
 		next, err := unix.Openat2(fd, name, &unix.OpenHow{
 			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
-			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+			Resolve: resolve,
 		})
 		if errors.Is(err, unix.ENOENT) {
-			return nil
+			if !remove || record.launch.jailTree != nil {
+				return requireAbsentStoppedJailEntry(ctx, fd, name, record.vmID, syncParent)
+			}
+			return syncParent(ctx, fd)
 		}
 		if err != nil {
 			return err
@@ -73,7 +91,89 @@ func removeStoppedJailTree(ctx context.Context, record instanceRecord) (returnEr
 			return closeErr
 		}
 	}
-	return removeJailDirectory(ctx, fd, record.vmID, jailCleanupVM, record)
+	if !remove {
+		return requireAbsentStoppedJailEntry(ctx, fd, record.vmID, record.vmID, syncParent)
+	}
+	if record.launch.jailTree != nil {
+		return resolveRecordedLaunchJailTree(ctx, fd, record, syncParent)
+	}
+	return removeJailDirectory(ctx, fd, record.vmID, jailCleanupVM, record, syncParent)
+}
+
+func resolveRecordedLaunchJailTree(
+	ctx context.Context,
+	parent int,
+	record instanceRecord,
+	syncParent func(context.Context, int) error,
+) error {
+	tree := record.launch.jailTree
+	var stat unix.Stat_t
+	if err := unix.Fstat(parent, &stat); err != nil {
+		return err
+	}
+	if tree.Parent != (instancerecord.ObjectIdentity{Device: uint64(stat.Dev), Inode: stat.Ino}) {
+		return processAuthorityError(record.vmID, "jail tree reservation parent differs from the admitted parent", nil)
+	}
+	stage := jailTreeStagePrefix + tree.Token
+	stageErr := unix.Fstatat(parent, stage, &stat, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT)
+	fixedErr := unix.Fstatat(parent, record.vmID, &stat, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT)
+	switch {
+	case stageErr == nil && errors.Is(fixedErr, unix.ENOENT):
+		if err := removeJailDirectory(ctx, parent, stage, jailCleanupVM, record, syncParent); err != nil {
+			return err
+		}
+		return requireAbsentStoppedJailEntry(ctx, parent, record.vmID, record.vmID, syncParent)
+	case fixedErr == nil && errors.Is(stageErr, unix.ENOENT):
+		if tree.Directory == nil {
+			return processAuthorityError(
+				record.vmID,
+				"published jail tree has no committed child creation receipt",
+				nil,
+			)
+		}
+		if err := removeJailDirectory(ctx, parent, record.vmID, jailCleanupVM, record, syncParent); err != nil {
+			return err
+		}
+		return requireAbsentStoppedJailEntry(ctx, parent, stage, record.vmID, syncParent)
+	case errors.Is(stageErr, unix.ENOENT) && errors.Is(fixedErr, unix.ENOENT):
+		if err := requireAbsentStoppedJailEntry(ctx, parent, stage, record.vmID, syncParent); err != nil {
+			return err
+		}
+		return requireAbsentStoppedJailEntry(ctx, parent, record.vmID, record.vmID, syncParent)
+	default:
+		return processAuthorityError(record.vmID, "jail tree stage or publication is ambiguous",
+			errors.Join(stageErr, fixedErr))
+	}
+}
+
+func requireAbsentStoppedJailEntry(
+	ctx context.Context,
+	parent int,
+	name string,
+	vmID string,
+	syncParent func(context.Context, int) error,
+) error {
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var stat unix.Stat_t
+		err := unix.Fstatat(parent, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		if err != nil {
+			return processAuthorityError(vmID, "inspect prior-boot jail absence", err)
+		}
+		return processAuthorityError(vmID, "prior-boot jail tree needs exact creation evidence before recovery", nil)
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := syncParent(ctx, parent); err != nil {
+		return err
+	}
+	return check()
 }
 
 func removeJailDirectory(
@@ -82,6 +182,7 @@ func removeJailDirectory(
 	name string,
 	kind jailCleanupDirectory,
 	record instanceRecord,
+	syncParent func(context.Context, int) error,
 ) (returnErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -91,7 +192,8 @@ func removeJailDirectory(
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
 	})
 	if errors.Is(err, unix.ENOENT) {
-		return nil
+		// The prior unlink may be visible even though syncing this parent failed.
+		return syncParent(ctx, parent)
 	}
 	if err != nil {
 		return processAuthorityError(record.vmID, "open stopped jail directory "+name, err)
@@ -104,6 +206,15 @@ func removeJailDirectory(
 	}
 	if !stoppedJailDirectoryAdmitted(kind, original, record) {
 		return processAuthorityError(record.vmID, "stopped jail directory metadata is not admitted", nil)
+	}
+	staged := false
+	if kind == jailCleanupVM && record.launch.jailTree != nil {
+		tree := record.launch.jailTree
+		staged = name == jailTreeStagePrefix+tree.Token
+		identity := instancerecord.ObjectIdentity{Device: uint64(original.Dev), Inode: original.Ino}
+		if (tree.Directory != nil && identity != *tree.Directory) || (tree.Directory == nil && !staged) {
+			return processAuthorityError(record.vmID, "stopped jail tree differs from the child creation receipt", nil)
+		}
 	}
 	if kind == jailCleanupRoot && record.active != nil &&
 		(uint64(original.Dev) != record.active.jailRoot.device || original.Ino != record.active.jailRoot.inode) {
@@ -128,6 +239,9 @@ func removeJailDirectory(
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
+	if staged && len(names) != 0 {
+		return processAuthorityError(record.vmID, "unpublished jail tree stage must be empty", nil)
+	}
 	if len(names) >= entryLimit {
 		return processAuthorityError(record.vmID, "stopped jail directory has unexpected entries", nil)
 	}
@@ -140,7 +254,7 @@ func removeJailDirectory(
 			if err := removeJailFixedLeaf(ctx, fd, child, kind, record); err != nil {
 				return err
 			}
-		} else if err := removeJailDirectory(ctx, fd, child, childKind, record); err != nil {
+		} else if err := removeJailDirectory(ctx, fd, child, childKind, record, syncParent); err != nil {
 			return err
 		}
 	}
@@ -155,7 +269,7 @@ func removeJailDirectory(
 	if err := unix.Unlinkat(parent, name, unix.AT_REMOVEDIR); err != nil {
 		return err
 	}
-	return unix.Fsync(parent)
+	return syncParent(ctx, parent)
 }
 
 func stoppedJailDirectoryAdmitted(kind jailCleanupDirectory, stat unix.Stat_t, record instanceRecord) bool {

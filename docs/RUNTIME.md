@@ -2,9 +2,8 @@
 
 This document describes the v0.3.0 runtime design for operators and contributors. The
 [candidate-bound qualification checkpoint](../tests/system/COVERAGE_MATRIX.md#v030-release-security-qualification-overlay)
-records the accepted registered-node results and remaining fault-coverage limits. v0.3.0 remains unreleased;
-CI passed; aarch64 runtime qualification and final release approval remain separate. See [RC_QA.md](RC_QA.md) for release gates and
-[CONTEXT.md](../CONTEXT.md) for package and domain ownership.
+records the registered-node results and the fault paths exercised on x86_64. See
+[RC_QA.md](RC_QA.md) for release gates and [CONTEXT.md](../CONTEXT.md) for package and domain ownership.
 
 v0.3.0 requires a clean installation and fresh managed state. It does not adopt or migrate old user,
 runtime, or protected-storage layouts.
@@ -49,6 +48,8 @@ resources by identity; a renamed cache, replaced file, stale process, or conflic
 silently adopted. Listing and inspection use bounded root observation to distinguish live VMs from stale recorded
 PIDs. A reboot does not imply the old Firecracker process survived. Cleanup and relaunch must reconcile retained
 records before effectful reuse, and ambiguous state fails closed rather than being guessed away.
+An intervening network sync can update the bridge without invalidating a VM's retained topology. Recovery checks
+the original network identity and verifies current kernel state before cleaning up.
 
 Permanent snapshot locks and volume-source removal receipts live in the root anchor outside the managed cache.
 Snapshot artifacts and temporary raw-volume capture stay on the selected cache filesystem. Typed cache cleanup
@@ -88,6 +89,9 @@ guarantee**. A host or ancestor limit, host-wide pressure, or guest OOM can stil
 exposes requested and observed cgroup values and usage through root-brokered observation. See
 [ADR-0019](adr/0019-pressure-only-vm-memory-control.md).
 
+Set `defaults.vm.cgroup_swap_max_bytes` to zero or a finite multiple of the host page size.
+Create, start, and restore check that the host can represent each memory limit exactly.
+
 ## Root filesystem provisioning and cloud-init
 
 LoopMount is the default rootfs provisioner. It queues named operations through
@@ -99,7 +103,10 @@ or the VM launch authority. See [DEPENDENCIES.md](DEPENDENCIES.md) for required 
 
 Cloud-init delivery has four modes. `inject` writes seed data into the admitted rootfs before boot. `net` serves
 NoCloud metadata through an ordinary-user service bound to the managed network's root-derived gateway on fixed TCP
-**8000**; a custom port or bind collision is refused. `iso` creates a seed ISO using `cloud-localds` and requires
+**8000** for initial provisioning. The gateway port must be free. A failed batch releases the listener once cleanup
+confirms that no VM can still use it. If a VM might still need the listener, mvm retains it for its configured
+lifetime. Later starts use the existing disk and skip NET seed delivery.
+`iso` creates a seed ISO using `cloud-localds` and requires
 that optional package. `off` disables delivery and independently suppresses the supported guest cloud-init services,
 including when `--skip-deblob` is set. LoopMount writes the fixed disabled marker and datasource configuration,
 masks the four supported systemd units, and removes only the fixed cloud-init OpenRC activation links, including
@@ -137,6 +144,10 @@ data-volume format. Active writable disks are root-protected rather than reused 
 file. An attached volume can grow while its VM is stopped without detaching it. `volume rm --force` likewise
 requires the attached VM stopped; it does not hot-unplug a running guest.
 
+Only a volume created with both `--read-only` and `--shareable` can be attached to multiple VMs.
+Start and stopped-VM attach or detach coordinate through the configured drive list. A drive change that
+arrives after launch follows live hotplug rules.
+
 The attached-volume count is derived from the selected release, architecture, transport, and complete device set.
 MMIO admission subtracts VMGenID, VMClock, rootfs, network, optional cloud-init and vsock, and the applicable ARM
 RTC/serial reservations from the interrupt pool. There is no uniform 13-volume product ceiling. PCI uses separate
@@ -165,6 +176,10 @@ have exactly trusted captured RAM in MiB × 1,048,576 bytes of logical length, i
 no data-volume size or aggregate-storage quota and reserves no physical storage. See
 [ADR-0018](adr/0018-isolated-vm-execution-and-snapshot-authority.md)
 and [the resource-limit decision](improvements/volume-snapshot-resource-limits.md).
+
+If restore reports that the guest started but local recording failed, retry the same restore with the same
+capture, target name and resume choice. mvm records the confirmed VM and its cloned volumes without
+starting another guest. Use the full capture ID if the disk-only capture was removed after the guest booted.
 
 VM stop, remove, reboot, and restore use typed cleanup and reconciliation rather than deleting a PID file as proof
 of process death. `host clean` is caller-scoped and refuses running or incompletely observed VMs; administrator

@@ -179,8 +179,9 @@ const (
 	CodeVsockAuditFailed       Code = "vsock.audit.failed"
 
 	// --- Remote exec domain ---
-	CodeUnauthorized Code = "auth.unauthorized"
-	CodeVMNotRunning Code = "vm.not_running"
+	CodeUnauthorized  Code = "auth.unauthorized"
+	CodeVMNotRunning  Code = "vm.not_running"
+	CodeVMPruneActive Code = "vm.prune.active"
 
 	// --- BundledAsset domain ---
 	CodeBundledAssetError    Code = "bundled_asset.error"

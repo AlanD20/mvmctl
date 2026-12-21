@@ -193,7 +193,7 @@ func (lease *GuestControlWorkerLease) RecordSpawn(ctx context.Context, process *
 }
 
 // StopVerified fences the exact fixed root record before signaling a freshly verified pidfd.
-// It cannot select an arbitrary process, and a replaced PID/executable fails without signaling.
+// A reused PID confirms absence of the worker. Other live identity mismatches block retirement.
 func (lease *GuestControlWorkerLease) StopVerified(ctx context.Context) (returnErr error) {
 	if lease == nil || lease.state == nil {
 		return instanceValidationError("worker lease is unavailable")
@@ -207,16 +207,8 @@ func (lease *GuestControlWorkerLease) StopVerified(ctx context.Context) (returnE
 	if !state.store.found || state.store.record.Phase == "stopped" {
 		return nil
 	}
-	target := state.store.record
-	if target.Phase != "stopping" {
-		if target.Revision == ^uint64(0) {
-			return instanceValidationError("worker revision is exhausted")
-		}
-		target.Phase = "stopping"
-		target.Revision++
-		if err := state.store.persist(ctx, target); err != nil {
-			return err
-		}
+	if err := state.store.markStopping(ctx); err != nil {
+		return err
 	}
 	fd, absent, err := reopenGuestControlWorkerProcess(ctx, state.store.record)
 	if err != nil {
@@ -224,14 +216,11 @@ func (lease *GuestControlWorkerLease) StopVerified(ctx context.Context) (returnE
 	}
 	if !absent {
 		defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
-		if err := terminateProcessThroughPIDFD(ctx, fd); err != nil {
-			return err
-		}
-		if err := waitAndReapProcessThroughPIDFD(ctx, fd); err != nil {
+		if err := terminateAndReapProcessWithBudget(ctx, state.principal.VMID, "Guest Control worker", fd); err != nil {
 			return err
 		}
 	}
-	target = state.store.record
+	target := state.store.record
 	if target.Revision == ^uint64(0) {
 		return instanceValidationError("worker revision is exhausted")
 	}

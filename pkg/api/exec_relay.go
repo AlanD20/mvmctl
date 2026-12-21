@@ -101,6 +101,7 @@ func (op *Operation) relayVMExec(
 	}
 	var terminal *vmexecwire.ResultFrame
 	var authority *jailer.VMExecSession
+	authorityReady := false
 	var target atomic.Pointer[vsock.DestinationSession]
 	requestCtx, cancel := context.WithCancelCause(ctx)
 	finished := make(chan struct{})
@@ -124,6 +125,7 @@ func (op *Operation) relayVMExec(
 		defer cancel()
 		// CRITICAL: Audit failure cannot become a successful guest-visible terminal result.
 		if denial != nil {
+			// RecordDenial projects wire-admitted selectors into safe audit metadata before persisting.
 			denial.Duration = record.Duration
 			resultErr = errors.Join(resultErr, audit.RecordDenial(terminalCtx, *denial))
 		} else {
@@ -138,10 +140,15 @@ func (op *Operation) relayVMExec(
 		if waiting {
 			resultErr = errors.Join(resultErr, <-cancelDone)
 		}
-		// CRITICAL: Release shuts down both retained descriptions, so it follows source terminal/EOF.
+		// Release shuts down both retained descriptions, so it follows source terminal/EOF.
+		// Before destination readiness, only cancellation can settle the source-only sidecar.
 		if authority != nil {
 			cleanupCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
-			resultErr = errors.Join(resultErr, authority.Release(cleanupCtx))
+			if authorityReady {
+				resultErr = errors.Join(resultErr, authority.Release(cleanupCtx))
+			} else {
+				resultErr = errors.Join(resultErr, authority.Cancel(cleanupCtx))
+			}
 			stop()
 		}
 	}()
@@ -217,6 +224,7 @@ func (op *Operation) relayVMExec(
 		record.Result = logging.VMExecAuditDenied
 		return vmExecDenied()
 	}
+	authorityReady = true
 	session, err := vsock.NewDestinationSession(destinationConn)
 	if err != nil {
 		return vmExecRelayFailed()

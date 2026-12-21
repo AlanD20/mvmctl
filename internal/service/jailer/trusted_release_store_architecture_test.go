@@ -181,6 +181,39 @@ func TestOpenTrustedReleaseArchitectureForWriteSyncsCreatedChildAndParent(t *tes
 	}
 }
 
+func TestOpenTrustedReleaseArchitectureForWriteResealsVisibleDirectory(t *testing.T) {
+	t.Parallel()
+
+	fixture := newTrustedReleaseStoreFixture(t)
+	require.NoError(t, os.RemoveAll(fixture.architecturePath))
+	writer, err := openTrustedReleaseStoreForWrite(t.Context(), fixture.deps, fixture.policy)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, writer.Release(context.Background())) })
+	slot := trustedReleaseSlotLeaseForWriteTest(fixture.slot)
+	realFsync := writer.store.deps.fsync
+	writer.store.deps.fsync = func(ctx context.Context, fd int) error {
+		if fd == writer.store.binariesFD {
+			return unix.EIO
+		}
+		return realFsync(ctx, fd)
+	}
+
+	_, err = writer.openArchitectureForWrite(t.Context(), slot)
+	require.ErrorIs(t, err, unix.EIO)
+	inode := fileInode(t, fixture.architecturePath)
+	_, err = writer.openArchitectureForWrite(t.Context(), slot)
+	require.ErrorIs(t, err, unix.EIO)
+	assert.Equal(t, errs.CodeBinaryTrustedInstallFailed, errs.AsDomainError(err).Code)
+
+	writer.store.deps.fsync = realFsync
+	architecture, err := writer.openArchitectureForWrite(t.Context(), slot)
+	require.NoError(t, err)
+	var stat unix.Stat_t
+	require.NoError(t, unix.Fstat(architecture.fd, &stat))
+	assert.Equal(t, inode, stat.Ino)
+	require.NoError(t, architecture.Release(t.Context()))
+}
+
 func TestTrustedReleaseArchitectureReleaseClosesOnceWithoutCallerCancellation(t *testing.T) {
 	t.Parallel()
 

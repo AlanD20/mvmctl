@@ -3,53 +3,88 @@ package api
 import (
 	"context"
 
+	"mvmctl/internal/core/vm"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/jailer"
 )
 
-// reconcileVMRuntimeStatus observes the complete selection before modifying its SQLite projection or result rows.
-// The caller must fetch candidates before filtering by status and propagate errors before rendering any rows.
-// Activation requires the schema-3 lifecycle writer; absence cannot classify a transitional legacy launch.
+// reconcileVMRuntimeStatus refreshes the complete selection before any status filtering or rendering.
 func (op *Operation) reconcileVMRuntimeStatus(ctx context.Context, vms []*model.VMItem) error {
 	return op.refreshVMRuntimeStatus(ctx, vms, true)
 }
 
 func (op *Operation) refreshVMRuntimeStatus(ctx context.Context, vms []*model.VMItem, persist bool) error {
-	client := jailer.NewRuntimeStatusClient()
-	observations := make([]jailer.RuntimeStatusObservation, 0, len(vms))
-	for offset := 0; offset < len(vms); offset += jailer.RuntimeStatusMaxVMs {
-		end := min(offset+jailer.RuntimeStatusMaxVMs, len(vms))
-		ids := make([]string, 0, end-offset)
-		for _, item := range vms[offset:end] {
-			ids = append(ids, item.ID)
-		}
-		result, err := client.Observe(ctx, jailer.RuntimeStatusRequest{VMIDs: ids})
-		if err != nil {
-			return err
-		}
-		observations = append(observations, result.VMs...)
+	return refreshVMRuntimeStatus(ctx, op.Repos.VM, vms, persist, jailer.NewRuntimeStatusClient().Observe)
+}
+
+type vmRuntimeObserve func(context.Context, jailer.RuntimeStatusRequest) (jailer.RuntimeStatusResult, error)
+
+func refreshVMRuntimeStatus(
+	ctx context.Context,
+	repo vm.Repository,
+	vms []*model.VMItem,
+	persist bool,
+	observe vmRuntimeObserve,
+) error {
+	if len(vms) == 0 {
+		return nil
 	}
-	updates := make([]model.VMRuntimeStatusUpdate, 0, len(vms))
-	statuses := make([]model.VMStatus, len(observations))
-	for index, observed := range observations {
-		status := model.VMStatus(observed.Status)
-		// Process liveness cannot establish whether the guest CPUs are paused.
-		// Preserve the recorded pause until a stopped observation or explicit resume.
-		if status == model.VMStatusRunning && vms[index].Status == model.VMStatusPaused {
-			status = model.VMStatusPaused
-		}
-		statuses[index] = status
-		if vms[index].Status != status {
-			updates = append(updates, model.VMRuntimeStatusUpdate{VMID: observed.VMID, Status: status})
-		}
+	updates, err := sampleVMRuntimeStatuses(ctx, vms, observe)
+	if err != nil {
+		return err
 	}
-	if persist {
-		if err := op.Repos.VM.UpdateRuntimeStatuses(ctx, updates); err != nil {
-			return err
-		}
+	if err := repo.ReconcileRuntimeStatuses(ctx, updates, persist); err != nil {
+		return err
 	}
-	for index, status := range statuses {
-		vms[index].Status = status
-	}
+	applyVMRuntimeStatuses(vms, updates)
 	return nil
+}
+
+// observeVMRuntimeStatusUnderWriter is for callers that already hold SQLite's writer
+// and read the VM state in that transaction. They need no separate revision check.
+func observeVMRuntimeStatusUnderWriter(ctx context.Context, vms []*model.VMItem) error {
+	updates, err := sampleVMRuntimeStatuses(ctx, vms, jailer.NewRuntimeStatusClient().Observe)
+	if err != nil {
+		return err
+	}
+	applyVMRuntimeStatuses(vms, updates)
+	return nil
+}
+
+func sampleVMRuntimeStatuses(
+	ctx context.Context, vms []*model.VMItem, observe vmRuntimeObserve,
+) ([]model.VMRuntimeStatusUpdate, error) {
+	updates := make([]model.VMRuntimeStatusUpdate, len(vms))
+	for index, item := range vms {
+		updates[index] = model.VMRuntimeStatusUpdate{
+			VMID: item.ID, Revision: item.RuntimeRevision, PreviousStatus: item.Status,
+		}
+	}
+	for offset := 0; offset < len(updates); offset += jailer.RuntimeStatusMaxVMs {
+		end := min(offset+jailer.RuntimeStatusMaxVMs, len(updates))
+		batch := updates[offset:end]
+		ids := make([]string, 0, len(batch))
+		for _, update := range batch {
+			ids = append(ids, update.VMID)
+		}
+		result, err := observe(ctx, jailer.RuntimeStatusRequest{VMIDs: ids})
+		if err != nil {
+			return nil, err
+		}
+		for index, observed := range result.VMs {
+			status := model.VMStatus(observed.Status)
+			// Firecracker process liveness alone cannot establish that the guest CPUs are running.
+			if status == model.VMStatusRunning && batch[index].PreviousStatus == model.VMStatusPaused {
+				status = model.VMStatusPaused
+			}
+			batch[index].Status = status
+		}
+	}
+	return updates, nil
+}
+
+func applyVMRuntimeStatuses(vms []*model.VMItem, updates []model.VMRuntimeStatusUpdate) {
+	for index, update := range updates {
+		vms[index].Status = update.Status
+	}
 }

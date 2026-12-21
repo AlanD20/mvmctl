@@ -240,7 +240,7 @@ func TestCreateManagedVMRuntimeReturnsCleanupAuthorityAfterPartialCreation(t *te
 	vmFD := -1
 	deps.openAt2 = func(ctx context.Context, parentFD int, name string, how *unix.OpenHow) (int, error) {
 		fd, err := realOpenAt2(ctx, parentFD, name, how)
-		if err == nil && name == testVMID {
+		if err == nil && name == managedVMRuntimeStagedLeaf {
 			vmFD = fd
 		}
 		return fd, err
@@ -431,4 +431,108 @@ func managedVMRuntimeTestCaller() instanceCaller {
 		return testInstanceCaller()
 	}
 	return instanceCaller{uid: uint32(os.Geteuid()), gid: uint32(os.Getegid())}
+}
+
+func TestManagedVMRuntimeRecoversInterruptedPublication(t *testing.T) {
+	t.Parallel()
+
+	for _, published := range []bool{false, true} {
+		name := "ownership update"
+		if published {
+			name = "publication sync"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			root := prepareManagedVMRuntimeTestRoot(t)
+			policy := managedVMRuntimeTestPolicy(root)
+			caller := managedVMRuntimeTestCaller()
+			deps := realManagedVMRuntimeDeps()
+			openAt2, fchown, renameAt, fsync := deps.openAt2, deps.fchown, deps.renameAt, deps.fsync
+			stageFD, renamedParent := -1, -1
+			interrupted := errors.New("publication interrupted")
+			deps.openAt2 = func(ctx context.Context, parent int, name string, how *unix.OpenHow) (int, error) {
+				fd, err := openAt2(ctx, parent, name, how)
+				if err == nil && name == managedVMRuntimeStagedLeaf {
+					stageFD = fd
+				}
+				return fd, err
+			}
+			deps.fchown = func(ctx context.Context, fd, uid, gid int) error {
+				if !published && fd == stageFD {
+					return interrupted
+				}
+				return fchown(ctx, fd, uid, gid)
+			}
+			deps.renameAt = func(ctx context.Context, from int, source string, to int, target string) error {
+				err := renameAt(ctx, from, source, to, target)
+				if err == nil {
+					renamedParent = to
+				}
+				return err
+			}
+			deps.fsync = func(ctx context.Context, fd int) error {
+				if published && fd == renamedParent {
+					return interrupted
+				}
+				return fsync(ctx, fd)
+			}
+			lease, err := createManagedVMRuntime(t.Context(), deps, policy, caller, testVMID)
+			require.ErrorIs(t, err, interrupted)
+			require.NotNil(t, lease)
+			require.NoError(t, closeManagedVMRuntimeFDs(t.Context(), deps, lease.state.retained))
+
+			parent := filepath.Join(root, "run/mvmctl/runtime", managedVMRuntimeUIDName(caller.uid))
+			final := filepath.Join(parent, testVMID)
+			preparation := filepath.Join(parent, ".prepare-"+testVMID)
+			require.DirExists(t, preparation)
+			if published {
+				info, err := os.Stat(final)
+				require.NoError(t, err)
+				assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+			} else {
+				assert.NoDirExists(t, final)
+			}
+
+			deps = realManagedVMRuntimeDeps()
+			recovered, err := reopenManagedVMRuntime(t.Context(), deps, policy, caller, testVMID)
+			require.NoError(t, err)
+			assert.NoDirExists(t, preparation)
+			if published {
+				require.NotNil(t, recovered)
+				require.NoError(t, recovered.Remove(t.Context()))
+				require.NoError(t, recovered.Release(t.Context()))
+			} else {
+				assert.Nil(t, recovered)
+			}
+			assert.NoDirExists(t, final)
+
+			replacement, err := createManagedVMRuntime(t.Context(), deps, policy, caller, testVMID)
+			require.NoError(t, err)
+			require.NoError(t, replacement.Remove(t.Context()))
+			require.NoError(t, replacement.Release(t.Context()))
+		})
+	}
+}
+
+func TestManagedVMRuntimeRecoveryPreservesUnrecognizedFinalDirectory(t *testing.T) {
+	t.Parallel()
+
+	root := prepareManagedVMRuntimeTestRoot(t)
+	policy := managedVMRuntimeTestPolicy(root)
+	caller := managedVMRuntimeTestCaller()
+	deps := realManagedVMRuntimeDeps()
+	lease, err := createManagedVMRuntime(t.Context(), deps, policy, caller, testVMID)
+	require.NoError(t, err)
+	require.NoError(t, lease.Remove(t.Context()))
+	require.NoError(t, lease.Release(t.Context()))
+
+	parent := filepath.Join(root, "run/mvmctl/runtime", managedVMRuntimeUIDName(caller.uid))
+	final := filepath.Join(parent, testVMID)
+	require.NoError(t, os.Mkdir(final, 0o500))
+	_, err = reopenManagedVMRuntime(t.Context(), deps, policy, caller, testVMID)
+	assert.Error(t, err)
+	info, statErr := os.Stat(final)
+	require.NoError(t, statErr)
+	assert.Equal(t, os.FileMode(0o500), info.Mode().Perm())
 }

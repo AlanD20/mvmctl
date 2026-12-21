@@ -13,10 +13,10 @@ import (
 // BeginNetworkRemovalRetry inspects an applying generation without replay. The caller must
 // compare the durable removal plan and verify the exact pending firewall change before activation.
 func BeginNetworkRemovalRetry(
-	ctx context.Context, mutation *authorityfs.NetworkMutation, binding PolicyBinding, priorBoot bool,
+	ctx context.Context, mutation *authorityfs.NetworkMutation, binding PolicyBinding, priorBoot, allowPristine bool,
 ) (*MutationLease, error) {
 	return beginPolicyChange(ctx, mutation, binding, generationAdmission{
-		committedOnly: true, inspectApplying: true, inspectPriorBoot: priorBoot,
+		committedOnly: true, inspectApplying: true, inspectPriorBoot: priorBoot, allowPristine: allowPristine,
 	})
 }
 

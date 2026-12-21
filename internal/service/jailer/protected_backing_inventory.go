@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -65,7 +66,8 @@ func openProtectedInventoryOwner(
 			returnErr = errors.Join(returnErr, closeProtectedFDs(retained))
 		}
 	}()
-	for index, component := range []string{"var", "lib", "mvmctl", "protected-backing", strconv.FormatUint(uint64(ownerUID), 10)} {
+	uid := strconv.FormatUint(uint64(ownerUID), 10)
+	for index, component := range []string{"var", "lib", "mvmctl", "protected-backing", uid} {
 		fd, err = openProtectedDirectory(ctx, fd, component, create && index >= 3, index >= 3)
 		if err != nil {
 			return -1, nil, err
@@ -76,36 +78,73 @@ func openProtectedInventoryOwner(
 }
 
 type protectedInventoryEntry struct {
-	binding protectedBackingBinding
-	record  protectedBackingRecord
+	binding     protectedBackingBinding
+	record      protectedBackingRecord
+	preparation bool
 }
 
-// inventoryProtectedVMBackings reads fixed root metadata only. The lifecycle VM lock excludes
-// new grants for this VM while stop/removal runs. Other VMs may update shared objects; every
-// effect reacquires the object's lock and admits its current record before mutation.
+func (entry protectedInventoryEntry) wantedByVM(vmID string, executionUID uint32) bool {
+	if entry.binding.logicalID == vmID &&
+		(entry.binding.kind == protectedBackingRootfs || entry.binding.kind == protectedBackingCloudInit) {
+		return true
+	}
+	for _, references := range [][]protectedBackingReference{entry.record.References, entry.record.NextReferences} {
+		for _, reference := range references {
+			if reference.VMID == vmID || (executionUID != 0 && reference.ExecutionUID == executionUID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CALLER MUST HOLD: the lifecycle VM lock. This prevents new grants for the VM while stop or
+// removal runs. The isolated execution UID is reserved to the same VM. Any later effect
+// reopens and admits the current protected object under its locks.
 func inventoryProtectedVMBackings(
 	ctx context.Context,
 	policy instanceAuthorityPolicy,
 	ownerUID uint32,
 	vmID string,
 	executionUID uint32,
+) ([]protectedInventoryEntry, error) {
+	return inventoryProtectedVMBackingsMode(ctx, policy, ownerUID, vmID, executionUID, false)
+}
+
+// Only the unregistered lifecycle path can admit an absent inventory family. Its retained
+// global index proves no instance was published, and launch prepares the family before effects.
+func inventoryProtectedVMBackingsMode(
+	ctx context.Context,
+	policy instanceAuthorityPolicy,
+	ownerUID uint32,
+	vmID string,
+	executionUID uint32,
+	allowMissingFamilies bool,
 ) (_ []protectedInventoryEntry, returnErr error) {
 	if !isCanonicalManagedResourceID(vmID, 32) {
 		return nil, managedVMResourceValidationError("protected inventory VM identity is invalid")
 	}
 	owner, retained, err := openProtectedInventoryOwner(ctx, policy, ownerUID, false)
+	if allowMissingFamilies && errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, closeProtectedFDs(retained)) }()
 	logical, err := openProtectedDirectory(ctx, owner, "logical", false, true)
+	if allowMissingFamilies && errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	retained = append(retained, logical)
 	var entries []protectedInventoryEntry
 	for _, kind := range protectedInventoryKinds() {
-		found, err := inventoryProtectedVMKind(ctx, owner, logical, ownerUID, kind, vmID, executionUID)
+		found, err := inventoryProtectedVMKind(
+			ctx, owner, logical, ownerUID, kind, vmID, executionUID, allowMissingFamilies,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -126,8 +165,12 @@ func inventoryProtectedVMKind(
 	ownerUID uint32,
 	kind, vmID string,
 	executionUID uint32,
+	allowMissingFamilies bool,
 ) (_ []protectedInventoryEntry, returnErr error) {
 	fd, err := openProtectedDirectory(ctx, logical, kind, false, true)
+	if allowMissingFamilies && errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -143,19 +186,9 @@ func inventoryProtectedVMKind(
 			if !isCanonicalManagedResourceID(id, protectedKindIDLength(kind)) {
 				return nil, managedVMResourceValidationError("protected logical inventory contains an unknown entry")
 			}
-			entry, initialized, err := readProtectedInventoryEntry(ctx, owner, fd, ownerUID, kind, id)
+			entry, wanted, err := inventoryProtectedVMObject(ctx, owner, fd, ownerUID, kind, id, vmID, executionUID)
 			if err != nil {
 				return nil, err
-			}
-			if !initialized {
-				continue
-			}
-			wanted := id == vmID && (kind == protectedBackingRootfs || kind == protectedBackingCloudInit)
-			for _, references := range [][]protectedBackingReference{entry.record.References, entry.record.NextReferences} {
-				for _, reference := range references {
-					wanted = wanted || reference.VMID == vmID ||
-						(executionUID != 0 && reference.ExecutionUID == executionUID)
-				}
 			}
 			if wanted {
 				matches = append(matches, entry)
@@ -170,18 +203,91 @@ func inventoryProtectedVMKind(
 	}
 }
 
-func readProtectedInventoryEntry(
+func inventoryProtectedVMObject(
 	ctx context.Context,
 	owner, kindFD int,
+	ownerUID uint32,
+	kind, id, vmID string,
+	executionUID uint32,
+) (_ protectedInventoryEntry, _ bool, returnErr error) {
+	logical, err := openProtectedDirectory(ctx, kindFD, id, false, true)
+	if err != nil {
+		return protectedInventoryEntry{}, false, err
+	}
+	defer func() { returnErr = errors.Join(returnErr, unix.Close(logical)) }()
+	// Bound the retry even when lifecycle cleanup outlives its initiating caller. A newly
+	// listed object may still be publishing its permanent lock or initial selector.
+	const publicationWait = 250 * time.Millisecond
+	var deadline time.Time
+	for {
+		entry, wanted, retry, err := tryInventoryProtectedVMObject(ctx, owner, logical, ownerUID, kind, id, vmID,
+			executionUID)
+		if !retry {
+			return entry, wanted, err
+		}
+		if deadline.IsZero() {
+			deadline = time.Now().Add(publicationWait)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return entry, wanted, err
+		}
+		timer := time.NewTimer(min(remaining, 10*time.Millisecond))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return protectedInventoryEntry{}, false, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func tryInventoryProtectedVMObject(
+	ctx context.Context,
+	owner, logical int,
+	ownerUID uint32,
+	kind, id, vmID string,
+	executionUID uint32,
+) (_ protectedInventoryEntry, _ bool, retry bool, returnErr error) {
+	lock, lockErr := acquireProtectedLockMode(ctx, logical, false)
+	if lockErr == nil {
+		defer func() {
+			closeErr := unix.Close(lock)
+			retry = retry && closeErr == nil
+			returnErr = errors.Join(returnErr, closeErr)
+		}()
+	} else if !restoreProtectedLockContention(lockErr) {
+		return protectedInventoryEntry{}, false, errors.Is(lockErr, unix.ENOENT), lockErr
+	}
+
+	entry, initialized, err := readProtectedInventoryEntry(ctx, owner, logical, ownerUID, kind, id)
+	wanted := initialized && entry.wantedByVM(vmID, executionUID)
+	if lockErr == nil {
+		return entry, wanted, errors.Is(err, unix.ENOENT), err
+	}
+	if err != nil {
+		return protectedInventoryEntry{}, false, true,
+			instanceLockContextError("protected backing inventory", errors.Join(lockErr, err))
+	}
+	if wanted {
+		return protectedInventoryEntry{}, false, true, lockErr
+	}
+	// An admitted no-match observation is enough while the target VM is locked. Other
+	// publishers cannot add a grant for this VM, and can only publish a fresh object with
+	// empty references. Never infer absence from a missing or inconsistent record.
+	return protectedInventoryEntry{}, false, false, nil
+}
+
+// The logical lock makes this observation stable. A contended census uses a successful
+// read only if it can prove a no-match under the closed VM and execution identity.
+func readProtectedInventoryEntry(
+	ctx context.Context,
+	owner, logical int,
 	ownerUID uint32,
 	kind, id string,
 ) (_ protectedInventoryEntry, _ bool, returnErr error) {
 	var result protectedInventoryEntry
-	logical, err := openProtectedDirectory(ctx, kindFD, id, false, true)
-	if err != nil {
-		return result, false, err
-	}
-	retained := []int{logical}
+	var retained []int
 	defer func() { returnErr = errors.Join(returnErr, closeProtectedFDs(retained)) }()
 	var selector protectedLogicalRecord
 	if err := readProtectedRecord(ctx, logical, "logical.json", &selector); err != nil {
@@ -189,9 +295,6 @@ func readProtectedInventoryEntry(
 	}
 	if err := validateProtectedLogical(selector, ownerUID, kind, id); err != nil {
 		return result, false, err
-	}
-	if !selector.Initialized {
-		return result, false, nil
 	}
 	selectedCache := selector.Cache
 	if kind == protectedBackingKernel {
@@ -204,6 +307,17 @@ func readProtectedInventoryEntry(
 		deviceMajor: selectedCache.Major,
 		deviceMinor: selectedCache.Minor,
 		inode:       selectedCache.Inode,
+	}
+	if !selector.Initialized {
+		if selector.Mutable == nil || (kind != protectedBackingRootfs && kind != protectedBackingCloudInit) {
+			return result, false, nil
+		}
+		// Prepared objects cannot grant access. Retain the identity so only that VM's
+		// final retirement can complete the reservation and retire it.
+		return protectedInventoryEntry{
+			binding:     protectedBackingBinding{kind: kind, logicalID: id, ownerUID: ownerUID, cacheIdentity: cache},
+			preparation: true,
+		}, true, nil
 	}
 	parent := owner
 	cacheKey := protectedCacheKey(cache)
@@ -280,6 +394,11 @@ func readProtectedInventoryEntry(
 	case "ready", "growing", "acl":
 		if record.Backing.Inode == 0 || record.Backing.Size <= 0 {
 			return result, false, managedVMResourceValidationError("protected inventory backing identity is absent")
+		}
+		for _, references := range [][]protectedBackingReference{record.References, record.NextReferences} {
+			if _, err := protectedACLBytes(references); err != nil {
+				return result, false, err
+			}
 		}
 	default:
 		return result, false, managedVMResourceValidationError("protected inventory phase is unknown")
@@ -385,18 +504,19 @@ func removeProtectedVMBackingArtifacts(ctx context.Context, retirement *protecte
 	if err != nil {
 		return err
 	}
+	cachePolicy := managedCachePolicy{rootPath: state.policy.rootPath, trustedUID: state.policy.expectedUID}
 	for _, entry := range entries {
-		if entry.binding.logicalID != vmID ||
-			(entry.binding.kind != protectedBackingRootfs && entry.binding.kind != protectedBackingCloudInit) || entry.record.Phase == "removed" {
+		if entry.binding.logicalID != vmID || entry.record.Phase == "removed" ||
+			(entry.binding.kind != protectedBackingRootfs && entry.binding.kind != protectedBackingCloudInit) {
 			continue
 		}
-		cache, err := reopenProtectedCache(ctx, ownerUID, entry.binding.cacheIdentity)
+		cache, err := reopenProtectedCacheAt(ctx, cachePolicy, ownerUID, entry.binding.cacheIdentity)
 		if err != nil {
 			return err
 		}
-		if entry.record.Phase == "copying" || entry.record.Phase == "copied" ||
+		if entry.preparation || entry.record.Phase == "copying" || entry.record.Phase == "copied" ||
 			entry.record.Phase == "cancelling-copy" || entry.record.Phase == "cancelling-copied" {
-			cancellation, openErr := openProtectedImportCancellation(ctx, cache, entry.binding.kind, vmID)
+			cancellation, openErr := openProtectedImportCancellation(ctx, cachePolicy, cache, entry.binding.kind, vmID)
 			if openErr != nil {
 				return errors.Join(openErr, cache.Release(context.WithoutCancel(ctx)))
 			}

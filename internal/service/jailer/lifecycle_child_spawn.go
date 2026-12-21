@@ -113,9 +113,9 @@ func spawnBlockedLaunchChild(
 	cleanupPIDFD := pidfd
 	defer func() {
 		if cleanupPIDFD >= 0 {
-			cleanupCtx := context.WithoutCancel(ctx)
-			returnErr = errors.Join(returnErr, terminateProcessThroughPIDFD(cleanupCtx, cleanupPIDFD),
-				waitAndReapProcessThroughPIDFD(cleanupCtx, cleanupPIDFD), unix.Close(cleanupPIDFD))
+			returnErr = errors.Join(returnErr,
+				terminateAndReapProcessWithBudget(ctx, vmID, "blocked Firecracker", cleanupPIDFD),
+				unix.Close(cleanupPIDFD))
 		}
 	}()
 	if err := errors.Join(processReleaseErr, gateCloseErr, setupCloseErr); err != nil {
@@ -147,7 +147,7 @@ func spawnBlockedLaunchChild(
 	cleanupPIDFD = -1
 	if closeErr != nil {
 		return nil, nil, errors.Join(closeErr, unix.Close(setupFD),
-			processes.terminateAndReap(context.WithoutCancel(ctx)), processes.Release(context.WithoutCancel(ctx)))
+			processes.reapFailedLaunch(ctx), processes.Release(context.WithoutCancel(ctx)))
 	}
 	return processes, &launchChildSession{state: &launchChildSessionState{
 		fd: setupFD, vmID: vmID, pid: processPID,
@@ -210,22 +210,22 @@ func (processes *blockedLaunchProcesses) attachBlockedLaunchConsole(
 	return err
 }
 
-func releaseUnconsumedConsoleSource(ctx context.Context, source *blockedLaunchProcessSource) error {
+func releaseUnconsumedConsoleSource(ctx context.Context, vmID string, source *blockedLaunchProcessSource) error {
 	if source == nil {
 		return nil
 	}
 	var result error
+	if source.gate != nil {
+		result = source.gate.Release(ctx)
+		source.gate = nil
+	}
 	if source.pidfd >= 0 {
 		result = errors.Join(
-			terminateProcessThroughPIDFD(ctx, source.pidfd),
-			waitAndReapProcessThroughPIDFD(ctx, source.pidfd),
+			terminateAndReapProcessWithBudget(ctx, vmID, "blocked console relay", source.pidfd),
+			result,
 			unix.Close(source.pidfd),
 		)
 		source.pidfd = -1
-	}
-	if source.gate != nil {
-		result = errors.Join(result, source.gate.Release(ctx))
-		source.gate = nil
 	}
 	return result
 }

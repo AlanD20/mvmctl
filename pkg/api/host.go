@@ -237,7 +237,7 @@ func (op *Operation) HostStatusCheck(ctx context.Context) (*results.HostStatusCh
 	}, nil
 }
 
-// HostClean removes the caller's registered networks through the named API.
+// HostClean removes the caller's active network records through the named API.
 func (op *Operation) HostClean(ctx context.Context) ([]string, error) {
 	running, err := op.HostGetRunningVMs(ctx)
 	if err != nil {
@@ -252,7 +252,11 @@ func (op *Operation) HostClean(ctx context.Context) ([]string, error) {
 	}
 	summary := make([]string, 0, len(networks))
 	for _, network := range networks {
-		if err := op.NetworkRemove(ctx, inputs.NetworkInput{Identifiers: []string{network.ID}}, false); err != nil {
+		if network.DeletedAt != nil {
+			continue
+		}
+		selection := inputs.NetworkInput{ExactID: inputs.ExactResourceID(network.ID)}
+		if err := op.NetworkRemove(ctx, selection, false); err != nil {
 			return summary, errs.WrapMsg(errs.CodeHostCleanFailed, "remove registered network", err,
 				errs.WithDetails(map[string]any{"completed": summary, "network_id": network.ID}))
 		}
@@ -278,7 +282,7 @@ func (op *Operation) HostReset(ctx context.Context) ([]string, error) {
 // HostGetRunningVMs returns the caller's root-observed running VMs, including records absent from SQLite.
 // This preflight is not host-wide quiescence authority; each network removal independently checks root references.
 func (op *Operation) HostGetRunningVMs(ctx context.Context) ([]*model.VMItem, error) {
-	inventory, err := jailer.NewRuntimeOwnerInventoryClient().Observe(ctx)
+	runningIDs, err := jailer.NewRuntimeOwnerInventoryClient().Observe(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -290,14 +294,11 @@ func (op *Operation) HostGetRunningVMs(ctx context.Context) ([]*model.VMItem, er
 	for _, item := range localVMs {
 		byID[item.ID] = item
 	}
-	running := make([]*model.VMItem, 0)
-	for _, observed := range inventory.VMs {
-		if observed.Status != jailer.RuntimeStatusRunning {
-			continue
-		}
-		item := byID[observed.VMID]
+	running := make([]*model.VMItem, 0, len(runningIDs))
+	for _, vmID := range runningIDs {
+		item := byID[vmID]
 		if item == nil {
-			item = &model.VMItem{ID: observed.VMID, Name: observed.VMID}
+			item = &model.VMItem{ID: vmID, Name: vmID}
 		}
 		item.Status = model.VMStatusRunning
 		running = append(running, item)
@@ -307,9 +308,22 @@ func (op *Operation) HostGetRunningVMs(ctx context.Context) ([]*model.VMItem, er
 
 // HostCheckReadiness runs pre-flight checks.
 func (op *Operation) HostCheckReadiness(ctx context.Context) *model.ProbeResult {
-	hardware, _ := host.DetectHardware()
+	if err := ctx.Err(); err != nil {
+		return failedHostReadiness(err)
+	}
+	hardware, err := host.DetectHardware()
+	if err != nil {
+		return failedHostReadiness(err)
+	}
 	limits := host.DetectLimits()
-	resources, _ := host.DetectResources(ctx, hardware, limits, op.CacheDir)
+	resources, err := host.DetectResources(ctx, hardware, limits, op.CacheDir)
+	if err != nil {
+		return failedHostReadiness(err)
+	}
 	probe := &host.Probe{}
 	return probe.RunAll(ctx, hardware, limits, resources)
+}
+
+func failedHostReadiness(err error) *model.ProbeResult {
+	return &model.ProbeResult{Critical: []model.ProbeCheck{{Name: "host_detection", Message: err.Error()}}}
 }

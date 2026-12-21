@@ -239,8 +239,28 @@ func (c *Controller) SnapshotRestore(
 	ctx context.Context,
 	cfg model.SnapshotRestoreConfig,
 ) (model.SnapshotRestoreResult, error) {
+	return c.restoreSnapshot(ctx, cfg, false)
+}
+
+// RecoverSnapshotRestore reads the exact confirmed result without starting another guest.
+func (c *Controller) RecoverSnapshotRestore(
+	ctx context.Context,
+	cfg model.SnapshotRestoreConfig,
+) (model.SnapshotRestoreResult, error) {
+	return c.restoreSnapshot(ctx, cfg, true)
+}
+
+func (c *Controller) restoreSnapshot(
+	ctx context.Context,
+	cfg model.SnapshotRestoreConfig,
+	recoverOnly bool,
+) (model.SnapshotRestoreResult, error) {
 	result, err := jailersvc.NewVMSnapshotClient().Restore(ctx, jailersvc.VMSnapshotRestoreRequest{
-		CacheRoot: cfg.CacheRoot, SnapshotID: cfg.SnapshotID, VMID: c.vm.ID, Resume: cfg.Resume,
+		CacheRoot:   cfg.CacheRoot,
+		SnapshotID:  cfg.SnapshotID,
+		VMID:        c.vm.ID,
+		Resume:      cfg.Resume,
+		RecoverOnly: recoverOnly,
 	})
 	if err != nil {
 		slog.Error("failed to restore trusted VM snapshot", "vm", c.vm.ID, "error", err)
@@ -295,22 +315,26 @@ func (c *Controller) AttachVolume(ctx context.Context, driveConfig model.DriveCo
 	_, err = c.AttachManagedVolume(ctx, cacheRoot, &model.VolumeItem{
 		ID: driveConfig.DriveID, Format: model.VolumeFormatRaw, SizeBytes: stat.Size(),
 		IsReadOnly: driveConfig.IsReadOnly, CacheType: driveConfig.CacheType,
-	})
+	}, 0)
 	return err
 }
 
 // AttachManagedVolume selects the durable logical volume without requiring its
 // original caller-owned import file to remain present after first protection.
 func (c *Controller) AttachManagedVolume(
-	ctx context.Context, cacheRoot string, volume *model.VolumeItem,
+	ctx context.Context, cacheRoot string, volume *model.VolumeItem, generation uint64,
 ) (jailersvc.VMVolumeResult, error) {
 	if volume == nil || volume.SizeBytes <= 0 {
 		return jailersvc.VMVolumeResult{}, errs.New(errs.CodeValidationFailed, "managed volume selection is incomplete")
 	}
 	result, err := jailersvc.NewVMLifecycleClient().AttachVolume(ctx, jailersvc.VMVolumeAttachRequest{
-		VMID: c.vm.ID, CacheRoot: cacheRoot, Volume: jailersvc.VMLaunchVolume{
-			ID: volume.ID, Format: volume.Format, ExpectedBytes: uint64(volume.SizeBytes),
-			ReadOnly: volume.IsReadOnly, CacheType: volume.CacheType,
+		VMID: c.vm.ID, CacheRoot: cacheRoot, LaunchGeneration: generation, Volume: jailersvc.VMLaunchVolume{
+			ID:            volume.ID,
+			Format:        volume.Format,
+			ExpectedBytes: uint64(volume.SizeBytes),
+			ReadOnly:      volume.IsReadOnly,
+			Shareable:     volume.IsReadOnly && volume.IsShareable,
+			CacheType:     volume.CacheType,
 		},
 	})
 	if err != nil {

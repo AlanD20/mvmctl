@@ -9,11 +9,12 @@ import (
 
 // ReadyInput describes a bounded guest command readiness check.
 type ReadyInput struct {
-	Identifier string `json:"target" yaml:"target"`
-	Command    string `json:"command" yaml:"cmd"`
-	User       string `json:"user,omitempty" yaml:"user,omitempty"`
-	Timeout    *int   `json:"timeout,omitempty" yaml:"timeout,omitempty"`
-	Interval   *int   `json:"interval,omitempty" yaml:"interval,omitempty"`
+	ExactVMID  ExactResourceID `json:"-" yaml:"-"`
+	Identifier string          `json:"target" yaml:"target"`
+	Command    string          `json:"command" yaml:"cmd"`
+	User       string          `json:"user,omitempty" yaml:"user,omitempty"`
+	Timeout    *int            `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Interval   *int            `json:"interval,omitempty" yaml:"interval,omitempty"`
 }
 
 // Validate rejects empty checks and invalid or overflowing duration values.
@@ -29,7 +30,7 @@ func (i *ReadyInput) Validate() error {
 			)
 		}
 	}
-	input := ExecInput{Identifier: i.Identifier, Command: i.Command, User: i.User}
+	input := ExecInput{Identifier: i.Identifier, ExactVMID: i.ExactVMID, Command: i.Command, User: i.User}
 	return input.Validate()
 }
 

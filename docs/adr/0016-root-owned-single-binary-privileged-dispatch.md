@@ -1505,10 +1505,13 @@ The strict on-disk shape has these fixed fields; state-specific objects are omit
 | Scope | Exact fields | Present in |
 |---|---|---|
 | Record | `schema_version`, `owner_uid`, `vm_id`, `network_placement`, `lifecycle`, `retirement`, `launch_generation`, `cleanup_generation` | Every state |
-| `launch` | `owner_gid`, `network_placement`, `execution_identity`, `snapshot_id`, `cache_locator`, optional `output_identity`, `host_boot_id`, `pid`, `start_time_ticks`, `relay`, `managed_cache`, `release` | `launching`, `active`, `cleaning` |
+| `topology_checkpoint` | `generation`, `sha256` | Optional proof of the prior cleaned topology or its observed absence |
+| `launch` | `owner_gid`, `network_placement`, `execution_identity`, `snapshot_id`, `cache_locator`, `host_boot_id`, `pid`, `start_time_ticks`, `relay`, `managed_cache`, `release`; optional `output_identity`, `startup_relay`, `jail_tree`, `snapshot_restore_receipt` | `launching`, `active`, `cleaning` |
 | `launch.execution_identity` | `uid`, `gid` for the isolated execution account, distinct from the operator | Nested under `launch` |
 | `launch.output_identity` | `log`, optional `metrics`, each with `device` and `inode` | Nested under `launch` when present |
 | `launch.relay` | `kind`; when `present`, also `pid`, `start_time_ticks` | Nested under `launch` |
+| `launch.startup_relay` | Same closed identity shape as `active.relay` | Nested under `launch` when the relay has a pre-release receipt |
+| `launch.jail_tree` | `token`, `parent` and optional `directory`; identities carry `device`, `inode` | Nested under `launch` when the journal records the staged jail tree |
 | `managed_cache` | `device_major`, `device_minor`, `inode`, `mount_identity.kind`, `mount_identity.id` | Nested under `launch` |
 | `release` | `version`, `architecture`, `firecracker_sha256`, `jailer_sha256` | Nested under `launch` |
 | `stopped_release` | `version`, `architecture`, `firecracker_sha256`, `jailer_sha256` | Cleaned VM until terminal removal |
@@ -1519,8 +1522,8 @@ The strict on-disk shape has these fixed fields; state-specific objects are omit
 | `active.executable` | `device`, `inode`, `size_bytes`, `mode`, `uid`, `gid`, `links`, `manifest_sha256` | Nested under `active` |
 | `active.relay.executable` | `device`, `inode`, `size_bytes`, `mode`, `uid`, `gid`, `links`, `sha256` | Nested under `active.relay` when present |
 
-The current record is schema 6. The strict codec rejects schemas 1 through 5, unknown or duplicate fields, missing required fields, and a state-specific
-object that is present or absent in the wrong lifecycle. v0.3 performs no record migration or adoption.
+The current record is schema 7. The strict codec rejects earlier schemas, unknown or duplicate fields, missing
+required fields, and state-specific objects that disagree with the lifecycle. v0.3 requires fresh records.
 Current launch admission requires an explicit, complete `managed` or endpoint-free `networkless` placement. Omitted,
 unknown, and mixed shapes are rejected in launch and durable recovery; older cleaned tombstones are not adopted.
 The networkless root lifecycle has a focused installed-candidate create/stop/start/vsock-exec smoke pass, not the full

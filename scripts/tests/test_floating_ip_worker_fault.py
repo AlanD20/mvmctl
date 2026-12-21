@@ -23,10 +23,13 @@ def bindings():
                                    UID=0, GID=0, Links=1, SHA256="a" * 64),
                    mount_device=1, mount_inode=3, network_device=1, network_inode=4, root_device=1, root_inode=5)
     worker = dict(schema=1, resource_owner_uid=owner, resource_owner_gid=group, vm_id=vm_id, boot_id=boot,
-                  launch_generation=2, execution_uid=65000, generation=1, revision=3, phase="ready", process=process)
-    instance = dict(schema_version=6, owner_uid=owner, vm_id=vm_id, network_placement="managed", lifecycle="active",
-                    launch_generation=2, cleanup_generation=1,
-                    launch=dict(host_boot_id=boot, execution_identity=dict(uid=65000)), active={})
+                  launch_generation=2, execution_uid=65000, generation=1, revision=3, phase="ready",
+                  session_id="22222222-2222-4222-8222-222222222222", process=process)
+    instance = dict(schema_version=7, owner_uid=owner, vm_id=vm_id, network_placement="managed", lifecycle="active",
+                    retirement="none", launch_generation=2, cleanup_generation=1,
+                    topology_checkpoint=dict(generation=1, sha256="b" * 64),
+                    launch=dict(owner_gid=group, network_placement="managed", host_boot_id=boot,
+                                execution_identity=dict(uid=65000)), active={})
     return worker, instance, owner, group, vm_id, boot
 
 
@@ -35,7 +38,9 @@ def test_exact_current_worker_binding_is_accepted(bindings):
 
 
 @pytest.mark.parametrize("fault", ["schema", "owner", "group", "vm", "boot", "phase", "generation", "execution",
-                                  "process_uid", "namespace", "executable_mode", "executable_link", "boolean_generation", "unknown_field"])
+                                  "process_uid", "namespace", "executable_mode", "executable_link", "boolean_generation",
+                                  "unknown_field", "legacy_instance", "missing_session", "invalid_session",
+                                  "retirement", "checkpoint", "launch_group"])
 def test_root_worker_binding_refuses_rebound_or_unready_authority(bindings, fault):
     worker, instance, *identity = deepcopy(bindings)
     if fault == "schema":worker["schema"] = 2
@@ -51,6 +56,12 @@ def test_root_worker_binding_refuses_rebound_or_unready_authority(bindings, faul
     elif fault == "executable_mode":worker["process"]["executable"]["Mode"] |= 0o020
     elif fault == "executable_link":worker["process"]["executable"]["Links"] = 2
     elif fault == "boolean_generation":worker["generation"] = True
+    elif fault == "legacy_instance":instance["schema_version"] = 6
+    elif fault == "missing_session":del worker["session_id"]
+    elif fault == "invalid_session":worker["session_id"] = "22222222-2222-4222-7222-222222222222"
+    elif fault == "retirement":instance["retirement"] = "pending"
+    elif fault == "checkpoint":instance["topology_checkpoint"]["generation"] = instance["launch_generation"]
+    elif fault == "launch_group":instance["launch"]["owner_gid"] = 1001
     else:worker["pid"] = 1234
     with pytest.raises(AssertionError):_bind_records(worker, instance, *identity)
 

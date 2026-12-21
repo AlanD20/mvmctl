@@ -1,6 +1,8 @@
 package firewall
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"strings"
 	"testing"
@@ -64,6 +66,93 @@ func TestFloatingIPPriorBootRetirementRequiresExactCurrentAbsence(t *testing.T) 
 		"historical resource may be absent in exact fresh graph")
 	binding.OwnerUID++
 	require.Error(t, state.verifyRetiredFloatingIP(binding, observed))
+}
+
+func TestRetiredFloatingIPProjectionClearsPredecessorBeforeNetworkAndAddressReuse(t *testing.T) {
+	intent := floatingPolicyIntent()
+	intent.ActiveNetworks, intent.Endpoints = nil, nil
+	retired := ownerlessFloatingLease(intent.FloatingIPs[0])
+	intent.FloatingIPs[0] = retired
+	other := intent.FloatingIPs[1]
+	vmGrant := intent.VMFloatingIPGrants[0]
+	vmGrant.DestinationFloatingIPID = other.ID
+	vmGrant.ID = vmFloatingIPGrantDigest(vmGrant)
+	intent.VMFloatingIPGrants = append(intent.VMFloatingIPGrants, vmGrant)
+	networkGrant := intent.NetworkFloatingIPGrants[0]
+	networkGrant.DestinationFloatingIPID = other.ID
+	networkGrant.ID = networkFloatingIPGrantDigest(networkGrant)
+	intent.NetworkFloatingIPGrants = append(intent.NetworkFloatingIPGrants, networkGrant)
+	compiled, err := intent.compile()
+	require.NoError(t, err)
+	state := &mutationLeaseState{intent: intent, compiled: compiled, binding: EndpointBinding{
+		OwnerUID: retired.OwnerUID, NetworkID: retired.NetworkID,
+	}}
+	observed := kernelObservationFromCompiled(compiled)
+	target, changed, err := state.retiredFloatingIPRemovalIntent([]FloatingIPBinding{retired}, observed)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, []FloatingIPBinding{other}, target.FloatingIPs)
+	require.Equal(t, []VMFloatingIPTrafficGrant{vmGrant}, target.VMFloatingIPGrants)
+	require.Equal(t, []NetworkFloatingIPTrafficGrant{networkGrant}, target.NetworkFloatingIPGrants)
+	retiredProjection, err := target.compile()
+	require.NoError(t, err)
+	require.Equal(t, generationRecordIdentityFromCompiled(compiled),
+		generationRecordIdentityFromCompiled(retiredProjection))
+
+	replacement := retired
+	replacement.ID = strings.Repeat("9", 32)
+	replacement.Generation = 1
+	target.FloatingIPs = append(target.FloatingIPs, replacement)
+	require.NoError(t, target.activateNetwork(intent.Networks[0]))
+	for _, name := range []string{"after sync", "after another reboot"} {
+		t.Run(name, func(t *testing.T) {
+			current := cloneIntent(target)
+			if name == "after another reboot" {
+				current.ActiveNetworks = nil
+			}
+			compiled, err := current.compile()
+			require.NoError(t, err)
+			state.intent, state.compiled = current, compiled
+			replay, changed, err := state.retiredFloatingIPRemovalIntent(
+				[]FloatingIPBinding{retired}, kernelObservationFromCompiled(compiled),
+			)
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.Equal(t, []FloatingIPBinding{other, replacement}, replay.FloatingIPs)
+			require.Equal(t, []VMFloatingIPTrafficGrant{vmGrant}, replay.VMFloatingIPGrants)
+			require.Equal(t, []NetworkFloatingIPTrafficGrant{networkGrant}, replay.NetworkFloatingIPGrants)
+		})
+	}
+}
+
+func TestRetiredFloatingIPProjectionRefusesChangedPredecessor(t *testing.T) {
+	for _, name := range []string{"owned", "different address", "different generation"} {
+		t.Run(name, func(t *testing.T) {
+			intent := floatingPolicyIntent()
+			intent.ActiveNetworks, intent.Endpoints = nil, nil
+			binding := ownerlessFloatingLease(intent.FloatingIPs[0])
+			switch name {
+			case "different address":
+				intent.FloatingIPs[0] = binding
+				intent.FloatingIPs[0].IPv4 = netip.MustParseAddr("10.0.0.102")
+			case "different generation":
+				intent.FloatingIPs[0] = binding
+				intent.FloatingIPs[0].Generation++
+			}
+			compiled, err := intent.compile()
+			require.NoError(t, err)
+			state := &mutationLeaseState{intent: intent, compiled: compiled, binding: EndpointBinding{
+				OwnerUID: binding.OwnerUID, NetworkID: binding.NetworkID,
+			}}
+			before := intent.FloatingIPs[0]
+			_, changed, err := state.retiredFloatingIPRemovalIntent(
+				[]FloatingIPBinding{binding}, kernelObservationFromCompiled(compiled),
+			)
+			require.Error(t, err)
+			require.False(t, changed)
+			require.Equal(t, before, state.intent.FloatingIPs[0])
+		})
+	}
 }
 
 func TestFloatingIPNetworkRemovalRequiresResourcesRetiredAndClearsSourcePolicies(t *testing.T) {
@@ -178,4 +267,39 @@ func TestDormantFloatingIPRetirementRefusesActiveOrReboundAuthority(t *testing.T
 			}
 		})
 	}
+}
+
+func TestDormantFloatingIPRemovalRetryRequiresDurableIntent(t *testing.T) {
+	ctx := t.Context()
+	store := openTestGenerationRecordStore(t, prepareGenerationRecordTestRoot(t))
+	t.Cleanup(func() { require.NoError(t, store.Release(ctx)) })
+	binding := testGenerationRecordBinding()
+	journal := initialIntentJournal(binding)
+	before := secondaryDurableIntent()
+	before.ActiveNetworks, before.Endpoints = nil, nil
+	before.FloatingIPs[0] = ownerlessFloatingLease(before.FloatingIPs[0])
+	journal.Before = before
+	journal.Target = floatingIPRemovalTarget(before, before.FloatingIPs[0].ID)
+	compiled, err := before.compile()
+	require.NoError(t, err)
+	target, err := journal.Target.compile()
+	require.NoError(t, err)
+	require.Equal(t, generationRecordIdentityFromCompiled(compiled), generationRecordIdentityFromCompiled(target))
+	record := mustCommittedGenerationRecord(t, binding, generationRecordIdentityFromCompiled(compiled))
+	_, _, err = store.writeIntent(ctx, nil, generationRecordFileEvidence{}, journal)
+	require.NoError(t, err)
+
+	state := &mutationLeaseState{
+		store: store, uncertain: true, intent: before,
+		network: &productionGenerationNetworkAuthority{identity: binding.namespace},
+		binding: EndpointBinding{BootID: binding.bootID, HostNamespace: journal.HostNamespace},
+		persistent: &persistentGenerationLease{state: &persistentGenerationLeaseState{
+			active: true, record: record, store: store,
+		}},
+	}
+	fault := errors.New("directory sync failed")
+	store.state.deps.fsync = func(context.Context, int) error { return fault }
+	require.ErrorIs(t, state.loadIntent(ctx, true), fault)
+	require.True(t, state.uncertain)
+	require.Equal(t, before.FloatingIPs, state.intent.FloatingIPs)
 }

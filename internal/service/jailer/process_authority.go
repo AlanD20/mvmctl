@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -331,6 +332,12 @@ func transferBlockedLaunchProcessesLocked(state *blockedLaunchProcessesState) *b
 	return target
 }
 
+func (processes *blockedLaunchProcesses) reapFailedLaunch(ctx context.Context) error {
+	cleanupCtx, cancel := boundedProcessReapContext(ctx)
+	defer cancel()
+	return processes.terminateAndReap(cleanupCtx)
+}
+
 func (processes *blockedLaunchProcesses) terminateAndReap(ctx context.Context) error {
 	if processes == nil || processes.state == nil {
 		return processAuthorityError("", "cleanup process authority is not active", nil)
@@ -346,14 +353,23 @@ func (processes *blockedLaunchProcesses) terminateAndReap(ctx context.Context) e
 		return processAuthorityError(state.vmID, "cleanup process authority is not active", nil)
 	}
 	if state.relay != nil {
-		if err := terminateAndReapBlockedProcess(ctx, state, state.relay, "relay"); err != nil {
+		if err := signalBlockedProcess(ctx, state, state.relay, "relay"); err != nil {
 			return err
 		}
 	}
-	return terminateAndReapBlockedProcess(ctx, state, &state.firecracker, "Firecracker")
+	// Both processes must receive their signal before either can consume the reap budget.
+	if err := signalBlockedProcess(ctx, state, &state.firecracker, "Firecracker"); err != nil {
+		return err
+	}
+	if state.relay != nil {
+		if err := reapBlockedProcess(ctx, state, state.relay, "relay"); err != nil {
+			return err
+		}
+	}
+	return reapBlockedProcess(ctx, state, &state.firecracker, "Firecracker")
 }
 
-func terminateAndReapBlockedProcess(
+func signalBlockedProcess(
 	ctx context.Context,
 	state *blockedLaunchProcessesState,
 	process *blockedLaunchProcess,
@@ -370,6 +386,18 @@ func terminateAndReapBlockedProcess(
 			return processCleanupRetryableError(state.vmID, "terminate "+role+" through pidfd", err)
 		}
 		process.signalSent = true
+	}
+	return nil
+}
+
+func reapBlockedProcess(
+	ctx context.Context,
+	state *blockedLaunchProcessesState,
+	process *blockedLaunchProcess,
+	role string,
+) error {
+	if process.reaped {
+		return nil
 	}
 	if err := state.deps.waitReapPIDFD(ctx, process.pidfd); err != nil {
 		return processCleanupRetryableError(state.vmID, "wait and reap "+role+" through pidfd", err)
@@ -460,6 +488,14 @@ func (processes *blockedLaunchProcesses) Release(ctx context.Context) error {
 	state.status = blockedLaunchProcessesReleased
 	state.releaseErr = result
 	return state.releaseErr
+}
+
+// A failed dispatcher operation still owns its spawned child after caller cancellation.
+// A task stuck in the kernel can outlive SIGKILL, so the rollback cannot wait indefinitely.
+const processReapBudget = 2 * time.Second
+
+func boundedProcessReapContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(processCleanupContext(ctx), processReapBudget)
 }
 
 func processCleanupContext(ctx context.Context) context.Context {

@@ -72,18 +72,7 @@ func (prepared *preparedSnapshotRestore) loadIntoActive(
 				return err
 			}
 		}
-		// Independent cold-boot disks no longer depend on capture artifacts. Only
-		// a full restore retains immutable guest memory for its VM lifetime.
-		if err := removeSnapshotReference(
-			ctx,
-			prepared.ownerUID,
-			prepared.cacheIdentity,
-			prepared.snapshotID,
-			prepared.targetVMID,
-		); err != nil {
-			return err
-		}
-		prepared.referenceCreated = false
+		prepared.completed = true
 		return nil
 	}
 	if prepared.memoryFD < 0 || prepared.stateFD < 0 {
@@ -152,6 +141,7 @@ func (prepared *preparedSnapshotRestore) loadIntoActive(
 		return err
 	}
 	_, err = session.exchange(ctx, http.MethodPut, "/snapshot/load", body, http.StatusNoContent)
+	prepared.completed = err == nil
 	return err
 }
 

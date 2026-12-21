@@ -100,19 +100,63 @@ func requireFloatingIPVMOwnerAbsent(intent Intent, vmID string) error {
 	return nil
 }
 
-// VerifyRetiredFloatingIP proves current packet and logical owner absence without creating intent.
-// Its caller separately retains genuine prior-boot VM absence proof; missing authority is acceptable
-// here only for historical retirement, never for guest association or implicit availability.
-func (lease *MutationLease) VerifyRetiredFloatingIP(ctx context.Context, binding FloatingIPBinding) error {
+// RetireUnassociatedFloatingIPAfterReboot removes an exact dormant binding before publishing its tombstone.
+// The caller retains network authority and has proved the current bridge absent.
+func (lease *MutationLease) RetireUnassociatedFloatingIPAfterReboot(
+	ctx context.Context, binding FloatingIPBinding,
+) error {
 	if lease == nil || lease.state == nil {
 		return generationAuthorityError("floating-IP retirement authority is unavailable", nil, nil)
 	}
 	state := lease.state
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.uncertain {
+	if state.uncertain || !state.removalHistorical || state.pendingRemoval != nil {
 		return generationAuthorityError("floating-IP retirement requires recovery", nil, nil)
 	}
+	if err := state.ready(ctx); err != nil {
+		return err
+	}
+	if slices.Contains(state.intent.ActiveNetworks, binding.NetworkID) {
+		return generationAuthorityError("historical floating-IP retirement network is active", nil, nil)
+	}
+	observed, err := state.network.kernel.observeGeneration(ctx)
+	if err != nil {
+		return err
+	}
+	if err := state.verifyRetiredFloatingIP(binding, observed); err != nil {
+		return err
+	}
+	if !slices.Contains(state.intent.FloatingIPs, binding) {
+		if state.pendingPriorBoot || state.persistent.state.pristine != nil {
+			return nil
+		}
+		// A prior removal's journal rename may be visible before its directory sync completed.
+		return state.store.sealIntent(ctx, state.journalRaw, state.journalEvidence)
+	}
+	target := floatingIPRemovalTarget(state.intent, binding.ID)
+	compiled, err := target.compile()
+	if err != nil {
+		return err
+	}
+	if generationRecordIdentityFromCompiled(compiled) != generationRecordIdentityFromCompiled(state.compiled) {
+		return generationAuthorityError("historical floating-IP retirement changes live policy", nil, nil)
+	}
+	if err := state.retirePendingPriorBoot(ctx); err != nil {
+		return err
+	}
+	return state.applyIntent(ctx, target)
+}
+
+// ReconcileRetiredFloatingIPs removes exact ownerless predecessors of durable root tombstones.
+// An absent ID is a completed retirement, even if a different reservation later reused the address.
+func (lease *MutationLease) ReconcileRetiredFloatingIPs(ctx context.Context, bindings []FloatingIPBinding) error {
+	if lease == nil || lease.state == nil {
+		return generationAuthorityError("floating-IP retirement authority is unavailable", nil, nil)
+	}
+	state := lease.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
 	if err := state.ready(ctx); err != nil {
 		return err
 	}
@@ -120,13 +164,45 @@ func (lease *MutationLease) VerifyRetiredFloatingIP(ctx context.Context, binding
 	if err != nil {
 		return err
 	}
-	return state.verifyRetiredFloatingIP(binding, observed)
+	target, changed, err := state.retiredFloatingIPRemovalIntent(bindings, observed)
+	if err != nil || !changed {
+		return err
+	}
+	return state.applyIntent(ctx, target)
 }
+
+func (state *mutationLeaseState) retiredFloatingIPRemovalIntent(
+	bindings []FloatingIPBinding, observed kernelObservation,
+) (Intent, bool, error) {
+	target := state.intent
+	changed := false
+	for _, binding := range bindings {
+		if !state.validOwnerlessFloatingIPBinding(binding) {
+			return Intent{}, false, generationAuthorityError("floating-IP retirement scope differs", nil, nil)
+		}
+		if !slices.ContainsFunc(state.intent.FloatingIPs, func(resource FloatingIPBinding) bool {
+			return resource.ID == binding.ID
+		}) {
+			continue
+		}
+		if err := state.verifyRetiredFloatingIP(binding, observed); err != nil {
+			return Intent{}, false, err
+		}
+		target = floatingIPRemovalTarget(target, binding.ID)
+		changed = true
+	}
+	return target, changed, nil
+}
+
+func (state *mutationLeaseState) validOwnerlessFloatingIPBinding(binding FloatingIPBinding) bool {
+	return binding.OwnerUID == state.binding.OwnerUID && binding.NetworkID == state.binding.NetworkID &&
+		binding.Generation != 0 && binding.OwnerVMID == "" && binding.OwnerLaunchGeneration == 0 &&
+		binding.Lifetime == "" && binding.LeaseDuration == 0 && validResourceID(binding.ID) &&
+		binding.IPv4.Is4() && binding.IPv4.IsPrivate()
+}
+
 func (state *mutationLeaseState) verifyRetiredFloatingIP(binding FloatingIPBinding, observed kernelObservation) error {
-	if binding.OwnerUID != state.binding.OwnerUID || binding.NetworkID != state.binding.NetworkID ||
-		binding.Generation == 0 ||
-		binding.OwnerVMID != "" || binding.OwnerLaunchGeneration != 0 || binding.Lifetime != "" || binding.LeaseDuration != 0 ||
-		!validResourceID(binding.ID) || !binding.IPv4.Is4() || !binding.IPv4.IsPrivate() {
+	if !state.validOwnerlessFloatingIPBinding(binding) {
 		return generationAuthorityError("floating-IP retirement scope differs", nil, nil)
 	}
 	if err := compareKernelObservation(observed, state.compiled); err != nil {

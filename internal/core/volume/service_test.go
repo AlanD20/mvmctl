@@ -188,7 +188,7 @@ func TestService_ResizeDisk(t *testing.T) {
 				SizeBytes: 1_048_576,
 			}
 			require.NoError(t, repo.Upsert(ctx, vol))
-			got, err := svc.ResizeDisk(ctx, vol, tc.newSize)
+			got, err := svc.ResizeDisk(ctx, vol, tc.newSize, nil)
 			require.Error(t, err)
 			var de *errs.DomainError
 			require.ErrorAs(t, err, &de)
@@ -217,7 +217,7 @@ func TestService_ResizeDisk_ContextCancellation(t *testing.T) {
 	cancelledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 
-	got, err := svc.ResizeDisk(cancelledCtx, vol, 2_097_152)
+	got, err := svc.ResizeDisk(cancelledCtx, vol, 2_097_152, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, got)
 	fromRepo, repoErr := repo.Get(ctx, vol.ID)

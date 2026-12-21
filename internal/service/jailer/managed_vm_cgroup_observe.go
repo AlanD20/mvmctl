@@ -99,6 +99,10 @@ func observeManagedVMCgroup(
 		return model.VMCgroupState{}, instanceAtomicError("observed VM cgroup left the pinned mount", nil)
 	}
 
+	proof := &managedVMCgroupLeaseState{deps: deps, vmID: vmID, leafFD: leafFD, leaf: leaf}
+	if err := requireObservedManagedVMCgroupMember(ctx, proof, pid); err != nil {
+		return model.VMCgroupState{}, err
+	}
 	actual, err := readObservedManagedVMCgroupLimits(ctx, deps, leafFD, leaf, requested.PolicyVersion)
 	if err != nil {
 		return model.VMCgroupState{}, err
@@ -107,16 +111,8 @@ func observeManagedVMCgroup(
 	if err != nil {
 		return model.VMCgroupState{}, err
 	}
-	members, err := readManagedVMCgroupMembership(ctx, &managedVMCgroupLeaseState{
-		deps: deps, vmID: vmID, leafFD: leafFD, leaf: leaf,
-	})
-	if err != nil {
+	if err := requireObservedManagedVMCgroupMember(ctx, proof, pid); err != nil {
 		return model.VMCgroupState{}, err
-	}
-	if len(members) != 1 || members[0] != pid {
-		return model.VMCgroupState{}, processVerificationError(
-			vmID, "observed cgroup has inexact process membership", nil,
-		)
 	}
 	if err := requireObservedManagedVMCgroupCurrent(ctx, deps, rootFD, parentFD, parent, leaf, vmID); err != nil {
 		return model.VMCgroupState{}, err
@@ -132,6 +128,17 @@ func observeManagedVMCgroup(
 		observed.Status = model.VMCgroupEnforcementMismatch
 	}
 	return observed, nil
+}
+
+func requireObservedManagedVMCgroupMember(ctx context.Context, proof *managedVMCgroupLeaseState, pid int) error {
+	members, err := readManagedVMCgroupMembership(ctx, proof)
+	if err != nil {
+		return err
+	}
+	if len(members) != 1 || members[0] != pid {
+		return processVerificationError(proof.vmID, "observed cgroup has inexact process membership", nil)
+	}
+	return nil
 }
 
 func requireObservedManagedVMCgroupCurrent(

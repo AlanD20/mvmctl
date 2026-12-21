@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strconv"
 	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
 )
 
@@ -90,6 +92,7 @@ type protectedBackingAdmission struct {
 	kind, id                               string
 	logicalFD, storeFD, metadataFD, lockFD int
 	ownerFD                                int
+	publicationParents                     []int
 	retained                               []int
 	released                               bool
 	releaseErr                             error
@@ -158,7 +161,9 @@ func tryAdmitProtectedBackingInAnchor(
 	}
 	retained = append(retained, lock)
 	return &protectedBackingAdmission{cache: cache, kind: kind, id: id, logicalFD: logicalFD,
-		storeFD: storeFD, metadataFD: metadata, lockFD: lock, ownerFD: ownerFD, retained: retained}, false, nil
+		storeFD: storeFD, metadataFD: metadata, lockFD: lock, ownerFD: ownerFD,
+		publicationParents: []int{logical[1], logical[0], metadataKind, anchorFD, ownerFD},
+		retained:           retained}, false, nil
 }
 
 func (admission *protectedBackingAdmission) Release(ctx context.Context) error {
@@ -198,14 +203,16 @@ func (admission *protectedBackingAdmission) protect(
 					imported := !unknown && logical.Kernel.Current != nil &&
 						logical.Kernel.Current.Phase == "ready" &&
 						logical.Kernel.Current.Generation == kernelLease.kernelGeneration
+					details := map[string]any{"outcome_unknown": unknown, "protected_kernel_imported": imported}
+					if imported {
+						details["generation"] = strconv.FormatUint(kernelLease.kernelGeneration, 10)
+					}
 					returnErr = errs.WrapMsg(
 						errs.CodeKernelImportFailed,
 						"protected kernel import failed",
 						errors.Join(returnErr, sealErr, readErr),
 						errs.WithEntity(id),
-						errs.WithDetails(
-							map[string]any{"outcome_unknown": unknown, "protected_kernel_imported": imported},
-						),
+						errs.WithDetails(details),
 					)
 				}
 				cancel()
@@ -247,6 +254,9 @@ func (admission *protectedBackingAdmission) protect(
 			if err != nil {
 				return nil, err
 			}
+			if err := requireProtectedKernelStore(storeFD, *kernelLogical.Kernel.Current); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if newObject {
@@ -283,6 +293,33 @@ func (admission *protectedBackingAdmission) protect(
 				return nil, managedVMResourceValidationError("never-protected kernel retirement record conflicts")
 			}
 			newObject = true
+		}
+	}
+	if newObject && kind == protectedBackingVolume {
+		if err := model.ValidateRawVolumeCapacity(expectedBytes); err != nil {
+			return nil, err
+		}
+	}
+	if kind != protectedBackingKernel {
+		selector, err := readProtectedMutableLogical(ctx, logicalFD, cache, kind, id)
+		if err != nil {
+			return nil, err
+		}
+		if newObject || selector.Mutable != nil {
+			if !create {
+				return nil, managedVMResourceValidationError("protected backing initial import is incomplete")
+			}
+			selector, err = admission.reserveMutableBacking(ctx, selector, expectedBytes, snapshotFD)
+			if err != nil {
+				return nil, err
+			}
+			record, err = materializeMutableBacking(ctx, storeFD, logicalFD, metadata, selector, !newObject, record)
+			if err != nil {
+				return nil, err
+			}
+			newObject = false
+		} else if !selector.Initialized {
+			return nil, managedVMResourceValidationError("mutable backing record lacks published logical authority")
 		}
 	}
 	newKernelObject := kind == protectedBackingKernel && kernelProducer && kernelLogical.Kernel.Pending != nil &&
@@ -367,6 +404,12 @@ func (admission *protectedBackingAdmission) protect(
 	}
 	if kind == protectedBackingKernel {
 		if pending := kernelLogical.Kernel.Pending; pending != nil {
+			if !sameProtectedNode(pending.Directory, directoryIdentity) ||
+				record.SnapshotSource != (pending.SnapshotSource != nil) ||
+				pending.Phase == "copying" && pending.Candidate != (protectedBackingIdentity{}) ||
+				len(record.References) != 0 || len(record.NextReferences) != 0 {
+				return nil, managedVMResourceValidationError("kernel import differs from prepared authority")
+			}
 			lease.kernelGeneration = pending.Generation
 		} else if current := kernelLogical.Kernel.Current; current != nil {
 			lease.kernelGeneration = current.Generation
@@ -403,11 +446,26 @@ func (admission *protectedBackingAdmission) protect(
 		if !create {
 			return nil, managedVMResourceValidationError("protected backing initial import is incomplete")
 		}
+		if kind != protectedBackingKernel {
+			// A prior publication may have replaced the logical name before its parent was synced.
+			if err := syncProtectedCacheDirectory(ctx, logicalFD); err != nil {
+				return nil, err
+			}
+		}
 		if lease.record.SnapshotSource {
 			if snapshotFD < 0 {
 				return nil, managedVMResourceValidationError(
 					"snapshot backing import requires its original trusted source",
 				)
+			}
+			if kind != protectedBackingKernel && record.Source.Inode != 0 {
+				source, err := protectedIdentity(snapshotFD)
+				if err != nil {
+					return nil, err
+				}
+				if source != record.Source {
+					return nil, managedVMResourceValidationError("snapshot backing import source changed")
+				}
 			}
 			if lease.record.Phase == "copied" {
 				err = lease.publishImport(ctx)
@@ -434,11 +492,6 @@ func (admission *protectedBackingAdmission) protect(
 	}
 	if err := lease.admitDisk(ctx); err != nil {
 		return nil, err
-	}
-	if lease.record.Phase == "growing" {
-		if err := lease.finishGrow(ctx); err != nil {
-			return nil, err
-		}
 	}
 	if lease.record.Phase != "ready" || (expectedBytes != 0 && uint64(lease.record.Backing.Size) != expectedBytes) {
 		return nil, managedVMResourceValidationError("protected backing size or phase differs from requested state")
@@ -477,53 +530,16 @@ func admitProtectedStoreBeforeLogical(ctx context.Context, cache *managedCacheLe
 func pinProtectedStore(
 	ctx context.Context, cache *managedCacheLease, metadata int, create bool,
 ) (int, error) {
+	return pinProtectedStoreMode(ctx, cache, metadata, create, true)
+}
+
+func pinProtectedStoreMode(
+	ctx context.Context, cache *managedCacheLease, metadata int, create, seal bool,
+) (int, error) {
 	var anchor protectedBackingAnchor
 	err := readProtectedRecord(ctx, metadata, "store.json", &anchor)
 	if errors.Is(err, unix.ENOENT) && create {
-		if err := unix.Mkdirat(cache.cacheFD, protectedBackingDirectory, 0700); err != nil {
-			return -1, managedVMResourceAtomicError("create exclusive protected backing store", err)
-		}
-		store, err := openProtectedDirectory(ctx, cache.cacheFD, protectedBackingDirectory, false, true)
-		if err != nil {
-			return -1, err
-		}
-		identity, err := protectedIdentity(store)
-		if err == nil {
-			// Exclusive fresh creation refuses an unrecorded prior authority directory.
-			err = unix.Mkdirat(metadata, protectedSnapshotLockDirectory, 0700)
-		}
-		var locks protectedBackingIdentity
-		if err == nil {
-			var authority int
-			authority, err = openProtectedDirectory(ctx, metadata, protectedSnapshotLockDirectory, false, true)
-			if err == nil {
-				locks, err = protectedIdentity(authority)
-				err = errors.Join(err, unix.Close(authority))
-			}
-		}
-		if err == nil {
-			anchor = protectedBackingAnchor{
-				Version: protectedStoreLayoutVersion, Owner: cache.ownerUID, OwnerGID: cache.ownerGID,
-				Cache: protectedCacheIdentity(cache.identity), Locator: protectedLocator(cache), Store: identity,
-				SnapshotLocks: locks,
-			}
-			err = writeProtectedRecord(ctx, metadata, "store.json", anchor)
-		}
-		if err == nil {
-			// cacheFD is O_PATH; obtain a reader through the retained directory itself for fsync.
-			parent, openErr := unix.Openat2(cache.cacheFD, ".", &unix.OpenHow{
-				Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: protectedBackingResolve,
-			})
-			if openErr == nil {
-				err = errors.Join(unix.Fsync(parent), unix.Close(parent))
-			} else {
-				err = openErr
-			}
-		}
-		if err != nil {
-			return -1, errors.Join(err, unix.Close(store))
-		}
-		return store, nil
+		return createFreshProtectedStore(ctx, cache, metadata, syncProtectedCacheDirectory)
 	}
 	if err != nil {
 		return -1, err
@@ -551,6 +567,9 @@ func pinProtectedStore(
 			unix.Close(store),
 		)
 	}
+	if !seal {
+		return store, nil
+	}
 	// Seal visible fresh-layout publication and the cache entry before admitting consumers.
 	if err := errors.Join(
 		syncProtectedCacheDirectory(ctx, metadata),
@@ -561,18 +580,91 @@ func pinProtectedStore(
 	return store, nil
 }
 
+// The cache publication lock must remain held through the first anchor publication.
+func createFreshProtectedStore(ctx context.Context, cache *managedCacheLease, metadata int,
+	syncDirectory func(context.Context, int) error,
+) (_ int, returnErr error) {
+	if err := unix.Mkdirat(cache.cacheFD, protectedBackingDirectory, 0700); err != nil {
+		return -1, managedVMResourceAtomicError("create exclusive protected backing store", err)
+	}
+	store, err := openProtectedDirectory(ctx, cache.cacheFD, protectedBackingDirectory, false, true)
+	if err != nil {
+		return -1, err
+	}
+	defer func() {
+		if returnErr != nil {
+			returnErr = errors.Join(returnErr, unix.Close(store))
+		}
+	}()
+	identity, err := protectedIdentity(store)
+	if err != nil {
+		return -1, err
+	}
+	// Exclusive fresh creation refuses an unrecorded prior authority directory.
+	if err := unix.Mkdirat(metadata, protectedSnapshotLockDirectory, 0700); err != nil {
+		return -1, managedVMResourceAtomicError("create exclusive snapshot lock authority", err)
+	}
+	authority, err := openProtectedDirectory(ctx, metadata, protectedSnapshotLockDirectory, false, true)
+	if err != nil {
+		return -1, err
+	}
+	locks, err := sealFreshProtectedStoreDirectories(ctx, cache.cacheFD, store, metadata, authority, syncDirectory)
+	if err := errors.Join(err, unix.Close(authority)); err != nil {
+		return -1, err
+	}
+	anchor := protectedBackingAnchor{
+		Version: protectedStoreLayoutVersion, Owner: cache.ownerUID, OwnerGID: cache.ownerGID,
+		Cache: protectedCacheIdentity(cache.identity), Locator: protectedLocator(cache), Store: identity,
+		SnapshotLocks: locks,
+	}
+	if err := writeProtectedRecord(ctx, metadata, "store.json", anchor); err != nil {
+		return -1, err
+	}
+	return store, nil
+}
+
+func sealFreshProtectedStoreDirectories(ctx context.Context, cache, store, metadata, authority int,
+	syncDirectory func(context.Context, int) error,
+) (protectedBackingIdentity, error) {
+	locks, err := protectedIdentity(authority)
+	if err != nil {
+		return protectedBackingIdentity{}, err
+	}
+	// Both directory entries must be durable before store.json can become visible.
+	for _, fd := range []int{store, cache, authority, metadata} {
+		if err := syncDirectory(ctx, fd); err != nil {
+			return protectedBackingIdentity{}, managedVMResourceAtomicError("seal fresh protected store layout", err)
+		}
+	}
+	return locks, nil
+}
+
 func (lease *protectedBackingLease) admitDisk(ctx context.Context) error {
+	return lease.admitDiskWithGrowth(ctx, realProtectedBackingGrowthDeps())
+}
+
+func (lease *protectedBackingLease) admitDiskWithGrowth(ctx context.Context, deps protectedBackingGrowthDeps) error {
+	if lease.record.Phase == "growing" {
+		return lease.finishGrow(ctx, deps)
+	}
+
 	identity, err := protectedIdentity(lease.fd)
 	if err != nil || !sameProtectedNode(identity, lease.record.Backing) {
 		return managedVMResourceAtomicError("protected backing inode changed", err)
 	}
-	if identity.Size != lease.record.Backing.Size &&
-		(lease.record.Phase != "growing" || uint64(identity.Size) != lease.record.GrowBytes) {
+	if identity.Size != lease.record.Backing.Size || lease.record.GrowBytes != 0 {
 		return managedVMResourceValidationError("protected backing length changed outside its grow transaction")
 	}
 	if err := verifyProtectedACL(ctx, lease.fd, lease.record.References); err != nil {
 		return err
 	}
 	lease.identity, err = stableManagedVMConfigStat(ctx, realManagedFirecrackerConfigDeps(), lease.fd)
-	return err
+	if err != nil {
+		return err
+	}
+	if lease.record.Phase == "ready" {
+		// ACL and growth completion can be visible before the ready record's directory sync succeeds.
+		return deps.sealRecord(ctx, lease.metadataFD)
+	}
+	return nil
 }

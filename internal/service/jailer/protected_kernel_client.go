@@ -21,6 +21,17 @@ func (client *ProtectedKernelClient) Import(
 		func(result ProtectedKernelImportResult) error { return result.Validate(request.KernelID) })
 }
 
+// Observe verifies existing durable root authority without importing from caller storage.
+func (client *ProtectedKernelClient) Observe(
+	ctx context.Context, request ProtectedKernelImportRequest,
+) (ProtectedKernelImportResult, error) {
+	if err := request.Validate(); err != nil {
+		return ProtectedKernelImportResult{}, err
+	}
+	return exchangeTrustedRelease(ctx, client.transport, ProtectedKernelObserveAction, request, nil, 0,
+		func(result ProtectedKernelImportResult) error { return result.Validate(request.KernelID) })
+}
+
 // Remove requires authoritative absence of both VM and snapshot references.
 func (client *ProtectedKernelClient) Remove(
 	ctx context.Context, request ProtectedKernelRemoveRequest,
@@ -29,5 +40,5 @@ func (client *ProtectedKernelClient) Remove(
 		return ProtectedKernelRemoveResult{}, err
 	}
 	return exchangeTrustedRelease(ctx, client.transport, ProtectedKernelRemoveAction, request, nil, 0,
-		func(result ProtectedKernelRemoveResult) error { return result.Validate(request.KernelID) })
+		func(result ProtectedKernelRemoveResult) error { return result.Validate(request) })
 }

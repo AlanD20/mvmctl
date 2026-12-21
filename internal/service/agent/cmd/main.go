@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 
 	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/version"
@@ -50,7 +51,7 @@ func main() {
 	slog.Debug("loaded agent authentication", "from_file", *token == "", "path", *tokenFile)
 
 	// Create context that is cancelled on SIGTERM or SIGINT.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, os.Kill)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	agent := agent.New(*port, resolvedToken, *localSocket)

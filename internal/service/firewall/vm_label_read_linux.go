@@ -61,27 +61,22 @@ func readCommittedLabelIntent(ctx context.Context, store *generationRecordStore)
 	if err != nil {
 		return Intent{}, err
 	}
-	journal, _, _, intentFound, err := store.readIntent(ctx)
+	journal, raw, _, intentFound, err := store.readIntent(ctx)
 	if err != nil {
 		return Intent{}, err
 	}
-	// With just the generation record, only first initialization can represent
-	// a legitimately empty intent. A nonempty generation requires both records.
-	if !intentFound {
-		if recordFound {
-			empty, err := compileGeneration(generationIntent{})
-			if err != nil {
-				return Intent{}, err
-			}
-			if record.lifecycle != generationRecordCommitted ||
-				record.committed != generationRecordIdentityFromCompiled(empty) {
-				return Intent{}, invalidGeneration("VM label read requires committed firewall intent")
-			}
-		}
+	if !recordFound && !intentFound {
 		return Intent{}, nil
 	}
+	if recordFound && record.lifecycle == generationRecordBootstrapping {
+		empty, err := compileGeneration(generationIntent{})
+		if err != nil {
+			return Intent{}, err
+		}
+		return Intent{}, verifyBootstrapIntent(record, empty, raw)
+	}
 	namespace := NamespaceIdentity{Device: record.binding.namespace.device, Inode: record.binding.namespace.inode}
-	if !recordFound || record.lifecycle != generationRecordCommitted ||
+	if !recordFound || !intentFound || record.lifecycle != generationRecordCommitted ||
 		journal.BootID != record.binding.bootID || journal.HostNamespace != namespace {
 		return Intent{}, invalidGeneration("VM label read requires a committed firewall journal binding")
 	}

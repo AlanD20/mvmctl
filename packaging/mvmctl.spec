@@ -7,6 +7,7 @@ License:        MIT
 URL:            https://github.com/AlanD20/mvmctl
 Source0:        https://github.com/AlanD20/mvmctl/releases/download/v%{version}/mvm
 Source1:        https://raw.githubusercontent.com/AlanD20/mvmctl/v%{version}/docs/mvm.1
+Source2:        LICENSE
 
 # BuildArch is auto-detected from build host; supports x86_64 and aarch64.
 # For multi-arch release, build the RPM on each target architecture.
@@ -20,7 +21,7 @@ It handles VM lifecycle: downloading kernels/images, networking, VM creation,
 SSH access, log streaming, snapshots, and cleanup.
 
 %prep
-# No prep needed for binary distribution
+cp %{SOURCE2} LICENSE
 
 %build
 # Binary is already built

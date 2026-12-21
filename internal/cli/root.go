@@ -39,21 +39,13 @@ func NewRootCmd(op *api.Operation) *cobra.Command {
 		},
 	}
 
-	// Persistent flags: --verbose, --debug
-	// SortFlags = false to preserve flag display order.
-	cmd.PersistentFlags().SortFlags = false
-	cmd.PersistentFlags().Bool("verbose", false, "Enable verbose output")
-	cmd.PersistentFlags().Bool("debug", false, "Enable debug mode")
-	cmd.PersistentFlags().Bool("json", false, "Emit one structured JSON response")
-
 	// Version flag on root command only (not persistent).
 	// Handled in RunE: PersistentPreRunE short-circuits when --version is set,
 	// and the RunE prints the version.
-	var showVersion bool
-	cmd.Flags().BoolVar(&showVersion, "version", false, "Show version and exit")
+	showVersion := registerRootFlags(cmd)
 	originalRunE := cmd.RunE
 	cmd.RunE = func(c *cobra.Command, args []string) error {
-		if showVersion {
+		if *showVersion {
 			if common.RecordResult(struct {
 				Version string `json:"version"`
 			}{
@@ -154,20 +146,42 @@ func NewRootCmd(op *api.Operation) *cobra.Command {
 	return cmd
 }
 
-// RequestsStructuredOutput reads the actual command flags without initializing services or running a command.
-func RequestsStructuredOutput(args []string) bool {
+func registerRootFlags(cmd *cobra.Command) *bool {
+	flags := cmd.PersistentFlags()
+	flags.SortFlags = false
+	flags.Bool("verbose", false, "Enable verbose output")
+	flags.Bool("debug", false, "Enable debug mode")
+	registerStructuredOutputFlag(cmd)
+	return cmd.Flags().Bool("version", false, "Show version and exit")
+}
+
+func registerStructuredOutputFlag(cmd *cobra.Command) {
+	cmd.PersistentFlags().Bool("json", false, "Emit one structured JSON response")
+}
+
+// PrepareInvocation detects the output mode and builds help or version commands without opening application state.
+func PrepareInvocation(args []string) (*cobra.Command, bool) {
 	previousOp := opRef
 	defer func() { opRef = previousOp }()
 	root := NewRootCmd(&api.Operation{})
+	root.InitDefaultHelpCmd()
 	cmd, flags, err := root.Find(args)
 	if err != nil || cmd == nil {
-		return false
+		return nil, false
 	}
 	cmd.InitDefaultHelpFlag()
-	// Flags parsed before an invalid argument still describe the requested error format.
-	_ = cmd.ParseFlags(flags)
+	// This probe only selects the output mode. Execution uses a fresh command
+	// tree that still rejects unknown flags.
+	cmd.FParseErrWhitelist.UnknownFlags = true
+	parseErr := cmd.ParseFlags(flags)
 	enabled, _ := cmd.Flags().GetBool("json")
-	return enabled
+	help, _ := cmd.Flags().GetBool("help")
+	topLevelMetadata := cmd.Parent() == root && (cmd.Name() == "help" || cmd.Name() == "version")
+	if cmd == root || topLevelMetadata || (parseErr == nil && help) {
+		// Execute with fresh flags so repeated values are parsed only once.
+		return NewRootCmd(&api.Operation{}), enabled
+	}
+	return nil, enabled
 }
 
 func configureStructuredCommands(cmd *cobra.Command) {

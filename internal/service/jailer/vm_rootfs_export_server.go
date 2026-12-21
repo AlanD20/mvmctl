@@ -89,7 +89,7 @@ func (server *VMRootfsExportServer) Export(
 		}
 		defer func() { returnErr = errors.Join(returnErr, control.Release(context.WithoutCancel(ctx))) }()
 	} else {
-		source, err = readStoppedVMLaunchDeviceAuthority(ctx, record)
+		source, err = readStoppedVMLaunchDeviceAuthority(ctx, locked.vmLock, record)
 		if err != nil {
 			return VMRootfsExportResult{}, err
 		}
@@ -132,13 +132,16 @@ func (server *VMRootfsExportServer) Export(
 		return VMRootfsExportResult{}, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, output.close(context.WithoutCancel(ctx))) }()
-	var parent unix.Stat_t
-	if err := unix.Fstat(output.entry.directory, &parent); err != nil {
-		return VMRootfsExportResult{}, err
+	// An admission failure owns only the prepared copy. No new source progress
+	// or control mutation has been sent, and prior recovery has already run.
+	err = admitVMRootfsExportSpace(ctx, backing.fd, output.fd, source.Rootfs.bytes, originalState == "Running")
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmRootfsExportRecoveryTimeout)
+		defer cancel()
+		return VMRootfsExportResult{}, errors.Join(err, output.discard(cleanup))
 	}
-	progress.OutputDevice, progress.OutputInode = uint64(output.identity.Dev), output.identity.Ino
-	progress.ParentDevice, progress.ParentInode = uint64(parent.Dev), parent.Ino
-	if err := journal.write(ctx, progress); err != nil {
+	finalState, err = publishPreparedVMRootfsExportProgress(ctx, journal, &progress, output)
+	if err != nil {
 		return VMRootfsExportResult{}, err
 	}
 	// Cleanup has its own bounded context. It cannot race unfinished copy I/O:

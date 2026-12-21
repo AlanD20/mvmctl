@@ -106,14 +106,12 @@ mvm kernel pull --type official --clean-build
 mvm kernel pull --type official --keep-build-dir
 ```
 
-An explicit `MVM_TEMP_DIR` places official-kernel build work in
-`<MVM_TEMP_DIR>/kernel-build`, with compiled-cache artifacts beside that directory.
-If the variable is unset or empty, the embedded spec's `build_dir` remains in use.
-This override does not change the spec or the managed output location.
+Official builds use a private `kernel-build-<uid>` directory under the managed cache's `tmp/` directory.
+Set `MVM_TEMP_DIR` to choose another parent. The workspace must belong to you and have mode `0700`.
+Use a path without symlinks or group-writable parents. Sticky temporary directories such as `/tmp` are allowed.
 
-`--clean-build` bypasses the compiled-output cache; it does not remove an existing
-source tree or tarball. For a fresh producer run, select a new task-specific scratch
-directory. `--keep-build-dir` retains the build tree after successful compilation.
+A cache hit requires a matching build configuration and artifact digest. Each fresh build extracts a new source
+tree. Use `--clean-build` to skip the compiled cache or `--keep-build-dir` to retain the tree for debugging.
 
 ```bash
 MVM_TEMP_DIR="$PWD/.tmp/kernel-build-run" \
@@ -252,6 +250,18 @@ mvm kernel import my-custom ~/vmlinux-6.1-x86_64 --default
 ```
 
 The `Def` column in `mvm kernel ls` shows the active default kernel. Imported kernels show `type: custom` in the listing.
+
+If a pull, build, or import reports that a protected kernel committed but its local record could not be written,
+you can retire that generation using the full ID and generation from the error. Run the command with the same
+operator and cache. The original source file is optional. Retirement still checks for VM and snapshot dependencies.
+
+```bash
+mvm kernel rm <full-kernel-id> --exact-id --generation <generation>
+```
+
+An unknown publication outcome can report the ready generation observed after the failure. That observation
+identifies the current kernel and can be used for exact retirement if you intend to remove it. Default selection
+is a separate step, available through `mvm kernel default <id>` after the kernel has a local record.
 
 ---
 

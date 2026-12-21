@@ -26,6 +26,9 @@ func EnsureVMExecPolicy(
 	if err != nil {
 		return ExecPolicyIntent{}, PolicyReceipt{}, err
 	}
+	if err := requirePolicyInventoryRepresentable(ctx, VMExecPolicyListAction, policy); err != nil {
+		return ExecPolicyIntent{}, PolicyReceipt{}, err
+	}
 	err = withLogicalPolicyMutation(ctx, func(mutation *logicalPolicyMutation) error {
 		if err := mutation.recoverExecPolicyIndex(ctx, ownerUID); err != nil {
 			return err
@@ -100,19 +103,23 @@ func RemoveVMExecPolicy(ctx context.Context, ownerUID uint32, id, claim, expecte
 	})
 }
 
-// ListVMExecPolicies returns only the authenticated owner's committed policies.
-func ListVMExecPolicies(ctx context.Context, ownerUID uint32) ([]ExecPolicyIntent, error) {
+// ListVMExecPolicies returns one page from the authenticated operator's committed view.
+func ListVMExecPolicies(
+	ctx context.Context, ownerUID uint32, request PolicyInventoryRequest,
+) (PolicyInventoryPage[ExecPolicyIntent], error) {
+	var zero PolicyInventoryPage[ExecPolicyIntent]
 	if ownerUID == 0 {
-		return nil, invalidGeneration("exec policy listing requires an authenticated owner")
+		return zero, invalidGeneration("policy listing requires an authenticated owner")
 	}
-	policies := make([]ExecPolicyIntent, 0)
-	err := withCommittedLabelIntent(ctx, func(intent Intent) error {
-		for _, policy := range intent.ExecPolicies {
-			if policy.OwnerUID == ownerUID {
-				policies = append(policies, policy)
-			}
-		}
+	if err := request.Validate(); err != nil {
+		return zero, err
+	}
+	var policies []ExecPolicyIntent
+	if err := withCommittedLabelIntent(ctx, func(intent Intent) error {
+		policies = ownerPolicyInventory(intent.ExecPolicies, ownerUID)
 		return nil
-	})
-	return sortedCopy(policies, func(policy ExecPolicyIntent) string { return policy.ID }), err
+	}); err != nil {
+		return zero, err
+	}
+	return newPolicyInventoryPage(ctx, VMExecPolicyListAction, request, policies)
 }

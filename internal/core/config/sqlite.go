@@ -35,11 +35,7 @@ func (r *sqliteRepo) Get(ctx context.Context, category, key string) (any, error)
 		return nil, err
 	}
 
-	var val any
-	if err := json.Unmarshal([]byte(valueStr), &val); err != nil {
-		return nil, fmt.Errorf("parse setting value: %w", err)
-	}
-	return val, nil
+	return decodeSetting(category, key, valueStr)
 }
 
 // Set stores a value as JSON. Uses INSERT ... ON CONFLICT with CURRENT_TIMESTAMP.
@@ -144,9 +140,9 @@ func (r *sqliteRepo) ListByCategory(ctx context.Context, category *string) (map[
 
 	result := make(map[string]map[string]any)
 	for _, s := range settings {
-		var val any
-		if err := json.Unmarshal([]byte(s.Value), &val); err != nil {
-			return nil, fmt.Errorf("parse setting value for %s.%s: %w", s.Category, s.Key, err)
+		val, err := decodeSetting(s.Category, s.Key, s.Value)
+		if err != nil {
+			return nil, err
 		}
 		if _, ok := result[s.Category]; !ok {
 			result[s.Category] = make(map[string]any)
@@ -154,4 +150,24 @@ func (r *sqliteRepo) ListByCategory(ctx context.Context, category *string) (map[
 		result[s.Category][s.Key] = val
 	}
 	return result, nil
+}
+
+func decodeSetting(category, key, raw string) (any, error) {
+	if isVMResourceInteger(category, key) {
+		// These settings cross a typed resource boundary. Decode directly to an
+		// integer so a persisted JSON value cannot round through float64.
+		var value *int
+		if err := json.Unmarshal([]byte(raw), &value); err != nil {
+			return nil, fmt.Errorf("parse setting value for %s.%s: %w", category, key, err)
+		}
+		if value == nil {
+			return nil, nil
+		}
+		return *value, nil
+	}
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return nil, fmt.Errorf("parse setting value for %s.%s: %w", category, key, err)
+	}
+	return value, nil
 }

@@ -74,7 +74,7 @@ func prepareRestoredVMLaunchResources(
 			volume.path != "/volumes/"+volume.guestDriveID+".raw" {
 			return nil, instanceValidationError("restored guest drive mapping differs from trusted capture")
 		}
-		if err := volume.backing.Grant(ctx, record.vmID, uid, selection.access); err != nil {
+		if err := volume.backing.GrantVolume(ctx, record.vmID, uid, selection); err != nil {
 			return nil, err
 		}
 		binding, err := volume.backing.Binding(ctx)
@@ -89,7 +89,9 @@ func prepareRestoredVMLaunchResources(
 		backings.volumes[selection.id] = volume.backing
 		volumes = append(
 			volumes,
-			pinnedVMVolumeResource{spec: selection, fd: volume.backing.fd, identity: binding.identity},
+			pinnedVMVolumeResource{
+				spec: selection, guestDriveID: volume.guestDriveID, fd: volume.backing.fd, identity: binding.identity,
+			},
 		)
 	}
 	canonical, err := marshalVMFirecrackerLaunchIntent(spec.firecracker)

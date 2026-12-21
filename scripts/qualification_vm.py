@@ -26,7 +26,7 @@ from system_test_evidence import (
     MatrixEvidence, MAX_OUTPUT_BYTES, NODE_REPORT_ENV, _encode, _read, _write,
     require_node_report, selected_node_remainder, source_identity, verify_collection_task, verify_matrix_task,
 )
-from system_test_outcomes import PYTEST_OUTCOME_REPORT_ENV, require_complete_pytest_outcomes
+from system_test_outcomes import PYTEST_OUTCOME_REPORT_ENV
 
 _ALLOWED = {"floating_ip", "env", "floating_ip_worker_fault"}  # env's registered journeys support this actual nesting level.
 _NAMESPACE_KEYS = {"schema_version", "runner", "runner_id", "operator", "paths"}
@@ -211,7 +211,12 @@ def _runtime_source(o, namespace, guest_task, source):
 
 
 def _fetch(o, namespace, path):
-    result = _command(o, namespace, "import pathlib,sys;raw=pathlib.Path(sys.argv[1]).read_bytes();assert len(raw)<=int(sys.argv[2]);sys.stdout.buffer.write(raw)", path, str(MAX_OUTPUT_BYTES))
+    result = _command(
+        o, namespace,
+        "import pathlib,sys;f=pathlib.Path(sys.argv[1]).open('rb');"
+        "raw=f.read(int(sys.argv[2])+1);f.close();sys.stdout.buffer.write(raw)",
+        path, str(MAX_OUTPUT_BYTES),
+    )
     return result.stdout.encode()
 
 
@@ -269,19 +274,13 @@ def _pytest(o, namespace, guest_task, source, files, label, *, collect=False, ca
         for name, raw in (("collection-native.json", _encode(dict(returncode=result.returncode))),
                           ("collection-stdout", result.stdout.encode()), ("collection-stderr", result.stderr.encode())):
             _write(capture.task, name, raw, MAX_OUTPUT_BYTES)
-    else:
-        capture.record_native(result)
-    raw_nodes = _fetch(o, namespace, report + "/nodes.json")
-    if collect:
+        raw_nodes = _fetch(o, namespace, report + "/nodes.json")
         _write(capture.task, "collection-nodes.json", raw_nodes, MAX_OUTPUT_BYTES)
         require_node_report(raw_nodes, native=result.returncode, collect_only=True)
         _runtime_source(o, namespace, guest_task, source)
         return result, raw_nodes
-    raw_outcomes = _fetch(o, namespace, report + "/outcomes.json")
-    capture.record_outcomes(raw_outcomes); capture.record_nodes(raw_nodes)
-    capture.record_junit(_fetch(o, namespace, report + "/pytest.xml"))
-    outcome = require_complete_pytest_outcomes(raw_outcomes, process_returncode=result.returncode)
-    capture.require_nodes(raw_nodes, result.returncode, outcome)
+    reports = capture.retain_reports(result, lambda name: _fetch(o, namespace, report + "/" + name))
+    capture.require_reports(result.returncode, reports)
     _runtime_source(o, namespace, guest_task, source)
     # Only these literal report receivers belong to this invocation; staged source/temp diagnostics remain.
     _command(o, namespace, "import pathlib,sys;p=pathlib.Path(sys.argv[1]);[(p/name).unlink() for name in ('outcomes.json','nodes.json','pytest.xml')]", report)

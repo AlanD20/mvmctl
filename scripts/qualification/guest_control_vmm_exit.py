@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-VM Guest Control VMM-exit qualification, separate from ordinary46 proof.
+"""Observe bound Guest Control VMM and worker exits separately from ordinary46 proof.
 
 Run from a clean pinned source with the unchanged outer MVM_BINARY. The existing
 qualification namespace admits the enrolled operator; administrative SSH is used
@@ -128,10 +128,10 @@ def _ready(item, vm, namespace):
         assert re.fullmatch(r"[0-9a-f]{64}", item[key])
 
 
-def _exited(item, ready):
-    assert set(item) == {"event", "admission", "exit_elapsed_seconds"}
-    assert item["event"] == "EXITED" and item["admission"] == ready
-    events = item["exit_elapsed_seconds"]
+def _exits_observed(item, ready):
+    assert set(item) == {"event", "admission", "exit_observed_elapsed_seconds"}
+    assert item["event"] == "EXITS_OBSERVED" and item["admission"] == ready
+    events = item["exit_observed_elapsed_seconds"]
     assert set(events) == {"vmm", "worker"}
     assert all(type(value) in (int, float) and 0 <= value <= 61 for value in events.values())
 
@@ -260,7 +260,7 @@ def run(args):
     assert len(helper_raw) <= 65536 and hashlib.sha256(helper_raw).hexdigest() == payload[HELPER]
     observer = None
     prepared = False
-    proof = None
+    observation = None
     failure = None
     cleanup = None
     try:
@@ -287,14 +287,14 @@ def run(args):
         assert armed == dict(event="ARMED", vm_id=ready["vm_id"])
         _write(task / "observer-armed.json", armed)
         _write(task / "reboot-native.json", _phase(o, namespace, guest_task, "reboot", payload))
-        exited = _line(observer.stdout, 65)
-        _exited(exited, ready)
+        observed = _line(observer.stdout, 65)
+        _exits_observed(observed, ready)
         output, errors = observer.communicate(timeout=10)
         _write(task / "observer-native.json", dict(returncode=observer.returncode,
                                                   stdout=output.decode(errors="replace"), stderr=errors.decode(errors="replace")))
         assert observer.returncode == 0 and output == b"" and errors == b"", (observer.returncode, output, errors)
-        proof = exited
-        _write(task / "observer-exited.json", proof)
+        _write(task / "observer-exited.json", observed)
+        observation = observed
     except Exception as error:
         failure = str(error)
     finally:
@@ -312,7 +312,7 @@ def run(args):
                 # while an observer could still be proving the unassisted exit.
                 failure = (failure or "") + "; observer close failed: " + str(error)
         if observer is None or observer.poll() is not None:
-            if observer is not None and proof is None:
+            if observer is not None and observation is None:
                 try:
                     _write(task / "trigger-log-native.json", _phase(o, namespace, guest_task, "trigger-log", payload))
                 except Exception as error:
@@ -324,16 +324,18 @@ def run(args):
                 q.require_same(before, cleanup)
             except Exception as error:
                 failure = (failure or "") + "; cleanup failed: " + str(error)
-    passed = prepared and proof is not None and cleanup == before and failure is None
     if o.source_identity(ROOT) != source:
-        passed = False
         failure = (failure or "") + "; qualification source changed"
-    terminal = dict(schema_version=1, verdict="PASS" if passed else "FAIL", requirement="worker-exits-on-vmm-exit",
-                    ordinary46_reexecuted=False, guest_task=guest_task, proof=proof, cleanup=cleanup,
+    complete_observation = prepared and observation is not None and cleanup == before and failure is None
+    # The pidfds establish that both exact processes exited before cleanup.
+    # The readiness samples cannot attribute the worker exit to the VMM exit.
+    terminal = dict(schema_version=2, verdict="INCOMPLETE" if complete_observation else "FAIL",
+                    requirement="worker-exits-on-vmm-exit", causality="UNPROVEN",
+                    ordinary46_reexecuted=False, guest_task=guest_task, observation=observation, cleanup=cleanup,
                     failure=failure, source_revision=source["revision"], candidate_sha256=args.candidate_sha256)
     _write(task / "terminal.json", terminal)
     print(json.dumps(terminal, sort_keys=True))
-    return 0 if passed else 1
+    return 1
 
 
 def main():
@@ -368,14 +370,61 @@ def test_handshake_requires_exact_admission_and_two_exits():
                  worker_pid=56, worker_start=78, vmm_pid=12, vmm_start=34,
                  worker_record_sha256="b" * 64, instance_record_sha256="c" * 64)
     _ready(ready, vm, namespace)
-    proof = dict(event="EXITED", admission=ready, exit_elapsed_seconds=dict(worker=1.2, vmm=2.3))
-    _exited(proof, ready)
-    proof["exit_elapsed_seconds"].pop("worker")
+    observation = dict(event="EXITS_OBSERVED", admission=ready,
+                       exit_observed_elapsed_seconds=dict(worker=1.2, vmm=2.3))
+    _exits_observed(observation, ready)
+    observation["exit_observed_elapsed_seconds"].pop("worker")
     with pytest.raises(AssertionError):
-        _exited(proof, ready)
+        _exits_observed(observation, ready)
     ready["vmm_start"] += 1
     with pytest.raises(AssertionError):
         _ready(ready, vm, namespace)
+
+
+def test_worker_first_observation_never_passes_causal_qualification(tmp_path, monkeypatch):
+    import io
+    from types import SimpleNamespace
+
+    module = sys.modules[__name__]
+    vm = dict(binding=dict(id="a" * 32), pid=12, process_start_time=34)
+    namespace = dict(expected_vm=dict(boot_id="boot", ipv4="192.0.2.1"))
+    ready = dict(event="READY", vm_id=vm["binding"]["id"], boot_id="boot", launch_generation=1,
+                 worker_generation=2, worker_pid=56, worker_start=78, vmm_pid=12, vmm_start=34,
+                 worker_record_sha256="b" * 64, instance_record_sha256="c" * 64)
+    observation = dict(event="EXITS_OBSERVED", admission=ready,
+                       exit_observed_elapsed_seconds=dict(worker=1.2, vmm=2.3))
+    candidate_sha256 = "e" * 64
+    before = dict(guest=dict(controller=dict(sha256=candidate_sha256), version="test-candidate"))
+    source = dict(revision="f" * 40, payload={path: hashlib.sha256((ROOT / path).read_bytes()).hexdigest()
+                                               for path in PAYLOAD})
+    qualification = SimpleNamespace(
+        read_namespace=lambda *_: namespace, observe=lambda *_: before,
+        stage=lambda *_: "/private-guest-task", require_same=lambda first, last: first == last,
+        _command=lambda *_: SimpleNamespace(stdout=json.dumps(dict(vm=vm))),
+    )
+    orchestrator = SimpleNamespace(qualification_vm=qualification, source_identity=lambda _: source,
+                                   _sha256_runner_input=lambda _: "d" * 64, _host_reboot_json=json.loads)
+    armed = dict(event="ARMED", vm_id=ready["vm_id"])
+    responses = iter((ready, armed, observation))
+    ssh = SimpleNamespace(stdin=io.BytesIO(), stdout=object(), returncode=0,
+                          communicate=lambda **_: (b"", b""), poll=lambda: 0)
+    monkeypatch.setattr(module, "_orchestrator", lambda: orchestrator)
+    monkeypatch.setattr(module, "_line", lambda *_: next(responses))
+    monkeypatch.setattr(module.subprocess, "Popen", lambda *_, **__: ssh)
+    phases = []
+    def phase(_orchestrator, _namespace, _task, action, _payload):
+        phases.append(action)
+        return dict(returncode=0)
+    monkeypatch.setattr(module, "_phase", phase)
+    tmp_path.chmod(0o700)
+    args = SimpleNamespace(namespace="/unused-namespace", task=str(tmp_path), source_revision=source["revision"],
+                           candidate_sha256=candidate_sha256, candidate_version="test-candidate",
+                           ssh_key="/unused-key", known_hosts="/unused-known-hosts")
+    assert run(args) == 1
+    receipt = _read(tmp_path / "terminal.json")
+    assert receipt["verdict"] == "INCOMPLETE" and receipt["causality"] == "UNPROVEN"
+    assert receipt["observation"] == observation and receipt["failure"] is None
+    assert receipt["cleanup"] == before and phases == ["prepare", "reboot", "cleanup"]
 
 
 def test_receipt_refuses_symlink_and_overwrite(tmp_path):

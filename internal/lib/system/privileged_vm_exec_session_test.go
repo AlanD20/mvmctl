@@ -512,6 +512,18 @@ func TestPrivilegedVMExecSessionCancelKillsReapsAndCloses(t *testing.T) {
 	assert.Equal(t, int32(1), controlCloseCount.Load())
 }
 
+func TestPrivilegedVMExecSessionCancelBeforeDestinationBinding(t *testing.T) {
+	session, ctx, command := requireReadyVMExecSessionSource(t, "wait-cancel")
+	session.shared.lifecycleMu.Lock()
+	control := session.shared.control
+	session.shared.lifecycleMu.Unlock()
+
+	require.NoError(t, session.Cancel(ctx))
+	require.NotNil(t, command.ProcessState)
+	_, err := control.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
+}
+
 func TestPrivilegedVMExecSessionCancelUnblocksInFlightRelease(t *testing.T) {
 	session, _, command := requireReadyVMExecSession(t, "terminal-open")
 	releaseSent := make(chan struct{})

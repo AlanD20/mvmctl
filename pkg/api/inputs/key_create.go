@@ -82,7 +82,7 @@ func (i *KeyCreateInput) Resolve() (*ResolvedKeyCreateInput, error) {
 		outputDir = infra.GetKeysDir()
 	}
 	// File conflict validation (caller validates)
-	if !i.Overwrite {
+	if i.OutputDir != "" && !i.Overwrite {
 		if err := keyFilesExist(i.Name, outputDir); err != nil {
 			return nil, err
 		}

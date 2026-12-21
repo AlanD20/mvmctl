@@ -2,8 +2,6 @@ package env
 
 import (
 	"context"
-	"fmt"
-	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -70,40 +68,14 @@ func (s *resourceStepRecord) persist(ctx context.Context, write workflow.StateWr
 }
 
 func resourceStepReference(state *workflow.SharedState, value, expectedType string) (string, error) {
-	if !strings.HasPrefix(value, "@") {
-		return value, nil
+	id, err := exactReference(state, value, expectedType)
+	if err != nil {
+		return "", err
 	}
-	key := strings.TrimPrefix(value, "@")
-	if !strings.HasPrefix(key, expectedType+":") {
-		return "", errs.New(errs.CodeValidationFailed, fmt.Sprintf("%q must reference a %s step", value, expectedType))
+	if id != "" {
+		return string(id), nil
 	}
-	raw, ok := state.Get(key)
-	if !ok {
-		return "", errs.New(errs.CodeValidationFailed, "reference has no applied identity: "+value)
-	}
-	var id string
-	switch output := raw.(type) {
-	case *FloatingIPState:
-		if expectedType == "floating_ip" && output != nil {
-			id = output.ResourceID
-		}
-	case *VMState:
-		if expectedType == "vm" && output != nil {
-			id = output.VMID
-		}
-	case *NetworkState:
-		if expectedType == "network" && output != nil {
-			id = output.NetworkID
-		}
-	case *VolumeState:
-		if expectedType == "volume" && output != nil {
-			id = output.VolumeID
-		}
-	}
-	if id == "" {
-		return "", errs.New(errs.CodeValidationFailed, "reference has an invalid resource identity: "+value)
-	}
-	return id, nil
+	return value, nil
 }
 
 func resourceIdentityMismatch(name string) error {

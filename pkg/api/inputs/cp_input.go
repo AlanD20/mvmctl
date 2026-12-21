@@ -14,10 +14,18 @@ import (
 
 // CPInput specifies c p input.
 type CPInput struct {
-	Sources []string `json:"sources" yaml:"src"`
-	Dest    string   `json:"dest"    yaml:"dest"`
-	Force   bool     `json:"force"   yaml:"force"`
-	NoSync  bool     `json:"no_sync" yaml:"no_sync"`
+	ExactSource *CPVMPath `json:"-" yaml:"-"`
+	ExactDest   *CPVMPath `json:"-" yaml:"-"`
+	Sources     []string  `json:"sources" yaml:"src"`
+	Dest        string    `json:"dest"    yaml:"dest"`
+	Force       bool      `json:"force"   yaml:"force"`
+	NoSync      bool      `json:"no_sync" yaml:"no_sync"`
+}
+
+// CPVMPath couples an exact selected VM with the path inside its guest.
+type CPVMPath struct {
+	VMID ExactResourceID
+	Path string
 }
 
 // ResolvedCPInfo holds resolved target VM info for a copy operation.
@@ -41,10 +49,24 @@ type ResolvedCPInput struct {
 
 // Validate checks that the copy input has valid sources and destination.
 func (i *CPInput) Validate() error {
-	if len(i.Sources) == 0 {
+	for _, endpoint := range []struct {
+		exact      *CPVMPath
+		hasLiteral bool
+	}{{i.ExactSource, len(i.Sources) != 0}, {i.ExactDest, i.Dest != ""}} {
+		if endpoint.exact == nil {
+			continue
+		}
+		if endpoint.exact.VMID == "" || endpoint.exact.Path == "" {
+			return errs.New(errs.CodeCPError, "an exact copy endpoint needs a VM ID and guest path")
+		}
+		if err := endpoint.exact.VMID.validate(endpoint.hasLiteral); err != nil {
+			return err
+		}
+	}
+	if len(i.Sources) == 0 && i.ExactSource == nil {
 		return errs.New(errs.CodeCPError, "At least one source path is required")
 	}
-	if i.Dest == "" {
+	if i.Dest == "" && i.ExactDest == nil {
 		return errs.New(errs.CodeCPError, "A destination path is required")
 	}
 	return nil
@@ -65,7 +87,20 @@ func (i *CPInput) Resolve(
 		sources[i] = system.ExpandTilde(src)
 	}
 	dstVM, dstPath := infra.ParseVMPath(i.Dest)
-	srcVM, srcRemotePath := infra.ParseVMPath(sources[0])
+	var source string
+	if len(sources) != 0 {
+		source = sources[0]
+	}
+	srcVM, srcRemotePath := infra.ParseVMPath(source)
+	var srcID, dstID ExactResourceID
+	if i.ExactSource != nil {
+		srcID, srcRemotePath = i.ExactSource.VMID, i.ExactSource.Path
+	}
+	if i.ExactDest != nil {
+		dstID, dstPath = i.ExactDest.VMID, i.ExactDest.Path
+	}
+	remoteSrc := srcVM != "" || srcID != ""
+	remoteDst := dstVM != "" || dstID != ""
 	var (
 		srcInfo, dstInfo *ResolvedCPInfo
 		localPaths       []string
@@ -75,34 +110,34 @@ func (i *CPInput) Resolve(
 	// Determine direction.
 	multiSource := len(sources) > 1
 	switch {
-	case multiSource && dstVM == "":
+	case multiSource && !remoteDst:
 		return nil, errs.New(errs.CodeCPMultiSourceNoVMDest,
 			"Multiple sources require a VM destination (use vm_name:/path format)")
-	case multiSource || (srcVM == "" && dstVM != ""):
+	case multiSource || (!remoteSrc && remoteDst):
 		direction = infra.DirectionHostToVM
 		if multiSource {
 			localPaths = sources
 		} else {
 			localPaths = []string{sources[0]}
 		}
-		dstInfo, err = resolveVMSide(ctx, dstVM, dstPath, vmRepo, vsockRepo)
+		dstInfo, err = resolveVMSide(ctx, dstVM, dstID, dstPath, vmRepo, vsockRepo)
 		if err != nil {
 			return nil, err
 		}
-	case srcVM != "" && dstVM == "":
+	case remoteSrc && !remoteDst:
 		direction = infra.DirectionVMToHost
 		localPaths = []string{dstPath}
-		srcInfo, err = resolveVMSide(ctx, srcVM, srcRemotePath, vmRepo, vsockRepo)
+		srcInfo, err = resolveVMSide(ctx, srcVM, srcID, srcRemotePath, vmRepo, vsockRepo)
 		if err != nil {
 			return nil, err
 		}
-	case srcVM != "" && dstVM != "":
+	case remoteSrc && remoteDst:
 		direction = infra.DirectionVMToVM
-		srcInfo, err = resolveVMSide(ctx, srcVM, srcRemotePath, vmRepo, vsockRepo)
+		srcInfo, err = resolveVMSide(ctx, srcVM, srcID, srcRemotePath, vmRepo, vsockRepo)
 		if err != nil {
 			return nil, err
 		}
-		dstInfo, err = resolveVMSide(ctx, dstVM, dstPath, vmRepo, vsockRepo)
+		dstInfo, err = resolveVMSide(ctx, dstVM, dstID, dstPath, vmRepo, vsockRepo)
 		if err != nil {
 			return nil, err
 		}
@@ -123,13 +158,21 @@ func (i *CPInput) Resolve(
 // resolveVMSide resolves a VM-side path to vsock connection config.
 func resolveVMSide(
 	ctx context.Context,
-	vmIdent, remotePath string,
+	vmIdent string,
+	exactID ExactResourceID,
+	remotePath string,
 	vmRepo vm.Repository,
 	vsockRepo vsock.Repository,
 ) (*ResolvedCPInfo, error) {
-	vmEntity, err := resolveVM(ctx, vmIdent, vmRepo)
+	vmEntity, err := resolveVMTarget(ctx, vmRepo, vmIdent, exactID)
+	if exactID != "" {
+		vmIdent = string(exactID)
+	}
 	if err != nil {
-		return nil, err
+		return nil, errs.WrapMsg(errs.CodeCPVMNotFound, fmt.Sprintf("could not resolve VM %q", vmIdent), err)
+	}
+	if vmEntity == nil {
+		return nil, errs.NotFound(errs.CodeCPVMNotFound, fmt.Sprintf("VM %q not found", vmIdent))
 	}
 	vsockCfg, err := vsockRepo.GetByVMID(ctx, vmEntity.ID)
 	if err != nil {
@@ -146,20 +189,4 @@ func resolveVMSide(
 		RemotePath: remotePath,
 		Vsock:      vsockCfg,
 	}, nil
-}
-
-// resolveVM resolves a VM by name, IP, MAC, or ID prefix.
-func resolveVM(ctx context.Context, identifier string, vmRepo vm.Repository) (*model.VMItem, error) {
-	vmResolver := vm.NewResolver(vmRepo)
-	vmEntity, err := vmResolver.Resolve(ctx, identifier)
-	if err != nil {
-		return nil, errs.NotFound(
-			errs.CodeCPVMNotFound,
-			fmt.Sprintf("Could not resolve VM '%s': %s", identifier, err.Error()),
-		)
-	}
-	if vmEntity == nil {
-		return nil, errs.NotFound(errs.CodeCPVMNotFound, fmt.Sprintf("VM '%s' not found", identifier))
-	}
-	return vmEntity, nil
 }

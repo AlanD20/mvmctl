@@ -2,7 +2,6 @@
 package cli
 
 import (
-	"fmt"
 	"os"
 
 	"mvmctl/internal/service/console"
@@ -47,6 +46,7 @@ func newNoCloudNetServeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Serve nocloudnet HTTP metadata",
+		Args:  cobra.NoArgs,
 		Long:  "Starts the nocloudnet HTTP metadata server for cloud-init. Runs in the foreground by default; pass --daemon to run as a background daemon process.",
 	}
 
@@ -76,9 +76,6 @@ func newNoCloudNetServeCmd() *cobra.Command {
 			NotifyReady:  notifyReady,
 			LogFile:      logFile,
 			KillAfter:    killAfter,
-		}
-		if cloudInitDir == "" && baseDir == "" {
-			return fmt.Errorf("either --cloud-init-dir or --base-dir is required")
 		}
 		if daemon {
 			_, err := nocloudnet.Spawn(c.Context(), cfg)

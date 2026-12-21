@@ -265,23 +265,17 @@ func TestBuildOfficialKernelUsesReceiverStagingLeaf(t *testing.T) {
 				DefaultConfigs: map[string]string{},
 			}
 			service := NewService(&managedOutputRepository{}, managedDir)
-			configHash := service.computeConfigHash(spec, spec.Version, nil, nil)
-			cacheKey := fmt.Sprintf("%s-%s", spec.Version, configHash)
-			for cacheDir, payload := range map[string]string{
-				filepath.Dir(buildDir): "spec-kernel",
-				scratchDir:             "scratch-kernel",
-			} {
-				require.NoError(t, os.MkdirAll(cacheDir, 0755))
-				require.NoError(t, os.WriteFile(
+			cfg := BuildConfig{Spec: spec, Version: spec.Version, Arch: "x86_64"}
+			cacheKey, err := cfg.cacheKey(nil)
+			require.NoError(t, err)
+			for base, payload := range map[string]string{buildDir: "spec-kernel", scratchDir: "scratch-kernel"} {
+				cacheDir := filepath.Join(base, fmt.Sprintf("kernel-build-%d", os.Geteuid()))
+				require.NoError(t, os.MkdirAll(cacheDir, 0700))
+				artifact := filepath.Join(root, payload)
+				require.NoError(t, os.WriteFile(artifact, []byte(payload), 0600))
+				require.NoError(t, publishKernelBuildCache(t.Context(), artifact,
 					filepath.Join(cacheDir, fmt.Sprintf(KernelCacheMarker, cacheKey)),
-					[]byte(cacheKey),
-					0644,
-				))
-				require.NoError(t, os.WriteFile(
-					filepath.Join(cacheDir, fmt.Sprintf(KernelCachePath, cacheKey)),
-					[]byte(payload),
-					0755,
-				))
+					filepath.Join(cacheDir, fmt.Sprintf(KernelCachePath, cacheKey)), cacheKey))
 			}
 
 			result, err := service.BuildOfficialKernel(
@@ -341,6 +335,7 @@ func (repo *managedOutputRepository) Delete(_ context.Context, id string) error 
 
 type managedOutputKernelStorage struct {
 	importErr      error
+	observed       jailer.ProtectedKernelImportResult
 	removeErr      error
 	removeRequests []jailer.ProtectedKernelRemoveRequest
 }
@@ -350,9 +345,16 @@ func (storage *managedOutputKernelStorage) Import(
 	request jailer.ProtectedKernelImportRequest,
 ) (jailer.ProtectedKernelImportResult, error) {
 	return jailer.ProtectedKernelImportResult{
-		KernelID: request.KernelID,
-		Imported: storage.importErr == nil,
+		KernelID:   request.KernelID,
+		Generation: 1,
+		Imported:   storage.importErr == nil,
 	}, storage.importErr
+}
+
+func (storage *managedOutputKernelStorage) Observe(
+	_ context.Context, request jailer.ProtectedKernelImportRequest,
+) (jailer.ProtectedKernelImportResult, error) {
+	return storage.observed, storage.observed.Validate(request.KernelID)
 }
 
 func (storage *managedOutputKernelStorage) Remove(
@@ -361,8 +363,9 @@ func (storage *managedOutputKernelStorage) Remove(
 ) (jailer.ProtectedKernelRemoveResult, error) {
 	storage.removeRequests = append(storage.removeRequests, request)
 	return jailer.ProtectedKernelRemoveResult{
-		KernelID: request.KernelID,
-		Removed:  storage.removeErr == nil,
+		KernelID:   request.KernelID,
+		Generation: request.Generation,
+		Removed:    storage.removeErr == nil,
 	}, storage.removeErr
 }
 

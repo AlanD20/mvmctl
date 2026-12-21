@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"strconv"
 	"sync"
 
 	"mvmctl/internal/core/vm"
@@ -11,12 +12,18 @@ import (
 
 // In-memory VM repository for testing.
 type VMRepo struct {
-	mu  sync.RWMutex
-	vms map[string]*model.VMItem
+	mu              sync.RWMutex
+	vms             map[string]*model.VMItem
+	runtimeRevision uint64
 }
 
 func NewVMRepo() *VMRepo {
 	return &VMRepo{vms: make(map[string]*model.VMItem)}
+}
+
+func (r *VMRepo) advanceRuntimeRevision(v *model.VMItem) {
+	r.runtimeRevision++
+	v.RuntimeRevision = strconv.FormatUint(r.runtimeRevision, 10)
 }
 
 func (r *VMRepo) Get(_ context.Context, id string) (*model.VMItem, error) {
@@ -330,11 +337,16 @@ func (r *VMRepo) ListExcludingStatuses(ctx context.Context, excluded ...string) 
 func (r *VMRepo) Upsert(_ context.Context, v *model.VMItem) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.advanceRuntimeRevision(v)
 	r.vms[v.ID] = v
 	return nil
 }
 
 func (r *VMRepo) Create(ctx context.Context, v *model.VMItem) error {
+	return r.CreateLaunched(ctx, v, func(context.Context) error { return nil })
+}
+
+func (r *VMRepo) CreateLaunched(ctx context.Context, v *model.VMItem, verify func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -345,11 +357,22 @@ func (r *VMRepo) Create(ctx context.Context, v *model.VMItem) error {
 			return errs.AlreadyExists(errs.CodeVMAlreadyExists, v.Name)
 		}
 	}
+	if err := verify(ctx); err != nil {
+		return err
+	}
+	r.advanceRuntimeRevision(v)
 	r.vms[v.ID] = v
 	return nil
 }
 
-func (r *VMRepo) RecordLaunch(ctx context.Context, v *model.VMItem) error {
+func (r *VMRepo) CreateLaunchedWithVolumes(
+	context.Context, string, []string, func(context.Context, []*model.VolumeItem) (*model.VMItem, error),
+	func(context.Context) error,
+) error {
+	return errs.New(errs.CodeDatabaseError, "VM-only test repository cannot configure volume bindings")
+}
+
+func (r *VMRepo) RecordLaunch(ctx context.Context, v *model.VMItem, verify func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -359,12 +382,18 @@ func (r *VMRepo) RecordLaunch(ctx context.Context, v *model.VMItem) error {
 	if current == nil {
 		return errs.NotFound(errs.CodeVMNotFound, v.ID)
 	}
+	if err := verify(ctx); err != nil {
+		return err
+	}
 	current.PID, current.ProcessStartTime, current.Status = v.PID, v.ProcessStartTime, v.Status
 	current.TapDevice, current.RelaySocketPath = v.TapDevice, v.RelaySocketPath
+	r.advanceRuntimeRevision(current)
 	return nil
 }
 
-func (r *VMRepo) RecordSnapshotRestore(ctx context.Context, v *model.VMItem, clones []model.VolumeItem) error {
+func (r *VMRepo) RecordSnapshotRestore(
+	ctx context.Context, v *model.VMItem, clones []model.VolumeItem, verify func(context.Context) error,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -376,6 +405,10 @@ func (r *VMRepo) RecordSnapshotRestore(ctx context.Context, v *model.VMItem, clo
 	if r.vms[v.ID] == nil {
 		return errs.NotFound(errs.CodeVMNotFound, v.ID)
 	}
+	if err := verify(ctx); err != nil {
+		return err
+	}
+	r.advanceRuntimeRevision(v)
 	r.vms[v.ID] = v
 	return nil
 }
@@ -385,29 +418,39 @@ func (r *VMRepo) UpdateStatus(_ context.Context, id string, status model.VMStatu
 	defer r.mu.Unlock()
 	if v, ok := r.vms[id]; ok {
 		v.Status = status
+		r.advanceRuntimeRevision(v)
 	}
 	return nil
 }
 
-func (r *VMRepo) UpdateRuntimeStatuses(ctx context.Context, updates []model.VMRuntimeStatusUpdate) error {
-	if len(updates) == 0 {
-		return nil
-	}
+func (r *VMRepo) ReconcileRuntimeStatuses(
+	ctx context.Context,
+	updates []model.VMRuntimeStatusUpdate,
+	persist bool,
+) error {
 	if err := ctx.Err(); err != nil {
 		return errs.WrapMsg(errs.CodeDatabaseError, "begin VM runtime status projection", err)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, update := range updates {
-		if _, ok := r.vms[update.VMID]; !ok {
-			return errs.New(errs.CodeDatabaseError, "VM disappeared during runtime status projection")
+		if current := r.vms[update.VMID]; current == nil || current.RuntimeRevision != update.Revision {
+			return errs.New(errs.CodeVMStateInvalid,
+				"VM runtime changed while observing it. Retry the operation",
+				errs.WithClass(errs.ClassRetryable), errs.WithEntity(update.VMID))
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return errs.WrapMsg(errs.CodeDatabaseError, "project VM runtime status", err)
 	}
-	for _, update := range updates {
-		r.vms[update.VMID].Status = update.Status
+	if persist {
+		for _, update := range updates {
+			if update.Status != update.PreviousStatus {
+				v := r.vms[update.VMID]
+				v.Status = update.Status
+				r.advanceRuntimeRevision(v)
+			}
+		}
 	}
 	return nil
 }
@@ -419,6 +462,7 @@ func (r *VMRepo) UpdatePID(_ context.Context, id string, pid *int) error {
 		if pid != nil {
 			v.PID = *pid
 		}
+		r.advanceRuntimeRevision(v)
 	}
 	return nil
 }
@@ -431,6 +475,7 @@ func (r *VMRepo) UpdateProcessInfo(_ context.Context, id string, pid *int, proce
 			v.PID = *pid
 		}
 		v.ProcessStartTime = processStartTime
+		r.advanceRuntimeRevision(v)
 	}
 	return nil
 }

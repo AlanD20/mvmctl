@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/instancerecord"
 	"mvmctl/internal/lib/model"
 	"mvmctl/pkg/errs"
 )
@@ -76,6 +77,115 @@ func TestInstanceRecordCodecRoundTripsEverySchemaSevenShape(t *testing.T) {
 			assert.NotContains(t, string(raw), "password")
 			assert.NotContains(t, string(raw), "token")
 			assert.NotContains(t, string(raw), "cgroup")
+		})
+	}
+}
+
+// A prior-boot proof reads the original launch binding after Jailer durably enters cleaning.
+func TestInstanceWriterAdmitsPriorBootCleaning(t *testing.T) {
+	t.Parallel()
+
+	for name, previous := range map[string]instanceRecord{
+		"launching":                 testLaunchingInstanceRecord(),
+		"active_pending_retirement": testActiveInstanceRecord(true),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cleaning, err := beginInstanceCleanup(testInstanceCaller(), previous)
+			require.NoError(t, err)
+			if previous.lifecycle == instanceLifecycleActive {
+				cleaning.retirement = instanceRetirementPending
+			} else {
+				cleaning.networkPlacement = model.VMNetworkPlacementNetworkless
+				cleaning.launch.networkPlacement = model.VMNetworkPlacementNetworkless
+			}
+			raw, err := encodeInstanceRecord(cleaning)
+			require.NoError(t, err)
+
+			got, err := instancerecord.DecodeCleaning(raw, testAuthorityUID, previous.vmID)
+			require.NoError(t, err)
+			assert.Equal(t, previous.launch.hostBootID, got.Launch.HostBootID)
+			assert.Equal(t, previous.launchGeneration, got.LaunchGeneration)
+			assert.Equal(t, previous.launchGeneration, got.CleanupGeneration)
+			assert.Equal(t, previous.active != nil, got.Active != nil)
+			assert.Equal(t, cleaning.retirement, got.Retirement)
+		})
+	}
+}
+
+func TestInstanceTopologyCheckpointSurvivesRebootAndFailedRelaunch(t *testing.T) {
+	t.Parallel()
+	// Launch 2 stops before replacing the exact topology from launch 1.
+	// The third attempt may preserve that same journal but cannot adopt another one.
+	original := instancerecord.TopologyCheckpoint{Generation: 1, Digest: testReleaseHash}
+	launching := testLaunchingInstanceRecord()
+	launching.launchGeneration = 2
+	launching.cleanupGeneration = 1
+	launching.topologyCheckpoint = &original
+	cleaning, err := beginInstanceCleanup(testInstanceCaller(), launching)
+	require.NoError(t, err)
+	raw, err := encodeInstanceRecord(cleaning)
+	require.NoError(t, err)
+
+	persisted, err := instancerecord.DecodeCleaning(raw, launching.ownerUID, launching.vmID)
+	require.NoError(t, err)
+	require.NotNil(t, persisted.TopologyCheckpoint)
+	assert.Equal(t, original, *persisted.TopologyCheckpoint)
+	recovered, err := decodeInstanceRecord(raw)
+	require.NoError(t, err)
+	require.True(t, recovered.hasUntouchedTopology(original))
+	cleaned, err := completeInstanceCleanup(recovered)
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		observed instancerecord.TopologyCheckpoint
+		accepted bool
+	}{
+		"exact predecessor":      {observed: original, accepted: true},
+		"missing":                {},
+		"changed predecessor":    {observed: instancerecord.TopologyCheckpoint{Generation: 1, Digest: testJailerHash}},
+		"incomplete predecessor": {observed: instancerecord.TopologyCheckpoint{Generation: 1}},
+		"unexpected current":     {observed: instancerecord.TopologyCheckpoint{Generation: 2, Digest: testReleaseHash}},
+		"unexpected newer":       {observed: instancerecord.TopologyCheckpoint{Generation: 3, Digest: testReleaseHash}},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := admitLaunchTopologyCheckpoint(cleaned.vmID, &cleaned, tc.observed)
+			if tc.accepted {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestJailTreeCreationReceiptSurvivesPriorBootAdmission(t *testing.T) {
+	t.Parallel()
+	for name, directory := range map[string]*instancerecord.ObjectIdentity{
+		"reserved":            nil,
+		"descriptor admitted": {Device: 17, Inode: 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			launch := testLaunchingInstanceRecord()
+			want := instancerecord.JailTree{
+				Token: testReleaseHash, Parent: instancerecord.ObjectIdentity{Device: 17, Inode: 19},
+				Directory: directory,
+			}
+			launch.launch.jailTree = &want
+			cleaning, err := beginInstanceCleanup(testInstanceCaller(), launch)
+			require.NoError(t, err)
+			raw, err := encodeInstanceRecord(cleaning)
+			require.NoError(t, err)
+
+			priorBoot, err := instancerecord.DecodeCleaning(raw, launch.ownerUID, launch.vmID)
+			require.NoError(t, err)
+			require.Equal(t, launch.launchGeneration, priorBoot.LaunchGeneration)
+			require.NotNil(t, priorBoot.Launch.JailTree)
+			assert.Equal(t, want, *priorBoot.Launch.JailTree)
+			reopened, err := decodeInstanceRecord(raw)
+			require.NoError(t, err)
+			require.NotNil(t, reopened.launch.jailTree)
+			assert.Equal(t, want, *reopened.launch.jailTree)
 		})
 	}
 }

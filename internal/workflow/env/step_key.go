@@ -67,7 +67,6 @@ func (s *KeyStep) Apply(
 				s.Name(),
 			)
 		}
-		lookup = prior.KeyID
 	} else if selected := s.inputSpec.GetString("existing"); selected != "" {
 		lookup = selected
 	}
@@ -75,7 +74,11 @@ func (s *KeyStep) Apply(
 	wasCreated := saved.Meta.WasCreated
 
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "checking if exists"})
-	existing, err := s.op.KeyGet(ctx, inputs.KeyInput{Identifiers: []string{lookup}})
+	selection := inputs.KeyInput{Identifiers: []string{lookup}}
+	if prior != nil {
+		selection = inputs.KeyInput{ExactID: inputs.ExactResourceID(prior.KeyID)}
+	}
+	existing, err := s.op.KeyGet(ctx, selection)
 	if err != nil && !errs.IsNotFound(err) {
 		return errs.WrapMsg(
 			errs.CodeDatabaseError,
@@ -114,6 +117,9 @@ func (s *KeyStep) Apply(
 		return err
 	}
 
+	if key == nil || key.ID == "" {
+		return errs.New(errs.CodeInternal, "key creation returned no identity")
+	}
 	s.saved = &KeyState{
 		KeyID: key.ID,
 	}
@@ -157,7 +163,7 @@ func (s *KeyStep) Destroy(
 		return nil
 	}
 
-	item, err := s.op.KeyGet(ctx, inputs.KeyInput{Identifiers: []string{s.saved.KeyID}})
+	item, err := s.op.KeyGet(ctx, inputs.KeyInput{ExactID: inputs.ExactResourceID(s.saved.KeyID)})
 	if err != nil {
 		if errs.IsNotFound(err) {
 			return write(ctx, s.StateData())
@@ -165,14 +171,17 @@ func (s *KeyStep) Destroy(
 		return err
 	}
 	if item == nil {
-		return write(ctx, s.StateData())
+		return errs.New(errs.CodeInternal, "exact key lookup returned no result")
 	}
 	if item.ID != s.saved.KeyID {
 		return fmt.Errorf("%s: saved key identity does not match resolved resource", s.Name())
 	}
 	result := s.op.KeyRemove(ctx, inputs.KeyInput{
-		Identifiers: []string{s.saved.KeyID},
+		ExactID: inputs.ExactResourceID(s.saved.KeyID),
 	}, false)
+	if result == nil || len(result.Items) != 1 {
+		return errs.New(errs.CodeInternal, "exact key removal returned no result")
+	}
 	for _, r := range result.Errors() {
 		return r.ToError()
 	}

@@ -25,7 +25,7 @@ func (lease *launchLease) preparePrivateRuntimeDirectory(ctx context.Context) er
 }
 
 // openPrivateVMRuntime admits only the fixed root-controlled hierarchy. Existing-only
-// recovery never creates or repairs an entry; root-controlled absence is explicit.
+// recovery discards only an unpublished preparation and admits an exact final directory.
 func openPrivateVMRuntime(
 	ctx context.Context,
 	record instanceRecord,
@@ -88,52 +88,19 @@ func openPrivateVMRuntime(
 		retained = append(retained, fd)
 		parent = fd
 	}
-	if create {
-		if err := deps.mkdirAt(ctx, parent, record.vmID, 0700); err != nil {
-			return nil, instanceAtomicError("create exclusive private VM runtime", err)
-		}
-	}
-	fd, err := deps.openAt2(
-		ctx,
-		parent,
-		record.vmID,
-		&unix.OpenHow{Flags: uint64(managedVMRuntimeDirectoryFlags), Resolve: uint64(managedVMRuntimeResolveManaged)},
-	)
-	if err != nil {
-		if !create && errors.Is(err, unix.ENOENT) {
-			return nil, nil
-		}
-		return nil, instanceAtomicError("pin private VM runtime", err)
-	}
-	retained = append(retained, fd)
-	identity, err := inspectManagedVMRuntimeIdentity(ctx, deps, fd, "private VM runtime")
-	if err != nil {
-		return nil, err
-	}
 	execution := record.launch.executionIdentity
-	state := &managedVMRuntimeLeaseState{
-		deps:           deps,
-		caller:         instanceCaller{uid: execution.uid, gid: execution.gid},
-		vmID:           record.vmID,
-		uidDirectoryFD: parent,
-		vmDirectoryFD:  fd,
-		identity:       identity,
-		retained:       retained,
-		leafCreated:    true,
-		private:        true,
-	}
-	lease := &managedVMRuntimeLease{state: state}
-	retained = nil
+	caller := instanceCaller{uid: execution.uid, gid: execution.gid}
+	var lease *managedVMRuntimeLease
 	if create {
-		if err := prepareManagedVMRuntimeDirectory(ctx, state); err != nil {
-			return lease, err
-		}
+		lease, err = publishManagedVMRuntimeLeaf(ctx, deps, policy, caller, record.vmID, retained)
 	} else {
-		if _, err := inspectManagedVMRuntimeDirectory(ctx, deps, fd, "private VM runtime", execution.uid, execution.gid, 0700, true); err != nil {
-			return lease, err
-		}
+		lease, err = reopenManagedVMRuntimeLeaf(ctx, deps, policy, caller, record.vmID, retained)
 	}
-	return lease, nil
+	if lease != nil {
+		lease.state.private = true
+		retained = nil
+	}
+	return lease, err
 }
 
 func openPrivateVMRuntimeParent(

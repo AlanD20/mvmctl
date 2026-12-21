@@ -134,6 +134,7 @@ func newExecPolicyRemoveCmd(policyAPI api.PolicyAPI) *cobra.Command {
 			if err := policyAPI.ExecPolicyRemove(
 				cmd.Context(), inputs.VMToVMExecPolicyInput{Identifiers: args},
 			); err != nil {
+				common.RecordMutationError(err)
 				return err
 			}
 			if common.StructuredOutput() {
@@ -444,19 +445,68 @@ func trafficPolicyPorts(start, end int) string {
 	return fmt.Sprintf("%d-%d", start, end)
 }
 
+type trafficPolicyFamily uint8
+
+const (
+	networkToVMTraffic trafficPolicyFamily = iota + 1
+	vmToVMTraffic
+	networkToHostTraffic
+	vmToHostTraffic
+	networkToFloatingIPTraffic
+	vmToFloatingIPTraffic
+)
+
+func selectedTrafficPolicyFamily(cmd *cobra.Command) (trafficPolicyFamily, error) {
+	networkSource, _ := cmd.Flags().GetBool("from-network")
+	vmSource, _ := cmd.Flags().GetBool("from-vm")
+	toHost, _ := cmd.Flags().GetBool("to-host")
+	toFloatingIP, _ := cmd.Flags().GetBool("to-floating-ip")
+	if networkSource == vmSource {
+		return 0, errs.New(errs.CodeValidationFailed, "exactly one of --from-network or --from-vm is required")
+	}
+	if err := cmd.ValidateFlagGroups(); err != nil {
+		return 0, err
+	}
+	switch {
+	case toFloatingIP && networkSource:
+		return networkToFloatingIPTraffic, nil
+	case toFloatingIP:
+		return vmToFloatingIPTraffic, nil
+	case toHost && networkSource:
+		return networkToHostTraffic, nil
+	case toHost:
+		return vmToHostTraffic, nil
+	case networkSource:
+		return networkToVMTraffic, nil
+	default:
+		return vmToVMTraffic, nil
+	}
+}
+
+func addTrafficPolicyFamilyFlags(cmd *cobra.Command) {
+	cmd.Flags().Bool("from-network", false, "Select the network-source policy family")
+	cmd.Flags().Bool("from-vm", false, "Select the VM-source policy family")
+	cmd.Flags().Bool("to-host", false, "Select grants to the managed host gateway")
+	cmd.Flags().Bool("to-floating-ip", false, "Select floating-IP destination grants")
+	cmd.MarkFlagsMutuallyExclusive("to-host", "to-floating-ip")
+}
+
 func newTrafficPolicyInspectCmd(policyAPI api.PolicyAPI) *cobra.Command {
-	var networkSource, vmSource, toHost, toFloatingIP bool
 	cmd := &cobra.Command{
 		Use: "inspect [policy]", Short: "Inspect desired traffic allow intent.", Args: cobra.ExactArgs(1),
-		ValidArgsFunction: completePolicyIDs,
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, prefix string) ([]string, cobra.ShellCompDirective) {
+			if len(args) > 0 {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			return completeTrafficPolicyIDs(cmd, policyAPI, prefix)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if networkSource == vmSource {
-				return errs.New(errs.CodeValidationFailed, "exactly one of --from-network or --from-vm is required")
+			family, err := selectedTrafficPolicyFamily(cmd)
+			if err != nil {
+				return err
 			}
-			if toHost && toFloatingIP {
-				return errs.New(errs.CodeValidationFailed, "--to-host and --to-floating-ip are mutually exclusive")
-			}
-			if toFloatingIP && networkSource {
+			switch family {
+			case networkToFloatingIPTraffic:
 				policy, err := policyAPI.NetworkToFloatingIPTrafficPolicyInspect(
 					cmd.Context(),
 					inputs.NetworkToFloatingIPTrafficPolicyInput{
@@ -470,8 +520,7 @@ func newTrafficPolicyInspectCmd(policyAPI api.PolicyAPI) *cobra.Command {
 				}
 				common.Cli.PrintDictTree(common.Cli.ToMap(policy), "Network-to-floating-IP traffic allow intent")
 				return nil
-			}
-			if toFloatingIP {
+			case vmToFloatingIPTraffic:
 				policy, err := policyAPI.VMToFloatingIPTrafficPolicyInspect(
 					cmd.Context(),
 					inputs.VMToFloatingIPTrafficPolicyInput{
@@ -485,8 +534,7 @@ func newTrafficPolicyInspectCmd(policyAPI api.PolicyAPI) *cobra.Command {
 				}
 				common.Cli.PrintDictTree(common.Cli.ToMap(policy), "VM-to-floating-IP traffic allow intent")
 				return nil
-			}
-			if toHost && networkSource {
+			case networkToHostTraffic:
 				policy, err := policyAPI.NetworkToHostTrafficPolicyInspect(cmd.Context(),
 					inputs.NetworkToHostTrafficPolicyInput{Identifiers: args})
 				if err != nil {
@@ -497,8 +545,7 @@ func newTrafficPolicyInspectCmd(policyAPI api.PolicyAPI) *cobra.Command {
 				}
 				common.Cli.PrintDictTree(common.Cli.ToMap(policy), "Network-to-host traffic allow intent")
 				return nil
-			}
-			if toHost {
+			case vmToHostTraffic:
 				policy, err := policyAPI.VMToHostTrafficPolicyInspect(cmd.Context(),
 					inputs.VMToHostTrafficPolicyInput{Identifiers: args})
 				if err != nil {
@@ -509,8 +556,7 @@ func newTrafficPolicyInspectCmd(policyAPI api.PolicyAPI) *cobra.Command {
 				}
 				common.Cli.PrintDictTree(common.Cli.ToMap(policy), "VM-to-host traffic allow intent")
 				return nil
-			}
-			if networkSource {
+			case networkToVMTraffic:
 				policy, err := policyAPI.NetworkToVMTrafficPolicyInspect(
 					cmd.Context(),
 					inputs.NetworkToVMTrafficPolicyInput{Identifiers: args},
@@ -523,41 +569,38 @@ func newTrafficPolicyInspectCmd(policyAPI api.PolicyAPI) *cobra.Command {
 				}
 				common.Cli.PrintDictTree(common.Cli.ToMap(policy), "Network traffic allow intent")
 				return nil
-			}
-			policy, err := policyAPI.VMToVMTrafficPolicyInspect(
-				cmd.Context(),
-				inputs.VMToVMTrafficPolicyInput{Identifiers: args},
-			)
-			if err != nil {
-				return err
-			}
-			if common.RecordResult(policy) {
+			default:
+				policy, err := policyAPI.VMToVMTrafficPolicyInspect(
+					cmd.Context(),
+					inputs.VMToVMTrafficPolicyInput{Identifiers: args},
+				)
+				if err != nil {
+					return err
+				}
+				if common.RecordResult(policy) {
+					return nil
+				}
+				common.Cli.PrintDictTree(common.Cli.ToMap(policy), "VM traffic allow intent")
 				return nil
 			}
-			common.Cli.PrintDictTree(common.Cli.ToMap(policy), "VM traffic allow intent")
-			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&networkSource, "from-network", false, "Select the network-source policy family")
-	cmd.Flags().BoolVar(&vmSource, "from-vm", false, "Select the VM-source policy family")
-	cmd.Flags().BoolVar(&toHost, "to-host", false, "Select grants to the managed host gateway")
-	cmd.Flags().BoolVar(&toFloatingIP, "to-floating-ip", false, "Select floating-IP destination grants")
-	cmd.MarkFlagsMutuallyExclusive("to-host", "to-floating-ip")
+	addTrafficPolicyFamilyFlags(cmd)
 	return cmd
 }
 
 func newTrafficPolicyRemoveCmd(policyAPI api.PolicyAPI) *cobra.Command {
-	var networkSource, vmSource, force, toHost, toFloatingIP bool
+	var force bool
 	cmd := &cobra.Command{
 		Use: "rm [policies...]", Aliases: []string{"remove", "delete", "del"},
 		Short: "Remove desired traffic allow intent after authoritative revocation.", Args: cobra.MinimumNArgs(1),
-		ValidArgsFunction: completePolicyIDs,
+		ValidArgsFunction: func(cmd *cobra.Command, _ []string, prefix string) ([]string, cobra.ShellCompDirective) {
+			return completeTrafficPolicyIDs(cmd, policyAPI, prefix)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if networkSource == vmSource {
-				return errs.New(errs.CodeValidationFailed, "exactly one of --from-network or --from-vm is required")
-			}
-			if toHost && toFloatingIP {
-				return errs.New(errs.CodeValidationFailed, "--to-host and --to-floating-ip are mutually exclusive")
+			family, err := selectedTrafficPolicyFamily(cmd)
+			if err != nil {
+				return err
 			}
 			if !force {
 				confirmed, err := common.Cli.PromptConfirm(cmd.Context(),
@@ -570,26 +613,26 @@ func newTrafficPolicyRemoveCmd(policyAPI api.PolicyAPI) *cobra.Command {
 				}
 			}
 			var removeErr error
-			switch {
-			case toFloatingIP && networkSource:
+			switch family {
+			case networkToFloatingIPTraffic:
 				removeErr = policyAPI.NetworkToFloatingIPTrafficPolicyRemove(
 					cmd.Context(),
 					inputs.NetworkToFloatingIPTrafficPolicyInput{
 						Identifiers: args,
 					})
-			case toFloatingIP:
+			case vmToFloatingIPTraffic:
 				removeErr = policyAPI.VMToFloatingIPTrafficPolicyRemove(
 					cmd.Context(),
 					inputs.VMToFloatingIPTrafficPolicyInput{
 						Identifiers: args,
 					})
-			case toHost && networkSource:
+			case networkToHostTraffic:
 				removeErr = policyAPI.NetworkToHostTrafficPolicyRemove(cmd.Context(),
 					inputs.NetworkToHostTrafficPolicyInput{Identifiers: args})
-			case toHost:
+			case vmToHostTraffic:
 				removeErr = policyAPI.VMToHostTrafficPolicyRemove(cmd.Context(),
 					inputs.VMToHostTrafficPolicyInput{Identifiers: args})
-			case networkSource:
+			case networkToVMTraffic:
 				removeErr = policyAPI.NetworkToVMTrafficPolicyRemove(cmd.Context(),
 					inputs.NetworkToVMTrafficPolicyInput{Identifiers: args})
 			default:
@@ -597,6 +640,7 @@ func newTrafficPolicyRemoveCmd(policyAPI api.PolicyAPI) *cobra.Command {
 					inputs.VMToVMTrafficPolicyInput{Identifiers: args})
 			}
 			if removeErr != nil {
+				common.RecordMutationError(removeErr)
 				return removeErr
 			}
 			if common.StructuredOutput() {
@@ -606,11 +650,7 @@ func newTrafficPolicyRemoveCmd(policyAPI api.PolicyAPI) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&networkSource, "from-network", false, "Select the network-source policy family")
-	cmd.Flags().BoolVar(&vmSource, "from-vm", false, "Select the VM-source policy family")
+	addTrafficPolicyFamilyFlags(cmd)
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Skip confirmation")
-	cmd.Flags().BoolVar(&toHost, "to-host", false, "Select grants to the managed host gateway")
-	cmd.Flags().BoolVar(&toFloatingIP, "to-floating-ip", false, "Select floating-IP destination grants")
-	cmd.MarkFlagsMutuallyExclusive("to-host", "to-floating-ip")
 	return cmd
 }

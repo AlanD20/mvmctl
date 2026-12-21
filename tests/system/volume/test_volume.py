@@ -949,11 +949,11 @@ class TestVolumeLifecycle:
             assert available["attachment"]["vm_id"] is None
             assert available["disk_info"]["protected"] is False
             backing_path = volume["path"]
-            backing_size = _guest_run(
-                runner_vm,
-                f"sudo -n stat -c %s {shlex.quote(backing_path)}",
-            )
-            assert int(backing_size.stdout.strip()) == 16 * 1024 * 1024
+            assert backing_path
+            raw_source = Path(backing_path).lstat()
+            assert stat.S_ISREG(raw_source.st_mode)
+            assert raw_source.st_uid == os.geteuid()
+            assert raw_source.st_size == 16 * 1024 * 1024
 
             # Network placement is incidental to this volume lifecycle.
             created = _json_success_data(
@@ -982,8 +982,17 @@ class TestVolumeLifecycle:
             assert attached["volume"]["path"] == backing_path
             assert attached["volume"]["status"] == "attached"
             assert attached["attachment"]["vm_id"] == vm_id
+            assert attached["disk_info"]["protected"] is False
             _run_mvm(runner_vm, "vm", "start", vm_name)
-            partitions = _run_mvm(
+            active = _json_success_data(
+                _run_mvm(runner_vm, "volume", "inspect", vol_name, "--json").stdout,
+                dict,
+            )
+            assert active["volume"]["id"] == volume["id"]
+            assert active["volume"]["path"] == ""
+            assert active["disk_info"]["protected"] is True
+            assert active["disk_info"]["logical_bytes"] == raw_source.st_size
+            sectors = _run_mvm(
                 runner_vm,
                 "exec",
                 vm_name,
@@ -991,10 +1000,10 @@ class TestVolumeLifecycle:
                 "30",
                 "--",
                 "cat",
-                "/proc/partitions",
+                "/sys/class/block/vdb/size",
                 timeout=30,
             )
-            assert "vdb" in partitions.stdout
+            assert int(sectors.stdout.strip()) * 512 == raw_source.st_size
             _run_mvm(runner_vm, "vm", "stop", vm_name)
             _run_mvm(runner_vm, "volume", "detach", vm_name, vol_name)
 
@@ -1639,7 +1648,10 @@ class TestVolumeRunningVMDependency:
                 check=False,
             )
             assert result.returncode != 0
-            assert "stop the vm" in (result.stdout + result.stderr).lower()
+            assert (
+                f"referencing VM '{vm_name}' must be stopped before removing the volume"
+                in result.stdout + result.stderr
+            )
 
             volumes_while_running = _json_success_data(
                 _run_mvm(runner_vm, "volume", "ls", "--json").stdout,
@@ -1687,7 +1699,7 @@ class TestVolumeRunningVMDependency:
     ) -> None:
         # Rationale: Growth must not mutate active guest backing, but a stopped
         # VM may retain the attachment; detach is not required.
-        """Growth refuses a running VM and succeeds while attached after stop."""
+        """Growth refuses a running VM and exposes the new size after relaunch."""
         vm_name = unique_vm_name
         key_name = unique_key_name
         vol_name = f"sys-dep-vol-{unique_key_name}"
@@ -1741,7 +1753,10 @@ class TestVolumeRunningVMDependency:
                 check=False,
             )
             assert result.returncode != 0
-            assert "stop the vm" in (result.stdout + result.stderr).lower()
+            assert (
+                f"stop referencing VM '{vm_name}' before growing volume '{vol_name}'"
+                in result.stdout + result.stderr
+            )
 
             vol_list_while_running = _json_success_data(
                 _run_mvm(runner_vm, "volume", "ls", "--json").stdout,
@@ -1771,6 +1786,20 @@ class TestVolumeRunningVMDependency:
             )
             assert vm_after["vm"]["status"] == "stopped"
             assert any(volume["name"] == vol_name for volume in vm_after["volumes"])
+
+            _run_mvm(runner_vm, "vm", "start", vm_name)
+            sectors = _run_mvm(
+                runner_vm,
+                "exec",
+                vm_name,
+                "--timeout",
+                "30",
+                "--",
+                "cat",
+                "/sys/class/block/vdb/size",
+                timeout=60,
+            )
+            assert int(sectors.stdout.strip()) * 512 == 32 * 1024 * 1024
         finally:
             _remove_owned(runner_vm, "vm", vm_name)
             _remove_owned(runner_vm, "volume", vol_name)

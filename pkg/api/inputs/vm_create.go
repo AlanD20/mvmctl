@@ -29,7 +29,13 @@ import (
 
 // VMCreateInput specifies v m create input.
 type VMCreateInput struct {
-	Labels model.VMLabels `json:"labels,omitempty" yaml:"labels,omitempty"`
+	ExactImageID     ExactResourceID         `json:"-" yaml:"-"`
+	ExactKernelID    ExactResourceID         `json:"-" yaml:"-"`
+	ExactBinaryID    ExactResourceID         `json:"-" yaml:"-"`
+	ExactNetworkID   ExactResourceID         `json:"-" yaml:"-"`
+	SSHKeySelections []VMDependencySelection `json:"-" yaml:"-"`
+	VolumeSelections []VMDependencySelection `json:"-" yaml:"-"`
+	Labels           model.VMLabels          `json:"labels,omitempty" yaml:"labels,omitempty"`
 	// Required fields (no defaults)
 	Name    string   `json:"name"               yaml:"name"`
 	SSHKeys []string `json:"ssh_keys,omitempty" yaml:"ssh_keys,omitempty"`
@@ -71,6 +77,12 @@ type VMCreateInput struct {
 	Writeback             *bool    `json:"writeback,omitempty"                yaml:"writeback,omitempty"`
 }
 
+// VMDependencySelection preserves the order of mixed literal and exact dependency lists.
+type VMDependencySelection struct {
+	Selector string
+	ExactID  ExactResourceID
+}
+
 // ResolvedVMCreateInput is the immutable output of VMCreateRequest.Resolve().
 type ResolvedVMCreateInput struct {
 	Labels              model.VMLabels
@@ -104,7 +116,7 @@ type ResolvedVMCreateInput struct {
 	SkipCleanup         bool
 	SkipDeblob          bool
 	NetworkNetmask      string
-	DiskSizeBytes       int64
+	DiskSizeBytes       int64 // Zero selects the materialized extent for default LoopMount XFS sizing.
 	DiskSizeMib         int
 	LSMFlags            string
 	// Firecracker
@@ -135,25 +147,27 @@ type ResolvedVMCreateInput struct {
 
 // VMCreateRequest resolves all DB-backed defaults and validates VM creation inputs.
 type VMCreateRequest struct {
-	input  VMCreateInput
-	vmID   string
-	vmDir  string
-	cfg    *config.Service
-	vmRepo vm.Repository
+	input       VMCreateInput
+	vmID        string
+	vmDir       string
+	provisioner model.ProvisionerType
+	cfg         *config.Service
+	vmRepo      vm.Repository
 	// Resolvers (created in constructor)
-	imageResolver   *image.Resolver
-	kernelResolver  *kernel.Resolver
-	networkResolver *network.Resolver
-	binaryResolver  *binary.Resolver
-	keyResolver     *key.Resolver
-	volumeRepo      volume.Repository
-	leaseRepo       network.LeaseRepository
+	imageRepo   image.Repository
+	kernelRepo  kernel.Repository
+	networkRepo network.Repository
+	binaryRepo  binary.Repository
+	keyRepo     key.Repository
+	volumeRepo  volume.Repository
+	leaseRepo   network.LeaseRepository
 }
 
 // NewVMCreateRequest creates a new VMCreateRequest with its own sub-resolvers.
 func NewVMCreateRequest(
 	vmID, vmDir string,
 	input VMCreateInput,
+	provisioner model.ProvisionerType,
 	cfg *config.Service,
 	vmRepo vm.Repository,
 	networkRepo network.Repository,
@@ -165,18 +179,19 @@ func NewVMCreateRequest(
 	leaseRepo network.LeaseRepository,
 ) *VMCreateRequest {
 	return &VMCreateRequest{
-		input:           input,
-		vmID:            vmID,
-		vmDir:           vmDir,
-		cfg:             cfg,
-		vmRepo:          vmRepo,
-		imageResolver:   image.NewResolver(imageRepo),
-		kernelResolver:  kernel.NewResolver(kernelRepo),
-		networkResolver: network.NewResolver(networkRepo),
-		binaryResolver:  binary.NewResolver(binaryRepo, system.RuntimeArch()),
-		keyResolver:     key.NewResolver(keyRepo),
-		volumeRepo:      volumeRepo,
-		leaseRepo:       leaseRepo,
+		input:       input,
+		vmID:        vmID,
+		vmDir:       vmDir,
+		provisioner: provisioner,
+		cfg:         cfg,
+		vmRepo:      vmRepo,
+		imageRepo:   imageRepo,
+		kernelRepo:  kernelRepo,
+		networkRepo: networkRepo,
+		binaryRepo:  binaryRepo,
+		keyRepo:     keyRepo,
+		volumeRepo:  volumeRepo,
+		leaseRepo:   leaseRepo,
 	}
 }
 
@@ -197,12 +212,19 @@ func (r *VMCreateRequest) CloneVMInput(
 
 // resolveImage resolves the image from a selector or gets the default.
 func (r *VMCreateRequest) resolveImage(ctx context.Context, input *VMCreateInput) (*model.ImageItem, error) {
+	if input.ExactImageID != "" {
+		item, err := readExact(ctx, input.ExactImageID, r.imageRepo.Get, errs.CodeVMImageNotFound)
+		if item != nil && (item.DeletedAt != nil) {
+			return nil, errs.NotFound(errs.CodeVMImageNotFound, string(input.ExactImageID))
+		}
+		return item, err
+	}
 	var img *model.ImageItem
 	var err error
 	if input.ImageID == nil {
-		img, err = r.imageResolver.GetDefault(ctx)
+		img, err = image.NewResolver(r.imageRepo).GetDefault(ctx)
 	} else {
-		img, err = r.imageResolver.Resolve(ctx, *input.ImageID)
+		img, err = image.NewResolver(r.imageRepo).Resolve(ctx, *input.ImageID)
 	}
 	if err != nil {
 		return nil, errs.NotFound(errs.CodeVMImageNotFound, err.Error())
@@ -219,12 +241,17 @@ func (r *VMCreateRequest) resolveImage(ctx context.Context, input *VMCreateInput
 
 // resolveKernel resolves the kernel from a selector or gets the default.
 func (r *VMCreateRequest) resolveKernel(ctx context.Context, input *VMCreateInput) (*model.KernelItem, error) {
+	if input.ExactKernelID != "" {
+		return readExact(ctx, input.ExactKernelID, func(ctx context.Context, id string) (*model.KernelItem, error) {
+			return r.kernelRepo.Get(ctx, id)
+		}, errs.CodeVMKernelNotFound)
+	}
 	var krnl *model.KernelItem
 	var err error
 	if input.KernelID == nil {
-		krnl, err = r.kernelResolver.GetDefault(ctx)
+		krnl, err = kernel.NewResolver(r.kernelRepo).GetDefault(ctx)
 	} else {
-		krnl, err = r.kernelResolver.Resolve(ctx, *input.KernelID)
+		krnl, err = kernel.NewResolver(r.kernelRepo).Resolve(ctx, *input.KernelID)
 	}
 	if err != nil {
 		return nil, errs.NotFound(errs.CodeVMKernelNotFound, err.Error())
@@ -242,12 +269,17 @@ func (r *VMCreateRequest) resolveKernel(ctx context.Context, input *VMCreateInpu
 
 // resolveNetwork resolves the network from a selector or gets the default.
 func (r *VMCreateRequest) resolveNetwork(ctx context.Context, input *VMCreateInput) (*model.NetworkItem, error) {
+	if input.ExactNetworkID != "" {
+		return readExact(ctx, input.ExactNetworkID, func(ctx context.Context, id string) (*model.NetworkItem, error) {
+			return r.networkRepo.Get(ctx, id)
+		}, errs.CodeVMNetworkNotFound)
+	}
 	var netw *model.NetworkItem
 	var err error
 	if input.NetworkID == nil {
-		netw, err = r.networkResolver.GetDefault(ctx)
+		netw, err = network.NewResolver(r.networkRepo).GetDefault(ctx)
 	} else {
-		netw, err = r.networkResolver.Resolve(ctx, *input.NetworkID)
+		netw, err = network.NewResolver(r.networkRepo).Resolve(ctx, *input.NetworkID)
 	}
 	if err != nil {
 		return nil, errs.NotFound(errs.CodeVMNetworkNotFound, err.Error())
@@ -264,15 +296,29 @@ func (r *VMCreateRequest) resolveNetwork(ctx context.Context, input *VMCreateInp
 
 // resolveBinary resolves the firecracker binary by ID or gets default.
 func (r *VMCreateRequest) resolveBinary(ctx context.Context, input *VMCreateInput) (*model.BinaryItem, error) {
+	if input.ExactBinaryID != "" {
+		item, err := readExact(
+			ctx,
+			input.ExactBinaryID,
+			func(ctx context.Context, id string) (*model.BinaryItem, error) {
+				return r.binaryRepo.Get(ctx, id)
+			},
+			errs.CodeVMBinaryNotFound,
+		)
+		if item != nil && (item.Architecture != system.RuntimeArch()) {
+			return nil, errs.NotFound(errs.CodeVMBinaryNotFound, string(input.ExactBinaryID))
+		}
+		return item, err
+	}
 	var fcBinary *model.BinaryItem
 	if input.BinaryID != nil && *input.BinaryID != "" {
-		res, err := r.binaryResolver.Resolve(ctx, *input.BinaryID)
+		res, err := binary.NewResolver(r.binaryRepo, system.RuntimeArch()).Resolve(ctx, *input.BinaryID)
 		if err != nil {
 			return nil, errs.NotFound(errs.CodeVMBinaryNotFound, err.Error())
 		}
 		fcBinary = res
 	} else {
-		defaultBin, err := r.binaryResolver.GetDefault(ctx, "firecracker")
+		defaultBin, err := binary.NewResolver(r.binaryRepo, system.RuntimeArch()).GetDefault(ctx, "firecracker")
 		if err != nil {
 			return nil, errs.New(errs.CodeDatabaseError, fmt.Sprintf("Failed to get default binary: %s", err.Error()))
 		}
@@ -289,14 +335,17 @@ func (r *VMCreateRequest) resolveBinary(ctx context.Context, input *VMCreateInpu
 
 // resolveSSHKeys resolves SSH key names to key items.
 func (r *VMCreateRequest) resolveSSHKeys(ctx context.Context, input *VMCreateInput) ([]*model.SSHKeyItem, error) {
+	if len(input.SSHKeySelections) != 0 {
+		return r.resolveSelectedSSHKeys(ctx, input.SSHKeySelections)
+	}
 	if len(input.SSHKeys) == 0 {
-		defaults, err := r.keyResolver.GetDefaults(ctx)
+		defaults, err := key.NewResolver(r.keyRepo).GetDefaults(ctx)
 		if err != nil {
 			return nil, errs.New(errs.CodeDatabaseError, fmt.Sprintf("Failed to get default SSH keys: %s", err.Error()))
 		}
 		return defaults, nil
 	}
-	result, err := r.keyResolver.ResolveMany(ctx, input.SSHKeys)
+	result, err := key.NewResolver(r.keyRepo).ResolveMany(ctx, input.SSHKeys)
 	if err != nil {
 		return nil, errs.NotFound(errs.CodeVMSSHKeyNotFound, err.Error())
 	}
@@ -306,8 +355,63 @@ func (r *VMCreateRequest) resolveSSHKeys(ctx context.Context, input *VMCreateInp
 	return result.Items, nil
 }
 
+// resolveSelectedSSHKeys preserves the partial-match behavior for literal keys.
+func (r *VMCreateRequest) resolveSelectedSSHKeys(
+	ctx context.Context, selections []VMDependencySelection,
+) ([]*model.SSHKeyItem, error) {
+	resolver := key.NewResolver(r.keyRepo)
+	keys := make([]*model.SSHKeyItem, 0, len(selections))
+	seen := make(map[string]bool, len(selections))
+	var missing error
+	for _, selection := range selections {
+		var item *model.SSHKeyItem
+		var err error
+		if selection.ExactID != "" {
+			item, err = readExact(ctx, selection.ExactID, r.keyRepo.Get, errs.CodeVMSSHKeyNotFound)
+		} else {
+			item, err = resolver.Resolve(ctx, selection.Selector)
+		}
+		if err != nil {
+			if selection.ExactID != "" || !errs.IsNotFound(err) {
+				return nil, errs.Wrap(errs.CodeVMSSHKeyNotFound, err)
+			}
+			if missing == nil {
+				missing = err
+			}
+			continue
+		}
+		if !seen[item.ID] {
+			seen[item.ID] = true
+			keys = append(keys, item)
+		}
+	}
+	if len(keys) == 0 && missing != nil {
+		return nil, errs.NotFound(errs.CodeVMSSHKeyNotFound, missing.Error())
+	}
+	return keys, nil
+}
+
 // resolveVolumes resolves volume names to VolumeItems.
 func (r *VMCreateRequest) resolveVolumes(ctx context.Context, input *VMCreateInput) ([]*model.VolumeItem, error) {
+	if len(input.VolumeSelections) != 0 {
+		volumes := make([]*model.VolumeItem, 0, len(input.VolumeSelections))
+		seen := make(map[string]bool, len(input.VolumeSelections))
+		for _, selection := range input.VolumeSelections {
+			volumeInput := VolumeInput{ExactID: selection.ExactID}
+			if selection.ExactID == "" {
+				volumeInput.Identifiers = []string{selection.Selector}
+			}
+			items, err := volumeInput.ResolveRaw(ctx, r.volumeRepo)
+			if err != nil {
+				return nil, err
+			}
+			if item := items[0]; !seen[item.ID] {
+				seen[item.ID] = true
+				volumes = append(volumes, item)
+			}
+		}
+		return volumes, nil
+	}
 	if len(input.Volumes) == 0 {
 		return nil, nil
 	}
@@ -316,12 +420,29 @@ func (r *VMCreateRequest) resolveVolumes(ctx context.Context, input *VMCreateInp
 }
 
 // resolveMemory resolves mem_size_mib from input or defaults to setting.
-// mem_size_mib resolution.
 func (r *VMCreateRequest) resolveMemory(ctx context.Context, input *VMCreateInput) (int, error) {
 	if input.MemSizeMib == "" {
 		return r.cfg.GetInt(ctx, "defaults.vm", "mem_size_mib")
 	}
 	return parseVMMemory(input.MemSizeMib)
+}
+
+func (r *VMCreateRequest) resolveExecVsockPort(ctx context.Context) (int, error) {
+	if r.input.VsockPort != nil && *r.input.VsockPort != 0 {
+		return *r.input.VsockPort, nil // Explicit ports passed VMCreateInput.Validate.
+	}
+	port, err := r.cfg.GetInt(ctx, "defaults.vm", "vsock_port")
+	if err != nil {
+		return 0, errs.Wrap(errs.CodeConfigError, fmt.Errorf("resolve defaults.vm.vsock_port: %w", err))
+	}
+	if err := validators.VMExecVsockPort(port); err != nil {
+		return 0, errs.Wrap(errs.CodeConfigError, err)
+	}
+	return port, nil
+}
+
+func validVMGuestMemory(memoryMiB int) bool {
+	return memoryMiB >= infra.MemMinMB && memoryMiB <= infra.MemMaxMB
 }
 
 func parseVMMemory(value string) (int, error) {
@@ -338,6 +459,30 @@ func parseVMMemory(value string) (int, error) {
 
 // Validate rejects conflicting raw create choices without resolving dependencies.
 func (input VMCreateInput) Validate() error {
+	for _, selection := range []struct {
+		exact       ExactResourceID
+		hasSelector bool
+	}{
+		{input.ExactImageID, input.ImageID != nil},
+		{input.ExactKernelID, input.KernelID != nil},
+		{input.ExactBinaryID, input.BinaryID != nil},
+		{input.ExactNetworkID, input.NetworkID != nil},
+	} {
+		if err := selection.exact.validate(selection.hasSelector); err != nil {
+			return err
+		}
+	}
+	if len(input.SSHKeySelections) != 0 && len(input.SSHKeys) != 0 ||
+		len(input.VolumeSelections) != 0 && len(input.Volumes) != 0 {
+		return errs.New(errs.CodeValidationFailed, "provide either literal dependency lists or typed selections")
+	}
+	for _, selections := range [][]VMDependencySelection{input.SSHKeySelections, input.VolumeSelections} {
+		for _, selection := range selections {
+			if err := selection.ExactID.validate(selection.Selector != ""); err != nil {
+				return err
+			}
+		}
+	}
 	if err := input.Labels.Validate(); err != nil {
 		return err
 	}
@@ -359,11 +504,14 @@ func (input VMCreateInput) Validate() error {
 		if err != nil {
 			return err
 		}
-		if mib < infra.MemMinMB || mib > infra.MemMaxMB {
-			return errs.New(
-				errs.CodeValidationFailed,
-				fmt.Sprintf("memory must be between %d and %d MiB", infra.MemMinMB, infra.MemMaxMB),
-			)
+		if !validVMGuestMemory(mib) {
+			return errs.New(errs.CodeValidationFailed,
+				fmt.Sprintf("memory must be between %d and %d MiB", infra.MemMinMB, infra.MemMaxMB))
+		}
+	}
+	if input.VsockPort != nil {
+		if err := validators.VMExecVsockPort(*input.VsockPort); err != nil {
+			return err
 		}
 	}
 	if input.DiskSize != "" {
@@ -391,7 +539,8 @@ func (input VMCreateInput) Validate() error {
 	if !input.NoNetwork {
 		return nil
 	}
-	if input.NetworkID != nil || input.RequestedGuestIP != nil || input.RequestedGuestMAC != nil {
+	if input.NetworkID != nil || input.ExactNetworkID != "" ||
+		input.RequestedGuestIP != nil || input.RequestedGuestMAC != nil {
 		return errs.New(errs.CodeValidationFailed,
 			"--no-network cannot be combined with --network, --ip, or --mac")
 	}
@@ -444,6 +593,12 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 	if err != nil {
 		return nil, err
 	}
+	for _, vol := range vols {
+		if err := model.ValidateRawVolumeCapacity(uint64(vol.SizeBytes)); err != nil {
+			return nil, errs.WrapMsg(errs.CodeValidationFailed,
+				fmt.Sprintf("volume %q has an unaligned capacity; grow it before launch", vol.Name), err)
+		}
+	}
 	// Resolve writeback from config, CLI flag overrides
 	writeback := false
 	if cfgVal, cfgErr := r.cfg.GetString(ctx, "defaults.firecracker", "drive_cache_type"); cfgErr == nil {
@@ -464,50 +619,34 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 		networkPrefixLen, _ = ipv4Net.Mask.Size()
 		networkNetmask = net.IP(ipv4Net.Mask).String()
 	}
-	// Resolve disk size
-	var rootfsDiskSizeMib int
-	if input.DiskSize != "" {
-		bytes, err := disk.ParseDiskSizeToBytes(input.DiskSize)
-		if err != nil {
-			return nil, errs.New(errs.CodeValidationFailed, fmt.Sprintf("Invalid disk size: %s", err.Error()))
-		}
-		rootfsDiskSizeMib = int(bytes / disk.MebibyteBytes)
-	} else {
-		rootfsDiskSizeMib = img.MinRootfsSizeMiB
+	rootfsDiskSizeBytes, rootfsDiskSizeMib, err := r.resolveRootfsSize(img)
+	if err != nil {
+		return nil, err
 	}
-	rootfsDiskSizeBytes := int64(rootfsDiskSizeMib) * disk.MebibyteBytes
-	// Resolve mem_size_mib
 	memMib, err := r.resolveMemory(ctx, input)
 	if err != nil {
 		return nil, err
 	}
-	// Resolve VCPU count
-	vcpuCount, _ := r.cfg.GetInt(ctx, "defaults.vm", "vcpu_count")
-	if input.VCPUCount != nil && *input.VCPUCount > 0 {
+	var vcpuCount int
+	if input.VCPUCount != nil {
 		vcpuCount = *input.VCPUCount
+	} else {
+		vcpuCount, err = r.cfg.GetInt(ctx, "defaults.vm", "vcpu_count")
+		if err != nil {
+			return nil, errs.Wrap(errs.CodeConfigError, fmt.Errorf("resolve defaults.vm.vcpu_count: %w", err))
+		}
 	}
-	cgroupHeadroomMiB, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_vmm_headroom_mib")
+	if err := validateVMResolvedMachine(vcpuCount, memMib); err != nil {
+		return nil, err
+	}
+	cgroupLimits, err := r.resolveCgroupLimits(ctx, vcpuCount, memMib)
 	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeConfigError, "resolve defaults.vm.cgroup_vmm_headroom_mib", err)
+		return nil, err
 	}
-	cgroupCPUWeight, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_cpu_weight")
+	vsockPort, err := r.resolveExecVsockPort(ctx)
 	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeConfigError, "resolve defaults.vm.cgroup_cpu_weight", err)
+		return nil, err
 	}
-	cgroupPIDsMax, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_pids_max")
-	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeConfigError, "resolve defaults.vm.cgroup_pids_max", err)
-	}
-	cgroupSwapMaxBytes, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_swap_max_bytes")
-	if err != nil {
-		return nil, errs.WrapMsg(errs.CodeConfigError, "resolve defaults.vm.cgroup_swap_max_bytes", err)
-	}
-	cgroupLimits := model.NewVMCgroupLimits(vcpuCount, memMib, model.VMCgroupPolicy{
-		VMMHeadroomMiB: int64(cgroupHeadroomMiB),
-		CPUWeight:      int64(cgroupCPUWeight),
-		PIDsMax:        int64(cgroupPIDsMax),
-		SwapMaxBytes:   int64(cgroupSwapMaxBytes),
-	})
 	// Resolve cloud-init mode
 	// Default to "off" when no explicit mode is set — the provisioner injects
 	// SSH keys directly into the rootfs regardless of cloud-init mode.
@@ -619,12 +758,6 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 	guestMACPrefix, _ := r.cfg.GetString(ctx, "defaults.vm", "guest_mac_prefix")
 	logLevel, _ := r.cfg.GetString(ctx, "defaults.firecracker", "log_level")
 	nocloudKillAfter, _ := r.cfg.GetDuration(ctx, "defaults.cloudinit", "nocloud_kill_after")
-	vsockPort := 0
-	if r.input.VsockPort != nil && *r.input.VsockPort > 0 {
-		vsockPort = *r.input.VsockPort
-	} else {
-		vsockPort, _ = r.cfg.GetInt(ctx, "defaults.vm", "vsock_port")
-	}
 	// Build the resolved result
 	result := &ResolvedVMCreateInput{
 		Labels:                maps.Clone(input.Labels),
@@ -660,6 +793,7 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 		NetworkNetmask:        networkNetmask,
 		DiskSizeBytes:         rootfsDiskSizeBytes,
 		DiskSizeMib:           rootfsDiskSizeMib,
+		Provisioner:           r.provisioner,
 		LSMFlags:              lsmFlags,
 		RequestedGuestIP:      input.RequestedGuestIP,
 		RequestedGuestMAC:     input.RequestedGuestMAC,
@@ -685,6 +819,106 @@ func (r *VMCreateRequest) Resolve(ctx context.Context) (*ResolvedVMCreateInput, 
 	return result, nil
 }
 
+func (r *VMCreateRequest) resolveCgroupLimits(
+	ctx context.Context, vcpuCount, memoryMiB int,
+) (model.VMCgroupLimits, error) {
+	headroom, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_vmm_headroom_mib")
+	if err != nil {
+		return model.VMCgroupLimits{}, errs.Wrap(errs.CodeConfigError,
+			fmt.Errorf("resolve defaults.vm.cgroup_vmm_headroom_mib: %w", err))
+	}
+	weight, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_cpu_weight")
+	if err != nil {
+		return model.VMCgroupLimits{}, errs.Wrap(errs.CodeConfigError,
+			fmt.Errorf("resolve defaults.vm.cgroup_cpu_weight: %w", err))
+	}
+	pidsMax, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_pids_max")
+	if err != nil {
+		return model.VMCgroupLimits{}, errs.Wrap(errs.CodeConfigError,
+			fmt.Errorf("resolve defaults.vm.cgroup_pids_max: %w", err))
+	}
+	swapMax, err := r.cfg.GetInt(ctx, "defaults.vm", "cgroup_swap_max_bytes")
+	if err != nil {
+		return model.VMCgroupLimits{}, errs.Wrap(errs.CodeConfigError,
+			fmt.Errorf("resolve defaults.vm.cgroup_swap_max_bytes: %w", err))
+	}
+	return model.NewVMCgroupLimits(vcpuCount, memoryMiB, model.VMCgroupPolicy{
+		VMMHeadroomMiB: int64(headroom), CPUWeight: int64(weight),
+		PIDsMax: int64(pidsMax), SwapMaxBytes: int64(swapMax),
+	})
+}
+
+func validateVMResolvedMachine(vcpuCount, memoryMiB int) error {
+	if vcpuCount < infra.VCPUMin || vcpuCount > infra.VCPUMax {
+		return errs.New(errs.CodeVMCreateFailed,
+			fmt.Sprintf("Invalid vcpu=%d: must be between %d and %d", vcpuCount, infra.VCPUMin, infra.VCPUMax),
+			errs.WithClass(errs.ClassValidation),
+		)
+	}
+	if !validVMGuestMemory(memoryMiB) {
+		return errs.New(
+			errs.CodeVMCreateFailed,
+			fmt.Sprintf(
+				"Invalid mem_size_mib=%d: must be between %d and %d",
+				memoryMiB,
+				infra.MemMinMB,
+				infra.MemMaxMB,
+			),
+			errs.WithClass(errs.ClassValidation),
+		)
+	}
+	return nil
+}
+
+// resolveRootfsSize preserves exact XFS targets for LoopMount. The materialized
+// rootfs supplies the default because XFS cannot grow to the padded image minimum.
+func (r *VMCreateRequest) resolveRootfsSize(img *model.ImageItem) (int64, int, error) {
+	if img != nil && img.FSType == "xfs" && r.provisioner == model.ProvisionerLoopMount {
+		if r.input.DiskSize == "" {
+			return 0, 0, nil
+		}
+		bytes, err := disk.ParseExactDiskSize(r.input.DiskSize)
+		return bytes, int(bytes / disk.MebibyteBytes), err
+	}
+	if img == nil || img.MinRootfsSizeMiB == 0 {
+		imageRef := "<default>"
+		if r.input.ImageID != nil {
+			imageRef = *r.input.ImageID
+		} else if r.input.ExactImageID != "" {
+			imageRef = string(r.input.ExactImageID)
+		}
+		return 0, 0, errs.New(
+			errs.CodeVMCreateFailed,
+			fmt.Sprintf(
+				"Image %s is missing minimum_rootfs_size_mib. "+
+					"This image was created with an older version. "+
+					"Re-import the image: mvm image pull <slug> --force",
+				imageRef,
+			),
+			errs.WithClass(errs.ClassValidation),
+		)
+	}
+	sizeMiB := img.MinRootfsSizeMiB
+	if r.input.DiskSize != "" {
+		bytes, err := disk.ParseDiskSizeToBytes(r.input.DiskSize)
+		if err != nil {
+			return 0, 0, errs.New(errs.CodeValidationFailed, fmt.Sprintf("Invalid disk size: %s", err.Error()))
+		}
+		sizeMiB = int(bytes / disk.MebibyteBytes)
+	}
+	if sizeMiB < img.MinRootfsSizeMiB {
+		return 0, 0, errs.New(
+			errs.CodeVMCreateFailed,
+			fmt.Sprintf(
+				"Requested disk size is smaller than minimum required (%d MiB). Use a larger size or choose a different image.",
+				img.MinRootfsSizeMiB,
+			),
+			errs.WithClass(errs.ClassValidation),
+		)
+	}
+	return int64(sizeMiB) * disk.MebibyteBytes, sizeMiB, nil
+}
+
 // ensureValidate validates resolved dependencies and batch constraints.
 func (r *VMCreateRequest) ensureValidate(ctx context.Context, result *ResolvedVMCreateInput) error {
 	if result == nil {
@@ -706,23 +940,8 @@ func (r *VMCreateRequest) ensureValidate(ctx context.Context, result *ResolvedVM
 			return errs.New(errs.CodeValidationFailed, err.Error())
 		}
 	}
-	if result.VCPUCount < infra.VCPUMin || result.VCPUCount > infra.VCPUMax {
-		return errs.New(errs.CodeVMCreateFailed,
-			fmt.Sprintf("Invalid vcpu=%d: must be between %d and %d", result.VCPUCount, infra.VCPUMin, infra.VCPUMax),
-			errs.WithClass(errs.ClassValidation),
-		)
-	}
-	if result.MemSizeMib < infra.MemMinMB || result.MemSizeMib > infra.MemMaxMB {
-		return errs.New(
-			errs.CodeVMCreateFailed,
-			fmt.Sprintf(
-				"Invalid mem_size_mib=%d: must be between %d and %d",
-				result.MemSizeMib,
-				infra.MemMinMB,
-				infra.MemMaxMB,
-			),
-			errs.WithClass(errs.ClassValidation),
-		)
+	if err := validateVMResolvedMachine(result.VCPUCount, result.MemSizeMib); err != nil {
+		return err
 	}
 	switch result.NetworkPlacement {
 	case model.VMNetworkPlacementManaged:
@@ -756,33 +975,6 @@ func (r *VMCreateRequest) ensureValidate(ctx context.Context, result *ResolvedVM
 				errs.WithClass(errs.ClassValidation),
 			)
 		}
-	}
-	if result.Image == nil || result.Image.MinRootfsSizeMiB == 0 {
-		imageRef := "<default>"
-		if r.input.ImageID != nil {
-			imageRef = *r.input.ImageID
-		}
-		return errs.New(
-			errs.CodeVMCreateFailed,
-			fmt.Sprintf(
-				"Image %s is missing minimum_rootfs_size_mib. "+
-					"This image was created with an older version. "+
-					"Re-import the image: mvm image pull <slug> --force",
-				imageRef,
-			),
-			errs.WithClass(errs.ClassValidation),
-		)
-	}
-	minRequiredBytes := int64(result.Image.MinRootfsSizeMiB) * disk.MebibyteBytes
-	if result.DiskSizeBytes < minRequiredBytes {
-		return errs.New(
-			errs.CodeVMCreateFailed,
-			fmt.Sprintf(
-				"Requested disk size is smaller than minimum required (%d MiB). Use a larger size or choose a different image.",
-				result.Image.MinRootfsSizeMiB,
-			),
-			errs.WithClass(errs.ClassValidation),
-		)
 	}
 	if result.BootArgs != "" {
 		for component := range strings.FieldsSeq(result.BootArgs) {

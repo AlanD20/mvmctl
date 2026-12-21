@@ -413,19 +413,15 @@ func (session *GuestControlSession) SyncFloatingIPAliases(
 			returnErr = errors.Join(returnErr, session.Close(context.Background()))
 		}
 	}()
-	state.mu.Lock()
-	if state.aliasSession == "" {
-		id, err := uuid.NewRandom()
-		if err != nil {
-			state.mu.Unlock()
-			return err
-		}
-		state.aliasSession = id.String()
+	sessionID, err := session.aliasSessionID()
+	if err != nil {
+		return err
 	}
+	state.mu.Lock()
 	expected := guestcontrolwire.FloatingIPAliasAck{
 		SchemaVersion: 1,
 		Feature:       "floating_ip_alias_ack",
-		SessionID:     state.aliasSession,
+		SessionID:     sessionID,
 		SnapshotID:    snapshot.ID,
 		Digest:        digest,
 	}
@@ -571,6 +567,24 @@ func (session *GuestControlSession) WaitVMMExit(ctx context.Context) (returnErr 
 			return instanceStateError("", "Guest Control session closed while observing VMM exit")
 		}
 	}
+}
+
+// aliasSessionID is shared by the root worker record and every alias page on this authenticated stream.
+func (session *GuestControlSession) aliasSessionID() (string, error) {
+	state := session.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed {
+		return "", instanceStateError("", "Guest Control session is closed")
+	}
+	if state.aliasSession == "" {
+		id, err := uuid.NewRandom()
+		if err != nil {
+			return "", err
+		}
+		state.aliasSession = id.String()
+	}
+	return state.aliasSession, nil
 }
 
 func (session *GuestControlSession) Close(ctx context.Context) error {

@@ -3,6 +3,7 @@ package jailer
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -274,6 +275,9 @@ func TestTrustedReleaseClientRejectsInvalidSuccessSemantics(t *testing.T) {
 		"unknown_outcome": func(result *TrustedReleaseInstallResult) {
 			result.Outcome = "partial"
 		},
+		"unrequested_replacement": func(result *TrustedReleaseInstallResult) {
+			result.Outcome = TrustedReleaseReplaced
+		},
 		"mismatched_slot": func(result *TrustedReleaseInstallResult) {
 			result.Slot.Version = "1.15.0"
 		},
@@ -302,6 +306,38 @@ func TestTrustedReleaseClientRejectsInvalidSuccessSemantics(t *testing.T) {
 			_, err := client.Install(t.Context(), request, nil, 0)
 
 			assertTrustedReleaseUnknownOutcome(t, err, true)
+		})
+	}
+}
+
+func TestTrustedReleaseClientRequiresExplicitRemovalResult(t *testing.T) {
+	request := TrustedReleaseRemoveRequest{Slot: trustedReleaseClientInstallRequest().Slot}
+	tests := map[string]struct {
+		body    json.RawMessage
+		removed bool
+		valid   bool
+	}{
+		"removed":        {body: json.RawMessage(`{"removed":true}`), removed: true, valid: true},
+		"absent":         {body: json.RawMessage(`{"removed":false}`), valid: true},
+		"null":           {body: json.RawMessage(`{"removed":null}`)},
+		"missing":        {body: json.RawMessage(`{}`)},
+		"wrong type":     {body: json.RawMessage(`{"removed":"false"}`)},
+		"wrong spelling": {body: json.RawMessage(`{"REMOVED":false}`)},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			client := newTrustedReleaseClient(&fakeTrustedReleaseExchange{outcome: trustedReleaseExchangeOutcome{
+				response:    encodeTrustedReleaseClientSuccess(t, TrustedReleaseRemoveAction, tc.body),
+				responseEOF: true,
+				started:     true,
+			}})
+			result, err := client.Remove(t.Context(), request)
+			if !tc.valid {
+				assertTrustedReleaseUnknownOutcome(t, err, true)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.removed, result.Removed)
 		})
 	}
 }

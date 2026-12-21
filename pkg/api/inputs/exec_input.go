@@ -15,6 +15,7 @@ import (
 // ExecInput holds an ordinary host-to-VM command request carried over vsock.
 // VM-to-VM authorization uses VMToVMExecPolicyCreateInput and never shares the IP traffic-policy plane.
 type ExecInput struct {
+	ExactVMID  ExactResourceID   `json:"-" yaml:"-"`
 	Identifier string            `json:"target"            yaml:"target"`
 	Command    string            `json:"command,omitempty" yaml:"cmd,omitempty"` // empty = interactive shell
 	User       string            `json:"user"              yaml:"user"`
@@ -40,6 +41,9 @@ func (i *ExecInput) Validate() error {
 	}
 	if i.Port < 0 || uint64(i.Port) > math.MaxUint32 {
 		return errs.New(errs.CodeValidationFailed, "vsock port must be within the supported range")
+	}
+	if i.ExactVMID != "" {
+		return i.ExactVMID.validate(i.Identifier != "")
 	}
 	if i.Identifier == "" {
 		return fmt.Errorf("VM identifier is required")
@@ -70,9 +74,11 @@ func (i *ExecInput) Resolve(
 		return nil, err
 	}
 	// Resolve VM
-	vmResolver := vm.NewResolver(vmRepo)
-	vmItem, err := vmResolver.Resolve(ctx, i.Identifier)
+	vmItem, err := resolveVMTarget(ctx, vmRepo, i.Identifier, i.ExactVMID)
 	if err != nil {
+		if i.ExactVMID != "" {
+			return nil, err
+		}
 		return nil, errs.WrapMsg(errs.CodeVMNotFound, fmt.Sprintf("vm not found: %s", i.Identifier), err)
 	}
 	// Resolve vsock config

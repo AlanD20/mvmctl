@@ -1,6 +1,8 @@
 package vm_test
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -21,7 +23,7 @@ func TestSnapshotRestoreProjectionCommitsOrRollsBackVMAndClonesTogether(t *testi
 	conflict.VMID = &otherOwner
 	require.NoError(t, volumeRepo.Create(ctx, &conflict))
 
-	err := vmRepo.RecordSnapshotRestore(ctx, restored, clones)
+	err := vmRepo.RecordSnapshotRestore(ctx, restored, clones, acceptLaunchProjection)
 	require.ErrorContains(t, err, "insert restored volume clone")
 	got, err := vmRepo.Get(ctx, staged.ID)
 	require.NoError(t, err)
@@ -41,7 +43,13 @@ func TestSnapshotRestoreProjectionCommitsOrRollsBackVMAndClonesTogether(t *testi
 	// Runtime observation may project Running before root's precise paused state is received.
 	require.NoError(t, vmRepo.UpdateStatus(ctx, staged.ID, model.VMStatusRunning))
 	require.NoError(t, volumeRepo.Delete(ctx, conflict.ID))
-	require.NoError(t, vmRepo.RecordSnapshotRestore(ctx, restored, clones))
+	// Retry from a freshly loaded staging row, as the public recovery command does.
+	reopened, err := vmRepo.Get(ctx, staged.ID)
+	require.NoError(t, err)
+	require.NotNil(t, reopened)
+	reopened.PID, reopened.ProcessStartTime, reopened.Status = restored.PID, restored.ProcessStartTime, restored.Status
+	reopened.VolumeIDs, reopened.VCPUCount = restored.VolumeIDs, restored.VCPUCount
+	require.NoError(t, vmRepo.RecordSnapshotRestore(ctx, reopened, clones, acceptLaunchProjection))
 	got, err = vmRepo.Get(ctx, staged.ID)
 	require.NoError(t, err)
 	require.NotNil(t, got)
@@ -76,7 +84,7 @@ func TestSnapshotRestoreProjectionCannotRepublishRetiredVMOrItsClones(t *testing
 				require.NoError(t, vmRepo.UpdateStatus(ctx, staged.ID, model.VMStatusStopped))
 			}
 
-			require.Error(t, vmRepo.RecordSnapshotRestore(ctx, restored, clones))
+			require.Error(t, vmRepo.RecordSnapshotRestore(ctx, restored, clones, acceptLaunchProjection))
 			for _, clone := range clones {
 				got, err := volumeRepo.Get(ctx, clone.ID)
 				require.NoError(t, err)
@@ -93,6 +101,24 @@ func TestSnapshotRestoreProjectionCannotRepublishRetiredVMOrItsClones(t *testing
 				assert.Zero(t, current.PID)
 			}
 		})
+	}
+}
+
+func TestSnapshotRestoreProjectionRollsBackWhenReceiptIsStale(t *testing.T) {
+	ctx := t.Context()
+	vmRepo, volumeRepo, staged, restored, clones := snapshotRestoreProjectionFixture(t)
+	staleReceipt := errors.New("the restore receipt has been replaced at root")
+	err := vmRepo.RecordSnapshotRestore(ctx, restored, clones, func(context.Context) error { return staleReceipt })
+	require.ErrorIs(t, err, staleReceipt)
+	current, err := vmRepo.Get(ctx, staged.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, model.VMStatusStarting, current.Status)
+	assert.Zero(t, current.PID)
+	for _, clone := range clones {
+		stored, err := volumeRepo.Get(ctx, clone.ID)
+		require.NoError(t, err)
+		assert.Nil(t, stored)
 	}
 }
 

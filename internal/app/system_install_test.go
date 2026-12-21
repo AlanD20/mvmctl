@@ -11,48 +11,6 @@ import (
 	"mvmctl/pkg/errs"
 )
 
-func TestIsHostInstallSystemBinaryInvocation_ReservesSelectedCommand(t *testing.T) {
-	tests := []struct {
-		name string
-		args []string
-		want bool
-	}{
-		{name: "exact", args: []string{"host", "install-system"}, want: true},
-		{name: "extra argument", args: []string{"host", "install-system", "unexpected"}, want: true},
-		{name: "root flag before command", args: []string{"--debug", "host", "install-system"}, want: true},
-		{name: "malformed root flag value", args: []string{"--debug", "false", "host", "install-system"}, want: true},
-		{
-			name: "repeated malformed root flag values",
-			args: []string{"--debug", "false", "false", "host", "install-system"},
-			want: true,
-		},
-		{name: "persistent flag inside command", args: []string{"host", "--verbose", "install-system"}, want: true},
-		{
-			name: "unknown flag value inside command",
-			args: []string{"host", "--unknown", "value", "install-system"},
-			want: true,
-		},
-		{name: "unknown trailing flag", args: []string{"host", "install-system", "--force"}, want: true},
-		{name: "argument separator inside command", args: []string{"host", "--", "install-system"}, want: true},
-		{name: "leading argument separator", args: []string{"--", "host", "install-system"}, want: true},
-		{name: "different host command", args: []string{"host", "init"}, want: false},
-		{name: "install words after another command", args: []string{"vm", "host", "install-system"}, want: false},
-		{name: "help request remains ordinary", args: []string{"help", "host", "install-system"}, want: false},
-		{
-			name: "flagged help request remains ordinary",
-			args: []string{"--debug", "help", "host", "install-system"},
-			want: false,
-		},
-		{name: "reversed operation order", args: []string{"install-system", "host"}, want: false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, IsHostInstallSystemBinaryInvocation(tt.args))
-		})
-	}
-}
-
 func TestHostInstallSystemBinary_ReplacesEnvironmentBeforeInstaller(t *testing.T) {
 	store := newSystemInstallEnvironmentStore(map[string]string{
 		"PATH":          "/tmp/attacker-bin",

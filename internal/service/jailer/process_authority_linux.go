@@ -46,6 +46,18 @@ func terminateProcessThroughPIDFD(ctx context.Context, pidfd int) error {
 	return err
 }
 
+func terminateAndReapProcessWithBudget(ctx context.Context, vmID, role string, pidfd int) error {
+	cleanupCtx, cancel := boundedProcessReapContext(ctx)
+	defer cancel()
+	if err := terminateProcessThroughPIDFD(cleanupCtx, pidfd); err != nil {
+		return processCleanupRetryableError(vmID, "terminate "+role+" through pidfd", err)
+	}
+	if err := waitAndReapProcessThroughPIDFD(cleanupCtx, pidfd); err != nil {
+		return processCleanupRetryableError(vmID, "wait and reap "+role+" through pidfd", err)
+	}
+	return nil
+}
+
 func waitAndReapProcessThroughPIDFD(ctx context.Context, pidfd int) error {
 	for {
 		if err := ctx.Err(); err != nil {

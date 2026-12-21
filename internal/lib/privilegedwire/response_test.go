@@ -45,6 +45,23 @@ func TestSuccessResponseFrameRoundTrip(t *testing.T) {
 	assert.Nil(t, outcome.OperationError())
 }
 
+func TestSuccessResponseRetainsDeclaredNullableAndOmittableFields(t *testing.T) {
+	type optionalResult struct {
+		GroupID *uint32 `json:"group_id"`
+		Note    *string `json:"note,omitempty"`
+	}
+	body := `{"schema_version":1,"action":"jailer-cleanup","status":"success","result":{"group_id":null}}`
+
+	outcome, err := privilegedwire.DecodeResponse[optionalResult](
+		t.Context(), bytes.NewReader(responseFrame("MVMRES01", body)), "jailer-cleanup",
+	)
+
+	require.NoError(t, err)
+	assert.Nil(t, outcome.OperationError())
+	assert.Nil(t, outcome.Result().GroupID)
+	assert.Nil(t, outcome.Result().Note)
+}
+
 func TestDecodeResponseDistinguishesOperationErrorsFromProtocolFailures(t *testing.T) {
 	validError := `{"schema_version":1,"action":"jailer-cleanup","status":"error","error":` +
 		`{"code":"vm.cleanup.failed","class":"internal","message":"failed",` +

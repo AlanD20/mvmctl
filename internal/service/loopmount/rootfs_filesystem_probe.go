@@ -376,14 +376,9 @@ func parseRootfsFilesystemToken(output string) (Filesystem, error) {
 		return "", rootfsAtomicError("filesystem probe output is malformed", nil)
 	}
 	token := output[:len(output)-1]
-	for _, character := range token {
-		if (character < 'a' || character > 'z') && (character < '0' || character > '9') {
-			return "", rootfsAtomicError("filesystem probe output is malformed", nil)
-		}
-	}
 	filesystem := Filesystem(token)
-	if err := filesystem.Validate(); err != nil {
-		return "", rootfsAtomicError("filesystem probe returned an unsupported filesystem", err)
+	if err := validateRootfsProbedFilesystem(filesystem); err != nil {
+		return "", rootfsAtomicError("filesystem probe output is malformed", err)
 	}
 	return filesystem, nil
 }

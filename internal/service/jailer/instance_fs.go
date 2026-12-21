@@ -548,6 +548,10 @@ func validateCanonicalUIDName(name string) (uint32, bool) {
 }
 
 func readAllInstanceRecord(ctx context.Context, deps instanceAuthorityDeps, fd int) ([]byte, error) {
+	return readInstanceRecordBytes(ctx, deps, fd, maxInstanceRecordBytes)
+}
+
+func readInstanceRecordBytes(ctx context.Context, deps instanceAuthorityDeps, fd, limit int) ([]byte, error) {
 	result := make([]byte, 0, instanceIOChunk)
 	buffer := make([]byte, instanceIOChunk)
 	for {
@@ -558,7 +562,7 @@ func readAllInstanceRecord(ctx context.Context, deps instanceAuthorityDeps, fd i
 		if count < 0 || count > len(buffer) {
 			return nil, fmt.Errorf("invalid read count %d", count)
 		}
-		if len(result)+count > maxInstanceRecordBytes {
+		if len(result)+count > limit {
 			return nil, fmt.Errorf("instance authority record exceeds size limit")
 		}
 		result = append(result, buffer[:count]...)

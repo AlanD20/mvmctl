@@ -77,7 +77,9 @@ func (adapter *rootfsImageShrinkAdapter) OptimizeImage(
 		return outcome, rootfsAtomicError("image shrink durable authority is missing", nil)
 	}
 	if transaction.record.Phase == imageShrinkPrepared && (plan.DeblobOS != nil || plan.FixFstab) {
-		content, contentErr := (&rootfsVMProvisionAdapter{deps: adapter.deps}).ProvisionVM(ctx, lease, filesystem,
+		// Enforce the offline shrink constraint before a writable content mount.
+		provisioner := &rootfsVMProvisionAdapter{deps: adapter.deps, requireRawForShrink: plan.Shrink}
+		content, contentErr := provisioner.ProvisionVM(ctx, lease, filesystem,
 			VMProvisionPlan{DeblobOS: plan.DeblobOS, FixFstab: plan.FixFstab})
 		contentErr = appendRootfsCleanupError(
 			contentErr,
@@ -167,7 +169,7 @@ func (adapter *rootfsImageShrinkAdapter) OptimizeImage(
 			"image shrink requires the extracted raw filesystem, not a partition table",
 		)
 	}
-	sourcePath, _, err := activeRootfsProvisionSource(ctx, adapter.deps, source, filesystem)
+	sourcePath, _, _, err := activeRootfsProvisionSource(ctx, adapter.deps, source, filesystem)
 	if err != nil {
 		return outcome, err
 	}
@@ -202,7 +204,7 @@ func (adapter *rootfsImageShrinkAdapter) OptimizeImage(
 			return outcome, err
 		}
 	}
-	if _, _, err := activeRootfsProvisionSource(ctx, adapter.deps, source, filesystem); err != nil {
+	if _, _, _, err := activeRootfsProvisionSource(ctx, adapter.deps, source, filesystem); err != nil {
 		return outcome, err
 	}
 	target, err := readImageShrinkSize(ctx, adapter.deps, source, admittedBytes)

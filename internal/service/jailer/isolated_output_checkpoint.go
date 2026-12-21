@@ -18,6 +18,14 @@ func (lease *launchLease) grantExecutionOutputAccess(ctx context.Context) error 
 	}
 	outputs := state.persistentOutputs.state
 	outputs.mu.Lock()
+	if outputs.released || !outputs.ready {
+		err := annotatePersistentOutputError(
+			managedVMResourceAtomicError("persistent output preparation did not complete", nil),
+			outputs,
+		)
+		outputs.mu.Unlock()
+		return err
+	}
 	identities := &instanceOutputIdentities{}
 	for _, output := range outputs.outputs {
 		if output.name == managedPersistentConsole {
@@ -29,6 +37,10 @@ func (lease *launchLease) grantExecutionOutputAccess(ctx context.Context) error 
 			return instanceAtomicError("pin execution output identity", err)
 		}
 		identity := instanceObjectIdentity{device: uint64(stat.Dev), inode: stat.Ino}
+		if err := requireIsolatedPersistentOutputIdentity(ctx, outputs, output, identity); err != nil {
+			outputs.mu.Unlock()
+			return err
+		}
 		switch output.name {
 		case managedPersistentLog:
 			identities.log = identity

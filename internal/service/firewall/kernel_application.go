@@ -198,11 +198,14 @@ func queueKernelApplicationTable(
 			}
 		}
 	}
-	for _, set := range table.labelAddressSets {
+	for index, set := range table.labelAddressSets {
 		if hasLabelAddressSet(before.labelAddressSets, set.name) {
 			continue
 		}
-		if err := connection.addLabelAddressSet(set.kernelSet(table.table), set.elements()); err != nil {
+		kernelSet := set.kernelSet(table.table)
+		// Transaction-local IDs are unique across sets in this table. ID 1 belongs to the secondary set.
+		kernelSet.ID = uint32(index) + 2
+		if err := connection.addLabelAddressSet(kernelSet, set.elements()); err != nil {
 			return generationAuthorityError("queue label address set creation", err, nil)
 		}
 	}

@@ -17,12 +17,13 @@ type preparedJailDestination struct {
 
 type preparedJailDestinationState struct {
 	// mu guards the retained parent binding and the complete absence/handoff lifecycle below.
-	mu         sync.Mutex
-	deps       jailDestinationDeps
-	vmID       string
-	parent     jailDestinationBinding
-	status     preparedJailDestinationStatus
-	releaseErr error
+	mu           sync.Mutex
+	deps         jailDestinationDeps
+	vmID         string
+	parent       jailDestinationBinding
+	treeIdentity instanceObjectIdentity
+	status       preparedJailDestinationStatus
+	releaseErr   error
 }
 
 type preparedJailDestinationStatus uint8
@@ -259,6 +260,9 @@ func (prepared *preparedJailDestination) bindAfterHandoff(
 	}()
 	if err := lease.openDirectoryBinding(ctx, jailDestinationVM, state.vmID, unix.S_IFDIR|0700); err != nil {
 		return nil, err
+	}
+	if state.treeIdentity != (instanceObjectIdentity{}) && lease.state.bindings[1].identity != state.treeIdentity {
+		return nil, processAuthorityError(state.vmID, "published jail tree differs from the child receipt", nil)
 	}
 	if err := lease.openDirectoryBindingWithFlags(
 		ctx,

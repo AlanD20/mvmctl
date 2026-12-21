@@ -8,12 +8,13 @@ import (
 )
 
 type protectedLogicalRecord struct {
-	Version     uint32                `json:"version"`
-	Owner       uint32                `json:"owner"`
-	Kind        string                `json:"kind"`
-	ID          string                `json:"id"`
-	Cache       protectedBackingCache `json:"cache"`
-	Initialized bool                  `json:"initialized"`
+	Version     uint32                       `json:"version"`
+	Owner       uint32                       `json:"owner"`
+	Kind        string                       `json:"kind"`
+	ID          string                       `json:"id"`
+	Cache       protectedBackingCache        `json:"cache"`
+	Initialized bool                         `json:"initialized"`
+	Mutable     *protectedMutablePreparation `json:"mutable_preparation,omitempty"`
 	// Kernel is required only by fresh kernel schema 2; mutable bindings retain schema 1.
 	Kernel *protectedKernelLineage `json:"kernel,omitempty"`
 }
@@ -22,13 +23,6 @@ type protectedLogicalRecord struct {
 // absence. Selecting a different cache can never create a disconnected second backing object.
 func openProtectedLogical(
 	ctx context.Context, ownerUID uint32, identity managedCacheIdentity, kind, id string, create bool,
-) (int, []int, error) {
-	return openProtectedLogicalWithKernelPeer(ctx, ownerUID, identity, kind, id, create, nil)
-}
-
-func openProtectedLogicalWithKernelPeer(
-	ctx context.Context, ownerUID uint32, identity managedCacheIdentity, kind, id string, create bool,
-	peer *kernelProjectionAdmission,
 ) (_ int, _ []int, returnErr error) {
 	anchor, retained, err := openProtectedAnchor(ctx, ownerUID, identity, create)
 	if err != nil {
@@ -48,7 +42,7 @@ func openProtectedLogicalWithKernelPeer(
 		id,
 		create,
 		retained[len(retained)-2],
-		peer,
+		nil,
 	)
 	if err != nil {
 		return -1, nil, err
@@ -116,7 +110,10 @@ func markProtectedLogicalInitialized(ctx context.Context, directory int) error {
 		return err
 	}
 	if record.Initialized {
-		return nil
+		return syncProtectedCacheDirectory(ctx, directory)
+	}
+	if record.Mutable != nil {
+		return managedVMResourceValidationError("mutable backing preparation must complete before initialization")
 	}
 	record.Initialized = true
 	return writeProtectedRecord(ctx, directory, "logical.json", record)

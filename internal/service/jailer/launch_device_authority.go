@@ -66,6 +66,8 @@ type launchDeviceVolume struct {
 	UID          uint32                  `json:"uid"`
 	GID          uint32                  `json:"gid"`
 	Mode         uint16                  `json:"mode"`
+	TargetDevice uint64                  `json:"target_device,omitempty"`
+	TargetInode  uint64                  `json:"target_inode,omitempty"`
 }
 
 func writeVMLaunchDeviceAuthority(
@@ -74,8 +76,10 @@ func writeVMLaunchDeviceAuthority(
 	rootFD int,
 	configFD int,
 	volumeFDs []int,
+	placeholders []unix.Stat_t,
 ) (returnErr error) {
-	if plan.HostBootID == "" || plan.LaunchGeneration == 0 || len(volumeFDs) != len(plan.Volumes) {
+	if plan.HostBootID == "" || plan.LaunchGeneration == 0 || len(volumeFDs) != len(plan.Volumes) ||
+		len(placeholders) != len(plan.Volumes) {
 		return instanceValidationError("launch device authority generation is incomplete")
 	}
 	configBytes, err := readSealedLaunchDeviceConfig(ctx, configFD)
@@ -135,6 +139,8 @@ func writeVMLaunchDeviceAuthority(
 			UID:          identity.uid,
 			GID:          identity.gid,
 			Mode:         identity.mode,
+			TargetDevice: uint64(placeholders[index].Dev),
+			TargetInode:  placeholders[index].Ino,
 		})
 	}
 	if err := metadata.validate(); err != nil {
@@ -342,7 +348,8 @@ func (metadata vmLaunchDeviceAuthority) admitVolumeCount(count int) error {
 	if !metadata.PCIEnabled || metadata.Release.Version != infra.QualifiedVMLaunchFirecrackerVersion {
 		return instanceValidationError("live device changes require the admitted Firecracker PCI release")
 	}
-	return validateManagedPCITopology(metadata.Release.Architecture, metadata.CloudInit, metadata.Vsock, count)
+	return validateManagedPCITopology(metadata.Release.Architecture, metadata.NetworkPlacement,
+		metadata.CloudInit, metadata.Vsock, count)
 }
 
 func (metadata vmLaunchDeviceAuthority) matchesConfig(config managedFirecrackerConfig) error {

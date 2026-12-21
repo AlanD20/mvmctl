@@ -45,3 +45,39 @@ func TestVolumeSizeUpdateCannotRestoreDeletedRow(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, stored)
 }
+
+func TestConfiguredVolumeGrowthRetriesFailedSizePublication(t *testing.T) {
+	// Rationale: Root capacity can advance before SQLite accepts its projection.
+	ctx := t.Context()
+	db := testutil.NewInMemoryDB(t)
+	repo := volume.NewRepository(db)
+	vol := &model.VolumeItem{ID: "volume", Name: "data", SizeBytes: 512, Status: model.VolumeStatusAvailable}
+	require.NoError(t, repo.Create(ctx, vol))
+	_, err := db.ExecContext(ctx, `CREATE TRIGGER reject_growth BEFORE UPDATE OF size_bytes ON volumes
+		BEGIN SELECT RAISE(ABORT, 'reject capacity update'); END`)
+	require.NoError(t, err)
+
+	const target int64 = 4096
+	rootSize := vol.SizeBytes
+	grow := func(context.Context, []*model.VMItem) (int64, error) {
+		rootSize = target
+		return rootSize, nil
+	}
+	require.Error(t, repo.GrowConfiguredVolume(ctx, vol.ID, grow))
+	stored, err := repo.Get(ctx, vol.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, vol.SizeBytes, stored.SizeBytes)
+	assert.Equal(t, target, rootSize)
+
+	_, err = db.ExecContext(ctx, `DROP TRIGGER reject_growth`)
+	require.NoError(t, err)
+	require.NoError(t, repo.GrowConfiguredVolume(ctx, vol.ID, func(context.Context, []*model.VMItem) (int64, error) {
+		require.Equal(t, target, rootSize, "root still reports the exact previously confirmed capacity")
+		return rootSize, nil
+	}))
+	stored, err = repo.Get(ctx, vol.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, target, stored.SizeBytes)
+}

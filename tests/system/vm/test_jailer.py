@@ -778,10 +778,13 @@ try:
     assert record_info.st_mode == stat.S_IFREG | 0o600 and record_info.st_uid == record_info.st_gid == 0
     assert record_info.st_nlink == 1
     record = json.loads(raw_record, object_pairs_hook=unique_object)
-    assert set(record) == {"schema_version", "owner_uid", "vm_id", "network_placement", "lifecycle",
-                           "launch_generation", "cleanup_generation", "launch", "active"}
-    assert record["schema_version"] == 6 and record["owner_uid"] == owner and record["vm_id"] == vm_id
+    required = {"schema_version", "owner_uid", "vm_id", "network_placement", "lifecycle", "retirement",
+                "launch_generation", "cleanup_generation", "launch", "active"}
+    assert required <= set(record) <= required | {"topology_checkpoint"}
+    assert type(record["schema_version"]) is int and record["schema_version"] == 7
+    assert record["owner_uid"] == owner and record["vm_id"] == vm_id
     assert record["network_placement"] == "networkless" and record["lifecycle"] == "active"
+    assert record["retirement"] == "none"
     generation = record["launch_generation"]
     assert type(generation) is int and generation > record["cleanup_generation"] >= 0
     launch, active = record["launch"], record["active"]

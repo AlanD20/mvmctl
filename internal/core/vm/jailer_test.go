@@ -101,9 +101,10 @@ func jailerTestConfig(vmDir string) *model.FirecrackerConfig {
 		JailerPath: "/var/lib/mvmctl/binaries/1.16.0/jailer", BinaryVersion: "1.16.0",
 		KernelPath: filepath.Join(filepath.Dir(vmDir), "kernels", "vmlinux"),
 		VCPUCount:  2, MemSizeMiB: 512, GuestIP: "10.0.0.2", GuestMAC: "02:00:00:00:00:02",
-		CgroupLimits: model.NewVMCgroupLimits(2, 512, model.VMCgroupPolicy{
-			VMMHeadroomMiB: 128, CPUWeight: 100, PIDsMax: 256, SwapMaxBytes: 0,
-		}),
+		CgroupLimits: model.VMCgroupLimits{
+			PolicyVersion: 2, CPUQuotaMicros: 200000, CPUPeriodMicros: 100000, CPUWeight: 100,
+			MemoryHighBytes: 640 << 20, MemoryMaxUnlimited: true, PIDsMax: 256,
+		},
 		TapName: "tap-test", NetworkGateway: "10.0.0.1", NetworkNetmask: "255.255.255.0",
 		PCIEnabled: true, ImageFSUUID: "11111111-2222-3333-4444-555555555555", ImageFSType: "ext4",
 		EnableLogging: true, EnableMetrics: true, LogLevel: "Info",

@@ -128,8 +128,9 @@ def test_pause_expiry_does_not_resume_or_renew_implicitly(floating_journey):
     _operator()
     journey = floating_journey
     source, owner, resource, log = _traffic_case(journey)
-    for method in ("inspect", "associate", "release"):
+    for method in ("inspect", "associate", "renew", "release"):
         journey.grant(owner, resource, method, lease_seconds=12)
+    journey.grant(source, resource, "inspect")
     initial = journey.control(owner, resource)
     associated = journey.control(owner, resource, "associate", initial["generation"])
     associated_returned = time.monotonic()
@@ -154,10 +155,19 @@ def test_pause_expiry_does_not_resume_or_renew_implicitly(floating_journey):
     _assert_tcp_peer(journey.runner, owner)
     observed = journey.control(owner, resource)
     assert observed["ownership"] == "unassociated" and observed["lease_remaining_ms"] == 0
+    assert observed["expired_self"] is True
+    peer_view = journey.control(source, resource)
+    assert peer_view["ownership"] == "unassociated" and "expired_self" not in peer_view
     journey.flow(source, owner, log, resource["ipv4"], allowed=False)
-    # Same-incarnation grants survive pause. The coordinator requires an expired
-    # current owner to release before a new associate; resume cannot do either.
-    released = journey.control(owner, resource, "release", observed["generation"])
+
+    # The HA lease helper can explicitly renew the retained lease of the same guest.
+    renewed = journey.control(owner, resource, "renew", observed["generation"])
+    assert renewed["ownership"] == "self" and renewed["generation"] == observed["generation"]
+    assert 0 < renewed["lease_remaining_ms"] <= 12_000
+    journey.alias(owner, resource, present=True)
+    journey.flow(source, owner, log, resource["ipv4"], allowed=True)
+
+    released = journey.control(owner, resource, "release", renewed["generation"])
     assert released["ownership"] == "unassociated"
     active = journey.control(owner, resource, "associate", released["generation"])
     assert active["ownership"] == "self"

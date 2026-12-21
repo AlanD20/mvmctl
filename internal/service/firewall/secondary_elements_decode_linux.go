@@ -52,7 +52,7 @@ func decodeSecondaryLeaseElements(
 		// each framed element separately, applying the aggregate object cap first.
 		raw := attrs[unix.NFTA_SET_ELEM_LIST_ELEMENTS].Data
 		for len(raw) != 0 {
-			if len(elements) >= maxKernelObservationRules {
+			if len(elements) >= maxKernelObservationSetElements {
 				return nil, invalidKernelObservation("secondary lease element count exceeds limit")
 			}
 			if len(raw) < 4 {

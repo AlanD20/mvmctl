@@ -19,6 +19,8 @@ import (
 // ImageState is the persisted state for an image step.
 type ImageState struct {
 	ImageID string `yaml:"image_id"`
+	// Only a recorded pending selection authorizes a default change on reapply.
+	DefaultPending bool `yaml:"default_pending,omitempty"`
 }
 
 // ImageStep implements workflow.Step for pulling images.
@@ -68,7 +70,6 @@ func (s *ImageStep) Apply(
 				s.Name(),
 			)
 		}
-		lookup = prior.ImageID
 	} else if selected := s.inputSpec.GetString("existing"); selected != "" {
 		lookup = selected
 	}
@@ -76,7 +77,11 @@ func (s *ImageStep) Apply(
 	wasCreated := saved.Meta.WasCreated
 
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "checking if exists"})
-	existing, err := s.op.ImageGet(ctx, inputs.ImageInput{Identifiers: []string{lookup}})
+	selection := inputs.ImageInput{Identifiers: []string{lookup}}
+	if prior != nil {
+		selection = inputs.ImageInput{ExactID: inputs.ExactResourceID(prior.ImageID)}
+	}
+	existing, err := s.op.ImageGet(ctx, selection)
 	if err != nil && !errs.IsNotFound(err) {
 		return errs.WrapMsg(
 			errs.CodeDatabaseError,
@@ -92,24 +97,30 @@ func (s *ImageStep) Apply(
 	}
 	if existing != nil {
 		onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "already exists, skipping"})
-		s.saved = &ImageState{
-			ImageID: existing.ID,
+		s.saved = prior
+		if s.saved == nil {
+			s.saved = &ImageState{ImageID: existing.ID, DefaultPending: s.input.SetDefault}
 		}
 		s.meta = model.ResourceMeta{
 			WasCreated: wasCreated,
 			SpecHash:   s.specHash,
 		}
-		state.Set(s.Name(), s.saved)
 		if err := write(ctx, s.StateData()); err != nil {
 			return fmt.Errorf("persist step state after skip: %w", err)
 		}
+		if err := finishImageDefault(ctx, s.op, write, s.StateData(), s.saved, existing); err != nil {
+			return err
+		}
+		state.Set(s.Name(), s.saved)
 		return nil
 	}
 
 	onProgress(event.Progress{Phase: s.Name(), Status: "running", Message: "pulling image"})
 	// Wrap onProgress to inject step name into API-level progress events.
 	stepProgress := func(e event.Progress) { e.Phase = s.Name(); onProgress(e) }
-	result, err := s.op.ImagePullWithResult(ctx, s.input, stepProgress)
+	pull := s.input
+	pull.SetDefault = false
+	result, err := s.op.ImagePullWithResult(ctx, pull, stepProgress)
 	if result == nil || result.Image == nil || result.Image.ID == "" {
 		if err != nil {
 			return err
@@ -118,18 +129,54 @@ func (s *ImageStep) Apply(
 	}
 
 	s.saved = &ImageState{
-		ImageID: result.Image.ID,
+		ImageID:        result.Image.ID,
+		DefaultPending: s.input.SetDefault || result.DefaultPending,
 	}
 	s.meta = model.ResourceMeta{
 		WasCreated: result.Created,
 		SpecHash:   s.specHash,
 	}
-	state.Set(s.Name(), s.saved)
-	// Preserve committed ownership even when a later acquisition effect failed.
+	// Keep ownership available even when acquisition returns an incomplete effect.
 	if writeErr := write(context.WithoutCancel(ctx), s.StateData()); writeErr != nil {
 		return errors.Join(err, fmt.Errorf("persist step state: %w", writeErr))
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if err := finishImageDefault(ctx, s.op, write, s.StateData(), s.saved, result.Image); err != nil {
+		return err
+	}
+	state.Set(s.Name(), s.saved)
+	return nil
+}
+
+// finishImageDefault runs only after the step has persisted the exact image identity.
+func finishImageDefault(
+	ctx context.Context,
+	op api.ImageAPI,
+	write workflow.StateWriter,
+	data model.ResourceState,
+	saved *ImageState,
+	item *model.ImageItem,
+) error {
+	if !saved.DefaultPending {
+		return nil
+	}
+	if !item.IsDefault || !item.IsPresent {
+		selection := inputs.ImageInput{ExactID: inputs.ExactResourceID(saved.ImageID)}
+		if err := op.ImageSetDefault(ctx, selection); err != nil {
+			return err
+		}
+	}
+	completed := *saved
+	completed.DefaultPending = false
+	data.Output = StructToMap(&completed)
+	// The SQLite change can commit just before the apply context is canceled.
+	if err := write(context.WithoutCancel(ctx), data); err != nil {
+		return fmt.Errorf("persist image default completion: %w", err)
+	}
+	*saved = completed
+	return nil
 }
 
 func (s *ImageStep) Destroy(

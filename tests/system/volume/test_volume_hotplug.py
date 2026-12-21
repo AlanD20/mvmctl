@@ -385,10 +385,6 @@ class TestVolumeHotplug:
         assert vm["vm"]["status"] == "running" and vm["vm"]["pci_enabled"] is False
         assert all(row["id"] != case["volume"] for row in vm["volumes"])
 
-    @pytest.mark.xfail(
-        reason="Firecracker v1.16 dev-preview hot-unplug does not fully reset PCI BARs; "
-               "re-attaching the same volume to the same running VM fails virtio-blk probe."
-    )
     def test_hotplug_re_attach_after_hot_unplug(self, runner_vm: str, hotplug_case: dict) -> None:
         vm_id, vol_id = hotplug_case["vm"], hotplug_case["volume"]
         _run_mvm(runner_vm, "volume", "attach", vm_id, vol_id)
@@ -587,7 +583,10 @@ class TestVolumeHotplugDestructive:
                 runner_vm, "volume", "rm", vol_id, "--force", check=False
             )
             assert result.returncode != 0, result.stdout + result.stderr
-            assert "stop the vm" in (result.stdout + result.stderr).lower()
+            assert (
+                f"referencing VM '{names['vm']}' must be stopped before removing the volume"
+                in result.stdout + result.stderr
+            )
 
             retained = _json_success_data(
                 _run_mvm(runner_vm, "volume", "inspect", vol_id, "--json").stdout, dict

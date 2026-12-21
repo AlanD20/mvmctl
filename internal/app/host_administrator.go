@@ -8,11 +8,6 @@ import (
 	"mvmctl/pkg/errs"
 )
 
-// IsHostAdministratorInvocation reserves init/reset before ordinary initialization.
-func IsHostAdministratorInvocation(args []string) bool {
-	return reservesHostCommand(args, "init") || reservesHostCommand(args, "reset")
-}
-
 // HostAdministratorResult is the typed administrator setup outcome.
 type HostAdministratorResult = host.AdministratorInitResult
 

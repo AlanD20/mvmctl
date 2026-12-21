@@ -12,6 +12,7 @@ import (
 	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/db"
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 type sqliteRepo struct {
@@ -22,10 +23,13 @@ func NewRepository(db *sqlx.DB) Repository {
 	return &sqliteRepo{db: db}
 }
 
-func (r *sqliteRepo) Get(ctx context.Context, id string) (*model.BinaryItem, error) {
+func (r *sqliteRepo) Get(ctx context.Context, id string, includeDeleted ...bool) (*model.BinaryItem, error) {
+	query := `SELECT * FROM binaries WHERE id = ?`
+	if len(includeDeleted) == 0 || !includeDeleted[0] {
+		query += ` AND deleted_at IS NULL`
+	}
 	var b model.BinaryItem
-	err := r.db.GetContext(ctx, &b,
-		`SELECT * FROM binaries WHERE id = ? AND deleted_at IS NULL `, id)
+	err := r.db.GetContext(ctx, &b, query, id)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -137,15 +141,23 @@ func (r *sqliteRepo) SetDefault(ctx context.Context, typ, architecture, id strin
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx,
 		`UPDATE binaries SET is_default = 0
-		 WHERE type = ? AND architecture = ? AND deleted_at IS NULL`, typ, architecture)
+		 WHERE type = ? AND architecture = ? AND deleted_at IS NULL AND is_default = 1`, typ, architecture)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx,
+	result, err := tx.ExecContext(ctx,
 		`UPDATE binaries SET is_default = 1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = ? AND type = ? AND architecture = ? AND deleted_at IS NULL`, id, typ, architecture)
+		WHERE id = ? AND type = ? AND architecture = ? AND deleted_at IS NULL AND is_present = 1`,
+		id, typ, architecture)
 	if err != nil {
 		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return errs.NotFound(errs.CodeBinaryNotFound, "default binary target unavailable: "+id)
 	}
 	return tx.Commit()
 }

@@ -1182,9 +1182,9 @@ class TestImagePull:
         [
             ["alpine:3.23"],
             ["alpine", "--version", "3.23"],
-            ["unused-selector", "--type", "alpine", "--version", "3.23"],
+            ["--type", "alpine", "--version", "3.23"],
         ],
-        ids=["slug", "version", "type-override"],
+        ids=["slug", "version", "type-flag"],
     )
     def test_image_pull(self, runner_vm, image_args):
         """Cached pull flags select the exact prepared image without replacing it."""

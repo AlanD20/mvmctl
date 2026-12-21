@@ -14,6 +14,15 @@ func (adapter *directRouteNetlink) listIPv4Addresses(
 	namespaceFD int,
 	ifIndex int,
 ) ([]routeAddressObservation, error) {
+	return adapter.readIPv4Addresses(ctx, namespaceFD, ifIndex, false)
+}
+
+func (adapter *directRouteNetlink) readIPv4Addresses(
+	ctx context.Context,
+	namespaceFD int,
+	ifIndex int,
+	allowPeer bool,
+) ([]routeAddressObservation, error) {
 	data, err := marshalIfAddrMessage(ifIndex, 0, unix.RT_SCOPE_UNIVERSE)
 	if err != nil {
 		return nil, err
@@ -29,13 +38,17 @@ func (adapter *directRouteNetlink) listIPv4Addresses(
 	}
 	observations := make([]routeAddressObservation, 0, len(replies))
 	for index, reply := range replies {
-		observation, decodeErr := decodeRouteAddressMessage(reply)
+		observation, decodeErr := decodeRouteAddressObservation(reply)
 		if decodeErr != nil {
 			return nil, fmt.Errorf("decode route-address dump reply %d: %w", index, decodeErr)
 		}
-		if observation.ifIndex == ifIndex {
-			observations = append(observations, observation)
+		if observation.ifIndex != ifIndex {
+			continue
 		}
+		if !allowPeer && observation.peer.IsValid() {
+			return nil, errors.New("route-address local and address authorities differ")
+		}
+		observations = append(observations, observation)
 	}
 	return observations, nil
 }

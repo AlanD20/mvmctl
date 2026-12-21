@@ -71,10 +71,12 @@ func NewFloatingIPCmd(floatingAPI api.FloatingIPAPI, configAPI api.ConfigAPI) *c
 	}
 	list.Flags().BoolVar(&long, "long", false, "Show full listing with all columns")
 	cmd.AddCommand(list)
+	completeReservation := completeFloatingIPReservations(floatingAPI.FloatingIPList)
 	cmd.AddCommand(&cobra.Command{
-		Use:   "inspect SELECTOR",
-		Short: "Inspect a floating IP by name, ID, prefix or address",
-		Args:  cobra.ExactArgs(1),
+		Use:               "inspect SELECTOR",
+		Short:             "Inspect a floating IP by name, ID, prefix or address",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeReservation,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			item, err := floatingAPI.FloatingIPInspect(
 				cmd.Context(),
@@ -96,7 +98,8 @@ func NewFloatingIPCmd(floatingAPI api.FloatingIPAPI, configAPI api.ConfigAPI) *c
 		Short:   "Remove a floating IP reservation",
 		Long: "Remove a floating IP reservation. A full floating IP ID selects only that identity. " +
 			"Use the original full ID to retry a removal after an uncertain result.",
-		Args: cobra.ExactArgs(1),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeReservation,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !force {
 				confirmed, err := common.Cli.PromptConfirm(cmd.Context(), "Remove floating IP "+args[0]+"?", false)

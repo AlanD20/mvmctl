@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"mvmctl/internal/infra"
+	"mvmctl/internal/lib/model"
 )
 
 // The largest reviewed MMIO pool bounds protocol allocation; actual admission subtracts all devices.
@@ -52,11 +53,15 @@ func validateVMFirecrackerDeviceBudget(intent vmFirecrackerLaunchIntent) error {
 		return err
 	}
 	if intent.pciEnabled {
-		return validateManagedPCIDeviceBudget(intent)
+		return validateManagedPCITopology(intent.deviceProfile.release.architecture, intent.networkPlacement,
+			intent.cloudInit == cloudInitPresent, intent.vsockCID != nil, len(intent.volumes))
 	}
-	// Firecracker 1.16.1 reserves one legacy GSI each for VMGenID and VMClock.
-	// Every generated MMIO virtio device uses one more, including rootfs and eth0.
-	used := 2 + 1 + 1
+	// Firecracker 1.17.0 reserves one legacy GSI each for VMGenID and VMClock.
+	// Rootfs and every other configured MMIO virtio device each use one more.
+	used := 2 + 1
+	if intent.networkPlacement == model.VMNetworkPlacementManaged {
+		used++
+	}
 	var available int
 	switch intent.deviceProfile.release.architecture {
 	case "x86_64":
@@ -82,20 +87,24 @@ func validateVMFirecrackerDeviceBudget(intent vmFirecrackerLaunchIntent) error {
 	return nil
 }
 
-func validateManagedPCIDeviceBudget(intent vmFirecrackerLaunchIntent) error {
-	return validateManagedPCITopology(intent.deviceProfile.release.architecture,
-		intent.cloudInit == cloudInitPresent, intent.vsockCID != nil, len(intent.volumes))
-}
-
-func validateManagedPCITopology(architecture string, cloudInit, vsock bool, volumeCount int) error {
+func validateManagedPCITopology(
+	architecture string,
+	placement model.VMNetworkPlacement,
+	cloudInit, vsock bool,
+	volumeCount int,
+) error {
 	if volumeCount < 0 || volumeCount > managedMMIOMaxInterruptSlots {
 		return managedVMResourceValidationError("managed PCI volume count is outside the protocol bound")
 	}
-	// Firecracker 1.16.1 has one 32-slot PCI bus with slot zero reserved for its host bridge.
+	// Firecracker 1.17.0 has one 32-slot PCI bus with slot zero reserved for its host bridge.
 	// Each native block device has one queue, eth0 two, and vsock three; each also uses a
 	// configuration MSI-X vector. PCI device GSIs are separate from legacy MMIO interrupts.
-	// https://github.com/firecracker-microvm/firecracker/blob/2038188f145fb81b8d098147a10e9d9f392fd22f/src/vmm/src/pci/bus.rs
-	devices, vectors := 2+volumeCount, 2+3+2*volumeCount
+	// https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/src/vmm/src/pci/bus.rs
+	devices, vectors := 1+volumeCount, 2+2*volumeCount // rootfs and data volumes
+	if placement == model.VMNetworkPlacementManaged {
+		devices++
+		vectors += 3
+	}
 	if cloudInit {
 		devices++
 		vectors += 2

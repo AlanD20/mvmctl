@@ -99,6 +99,15 @@ func (jailer *Jailer) AcquireRelease(ctx context.Context, key ReleaseKey) (*Lock
 
 // AcquireVM acquires the Jailer VM authority for one canonical owner-bound VM identity.
 func (uid *JailerUID) AcquireVM(ctx context.Context, key VMKey) (*JailerVM, error) {
+	return uid.acquireVM(ctx, key, true)
+}
+
+// TryAcquireVM returns a nil lease and nil error when this exact VM authority is already locked.
+func (uid *JailerUID) TryAcquireVM(ctx context.Context, key VMKey) (*JailerVM, error) {
+	return uid.acquireVM(ctx, key, false)
+}
+
+func (uid *JailerUID) acquireVM(ctx context.Context, key VMKey, wait bool) (*JailerVM, error) {
 	if !isLowerHex(key.value, vmKeyLength) {
 		return nil, fmt.Errorf("authorityfs: VM key is invalid")
 	}
@@ -111,7 +120,7 @@ func (uid *JailerUID) AcquireVM(ctx context.Context, key VMKey) (*JailerVM, erro
 	if !state.active {
 		return nil, fmt.Errorf("authorityfs: Jailer UID authority is released")
 	}
-	lock, err := acquireLockMode(
+	lock, err := acquireLockWithWait(
 		ctx,
 		state.deps,
 		state.policy,
@@ -119,8 +128,9 @@ func (uid *JailerUID) AcquireVM(ctx context.Context, key VMKey) (*JailerVM, erro
 		key.value+".lock",
 		"Jailer VM",
 		!state.existingOnly,
+		wait,
 	)
-	if err != nil {
+	if err != nil || lock == nil {
 		return nil, err
 	}
 	return &JailerVM{state: &jailerVMState{
@@ -200,6 +210,12 @@ func acquireLock(
 func acquireLockMode(
 	ctx context.Context, deps dependencies, policy policy, parentFD int, name string, description string, create bool,
 ) (*Lock, error) {
+	return acquireLockWithWait(ctx, deps, policy, parentFD, name, description, create, true)
+}
+
+func acquireLockWithWait(
+	ctx context.Context, deps dependencies, policy policy, parentFD int, name, description string, create, wait bool,
+) (*Lock, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("authorityfs: acquire %s lock: %w", description, err)
 	}
@@ -258,6 +274,12 @@ func acquireLockMode(
 		}
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
 			return abort(err)
+		}
+		if !wait {
+			if err := deps.close(context.WithoutCancel(ctx), fd); err != nil {
+				return nil, fmt.Errorf("authorityfs: close busy %s lock: %w", description, err)
+			}
+			return nil, nil
 		}
 		if err := deps.waitLock(ctx); err != nil {
 			return abort(err)

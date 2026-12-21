@@ -25,7 +25,8 @@ type hostResetGuardState struct {
 	closeErr error
 }
 
-// AcquireHostResetGuard proves network quiescence without adopting or removing live state.
+// AcquireHostResetGuard reconciles exact unpublished record stages, then proves network quiescence
+// without adopting or removing live state.
 // CALLER MUST HOLD: exclusive host admission, then the Jailer global index. The caller retains
 // those guards until this guard is released; queued operations must recheck host admission afterward.
 func AcquireHostResetGuard(ctx context.Context) (_ *HostResetGuard, returnErr error) {

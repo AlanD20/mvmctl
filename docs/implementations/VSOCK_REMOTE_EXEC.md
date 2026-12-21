@@ -212,11 +212,14 @@ cache (`~/.cache/mvmctl` by default). Each record contains only `operation=vm_ex
 destination VM IDs, non-root target user, UTC start time, bounded duration, a closed result, and the
 result-consistent optional exit code. It does not contain the command, agent token, or process cause.
 
-The sink serializes record, poison, and close transitions across copied values. A short or failed write poisons the sink
-so a later record cannot be appended to an uncertain partial JSON line; validation, write, and cleanup failures are
-typed and returned. Construction rejects an effective-root caller because the user-cache pathname is not retained
-descriptor-relatively. The file remains user-modifiable and therefore is observability, not tamper-proof root
-authority.
+The sink serializes record, poison, and close transitions across copied values. Writers recover a failed append
+when they can prove and restore its original extent. An uncertain append leaves a marker on the stable lock file
+and blocks subsequent records. On a log recovery error, preserve the current file, its backups, and its lock file
+together for diagnosis. An interrupted rotation can resume when its recorded file identities still match.
+
+Validation, write, and cleanup failures are returned to the caller. Construction requires an ordinary user because
+the cache pathname is resolved in user context. The user can modify the audit files, so they serve as an
+operational record.
 
 The API relay constructs the sink and records terminal outcomes. `Record` deliberately observes the context it
 receives; the relay derives a fresh bounded context through `context.WithoutCancel` for terminal audit finalization

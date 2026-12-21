@@ -1,6 +1,7 @@
 package jailer
 
 import (
+	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/model"
 )
 
@@ -18,6 +19,8 @@ const (
 	// SnapshotRestoreNoCommitDetail is root's proof that a failed restore
 	// published no VM authority and left no live launch child or snapshot reference.
 	SnapshotRestoreNoCommitDetail = "restore_no_commit"
+	// SnapshotRestoreConfirmedDetail identifies a confirmed root restore still requiring finalization.
+	SnapshotRestoreConfirmedDetail = "root_restored"
 )
 
 // VMSnapshotRequest selects a root-controlled snapshot below one admitted cache.
@@ -59,10 +62,11 @@ type VMSnapshotRemoveResult struct {
 
 // VMSnapshotRestoreRequest selects a target identity, never captured machine or network state.
 type VMSnapshotRestoreRequest struct {
-	CacheRoot  string `json:"cache_root"`
-	SnapshotID string `json:"snapshot_id"`
-	VMID       string `json:"vm_id"`
-	Resume     bool   `json:"resume"`
+	CacheRoot   string `json:"cache_root"`
+	SnapshotID  string `json:"snapshot_id"`
+	VMID        string `json:"vm_id"`
+	Resume      bool   `json:"resume"`
+	RecoverOnly bool   `json:"recover_only,omitempty"`
 }
 
 // Validate checks canonical identities before immutable capture admission.
@@ -95,4 +99,30 @@ func validateSnapshotProjection(result model.SnapshotCaptureResult, snapshotID s
 		return err
 	}
 	return (ReleaseSlot{Version: result.ReleaseVersion, Architecture: result.ReleaseArchitecture}).Validate()
+}
+
+func validateSnapshotRestoreResult(result model.SnapshotRestoreResult, request VMSnapshotRestoreRequest) error {
+	launch := VMLaunchResult{VMID: result.VMID, PID: result.PID, StartTimeTicks: result.StartTimeTicks,
+		LaunchGeneration: result.LaunchGeneration}
+	if err := launch.validateVM(request.VMID); err != nil {
+		return err
+	}
+	if result.Configuration.Paused == request.Resume || result.Volumes == nil {
+		return instanceValidationError("snapshot restore result differs from the requested state")
+	}
+	if err := validateSnapshotProjection(result.Configuration, request.SnapshotID); err != nil {
+		return err
+	}
+	volumes := make([]vmVolumeResourceSpec, 0, len(result.Volumes))
+	for _, volume := range result.Volumes {
+		if !isCanonicalManagedResourceID(volume.GuestDriveID, 64) ||
+			volume.ID != crypto.VolumeID(request.VMID+"-"+volume.GuestDriveID, request.SnapshotID) {
+			return instanceValidationError("snapshot restore clone differs from its guest drive and target")
+		}
+		volumes = append(volumes, (VMLaunchVolume{
+			ID: volume.ID, Format: model.VolumeFormatRaw, ExpectedBytes: volume.Bytes,
+			ReadOnly: volume.ReadOnly, CacheType: volume.CacheType,
+		}).private())
+	}
+	return validateVMVolumeResourceSelection(volumes)
 }

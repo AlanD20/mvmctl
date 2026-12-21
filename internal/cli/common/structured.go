@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 
+	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
 )
 
@@ -107,6 +108,36 @@ func RecordBatch(batch *errs.BatchResult) error {
 		return errs.New("cli.batch.failed", "one or more operations failed", errs.WithClass(errs.ClassInternal))
 	}
 	return nil
+}
+
+// RecordMutationError emits the attempted targets and retains the original error.
+func RecordMutationError(err error) bool {
+	var batch *results.MutationBatchError
+	if !StructuredOutput() || !errors.As(err, &batch) {
+		return false
+	}
+	type item struct {
+		ID     string                 `json:"id"`
+		Name   string                 `json:"name,omitempty"`
+		Effect results.MutationEffect `json:"effect"`
+		Error  *OutputError           `json:"error"`
+	}
+	data := struct {
+		Items []item `json:"items"`
+	}{Items: make([]item, 0, len(batch.Outcomes))}
+	completed := false
+	for _, outcome := range batch.Outcomes {
+		data.Items = append(data.Items, item{
+			ID: outcome.ID, Name: outcome.Name, Effect: outcome.Effect, Error: outputError(outcome.Err),
+		})
+		completed = completed || outcome.Effect == results.MutationAcknowledged
+	}
+	if completed {
+		RecordPartialResult(data)
+	} else {
+		RecordResult(data)
+	}
+	return true
 }
 
 // UnsupportedOutput rejects commands whose terminal or raw stream protocol

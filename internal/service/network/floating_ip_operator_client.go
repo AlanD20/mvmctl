@@ -19,7 +19,14 @@ func (client *FloatingIPClient) AssociateFloatingIP(
 	if err != nil {
 		return FloatingIPResult{}, err
 	}
-	if err := validateFloatingIPOperatorResult(result, request.ID, request.NetworkID, request.VMID, request.ExpectedGeneration); err != nil {
+	if err := validateFloatingIPOperatorResult(
+		result,
+		request.ID,
+		request.NetworkID,
+		request.VMID,
+		request.ExpectedGeneration,
+		true,
+	); err != nil {
 		return FloatingIPResult{}, floatingIPResponseError(true, true, err)
 	}
 	return result, nil
@@ -42,7 +49,14 @@ func (client *FloatingIPClient) TransferFloatingIP(
 	if err != nil {
 		return FloatingIPResult{}, err
 	}
-	if err := validateFloatingIPOperatorResult(result, request.ID, request.NetworkID, request.VMID, request.ExpectedGeneration); err != nil {
+	if err := validateFloatingIPOperatorResult(
+		result,
+		request.ID,
+		request.NetworkID,
+		request.VMID,
+		request.ExpectedGeneration,
+		false,
+	); err != nil {
 		return FloatingIPResult{}, floatingIPResponseError(true, true, err)
 	}
 	return result, nil
@@ -65,22 +79,33 @@ func (client *FloatingIPClient) ReleaseFloatingIP(
 	if err != nil {
 		return FloatingIPResult{}, err
 	}
-	if err := validateFloatingIPOperatorResult(result, request.ID, request.NetworkID, "", request.ExpectedGeneration); err != nil {
+	if err := validateFloatingIPOperatorResult(
+		result,
+		request.ID,
+		request.NetworkID,
+		"",
+		request.ExpectedGeneration,
+		false,
+	); err != nil {
 		return FloatingIPResult{}, floatingIPResponseError(true, true, err)
 	}
 	return result, nil
 }
 
-func validateFloatingIPOperatorResult(result FloatingIPResult, id, networkID, vmID string, generation uint64) error {
+func validateFloatingIPOperatorResult(
+	result FloatingIPResult, id, networkID, vmID string, generation uint64, associationReplay bool,
+) error {
 	if err := result.validate(networkID); err != nil {
 		return err
 	}
-	if result.ID != id || result.Retired || generation == ^uint64(0) || result.Generation != generation+1 ||
-		result.OwnerVMID != vmID {
+	advanced := generation != ^uint64(0) && result.Generation == generation+1
+	replayed := associationReplay && result.Generation == generation
+	if result.ID != id || result.Retired || !(advanced || replayed) || result.OwnerVMID != vmID {
 		return networkAuthorityValidationError("floating-IP ownership acknowledgement differs from request")
 	}
 	if vmID != "" &&
-		(result.OwnerOrigin != "operator" || result.Lifetime != "persistent" || result.AuthorityState != "active" || result.AliasSynchronization != "synchronized") {
+		(result.Phase != "owned" || result.OwnerOrigin != "operator" || result.Lifetime != "persistent" ||
+			result.AuthorityState != "active" || result.AliasSynchronization != "synchronized") {
 		return networkAuthorityValidationError("floating-IP ownership acknowledgement is incomplete")
 	}
 	if vmID == "" && (result.Phase != "unassociated" || result.AuthorityState != "absent") {

@@ -376,6 +376,35 @@ func (store *generationRecordStore) create(
 	return proof, nil
 }
 
+// sealGenerationRecord confirms the retained inode and contents on both sides of the directory sync.
+func (store *generationRecordStore) sealGenerationRecord(
+	ctx context.Context, expected generationRecord, evidence generationRecordFileEvidence,
+) error {
+	state := store.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.active {
+		return generationAuthorityError("firewall generation record store is released", nil, nil)
+	}
+	verify := func() error {
+		record, proof, found, err := readGenerationRecord(ctx, state.deps, state.policy, state.directory)
+		if err != nil {
+			return err
+		}
+		if !found || proof != evidence || !generationRecordsEqual(record, expected) {
+			return generationAuthorityError("firewall generation authority changed while sealing", nil, nil)
+		}
+		return nil
+	}
+	if err := verify(); err != nil {
+		return err
+	}
+	if err := state.syncPublication(ctx); err != nil {
+		return err
+	}
+	return verify()
+}
+
 func (store *generationRecordStore) replace(
 	ctx context.Context,
 	expected generationRecord,

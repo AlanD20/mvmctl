@@ -32,8 +32,7 @@ func TestVolumeRemoveChecksEverySharedReferenceBeforeEffects(t *testing.T) {
 
 	for _, status := range []model.VMStatus{model.VMStatusRunning, model.VMStatusPaused, model.VMStatusStarting} {
 		t.Run(string(status), func(t *testing.T) {
-			observe := func(_ context.Context, vms []*model.VMItem, persist bool) error {
-				assert.False(t, persist)
+			observe := func(_ context.Context, vms []*model.VMItem) error {
 				var ids []string
 				for _, item := range vms {
 					ids = append(ids, item.ID)
@@ -151,7 +150,7 @@ func TestVolumeRemoveFencesAttachmentBeforeUncertainReceiverStarts(t *testing.T)
 			return nil
 		})
 	require.ErrorContains(t, err, "volume removal is pending")
-	err = peer.Repos.Volume.GrowConfiguredVolume(ctx, vol.ID, func(context.Context) (int64, error) {
+	err = peer.Repos.Volume.GrowConfiguredVolume(ctx, vol.ID, func(context.Context, []*model.VMItem) (int64, error) {
 		t.Error("pending volume attempted root growth")
 		return 4096, nil
 	})
@@ -166,7 +165,8 @@ func TestVolumeRemoveFencesAttachmentBeforeUncertainReceiverStarts(t *testing.T)
 	completed.PID, completed.Status, completed.VolumeIDs = 1234, model.VMStatusPaused, db.StringSlice{vol.ID}
 	clone := *vol
 	clone.VMID, clone.Status = &completed.ID, model.VolumeStatusAttached
-	require.Error(t, peer.Repos.VM.RecordSnapshotRestore(ctx, &completed, []model.VolumeItem{clone}))
+	require.Error(t, peer.Repos.VM.RecordSnapshotRestore(ctx, &completed, []model.VolumeItem{clone},
+		func(context.Context) error { return nil }))
 	current, err := peer.Repos.VM.Get(ctx, stagedRestore.ID)
 	require.NoError(t, err)
 	require.NotNil(t, current)
@@ -201,7 +201,7 @@ func volumeRemovalPeer(t *testing.T, database *sqlx.DB) *Operation {
 	return &Operation{Repos: Repos{Volume: volume.NewRepository(peer), VM: vm.NewRepository(peer)}}
 }
 
-func observeVolumeRemovalStopped(_ context.Context, items []*model.VMItem, _ bool) error {
+func observeVolumeRemovalStopped(_ context.Context, items []*model.VMItem) error {
 	for _, item := range items {
 		item.Status = model.VMStatusStopped
 	}
@@ -252,4 +252,27 @@ func assertVolumeRemovalProjection(
 		assert.Equal(t, volumeIDs, item.VolumeIDs, "volume IDs for %s", id)
 		assert.Equal(t, model.VMStatusRunning, item.Status, "persisted runtime status for %s", id)
 	}
+}
+
+func TestVolumeRemoveRechecksCreationIdentityUnderWriter(t *testing.T) {
+	ctx := t.Context()
+	op, database, selected := volumeRemovalFixture(t)
+	replacementTime := "2026-07-14T16:34:12Z"
+	require.NotEqual(t, replacementTime, selected.CreatedAt)
+	_, err := database.ExecContext(ctx, `UPDATE volumes SET created_at = ? WHERE id = ?`, replacementTime, selected.ID)
+	require.NoError(t, err)
+
+	err = op.removeVolume(ctx, selected, true, observeVolumeRemovalStopped, func(context.Context, string) error {
+		t.Error("replacement volume must not reach backing removal")
+		return nil
+	})
+	require.ErrorContains(t, err, "selected volume was replaced")
+	assert.Equal(t, errs.ClassConflict, errs.AsDomainError(err).Class)
+	require.NoError(t, op.Repos.Volume.RequireNoPendingRemoval(ctx, selected.ID))
+	stored, err := op.Repos.Volume.Get(ctx, selected.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, replacementTime, stored.CreatedAt)
+	assertVolumeRemovalProjection(t, op, selected, true,
+		db.StringSlice{"before", selected.ID, "after", selected.ID}, db.StringSlice{selected.ID})
 }

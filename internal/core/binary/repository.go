@@ -9,7 +9,7 @@ import (
 // Repository defines the persistence contract for binary items.
 type Repository interface {
 	// Get returns a binary by its full 64-char ID, or nil if not found.
-	Get(ctx context.Context, id string) (*model.BinaryItem, error)
+	Get(ctx context.Context, id string, includeDeleted ...bool) (*model.BinaryItem, error)
 	// FindByPrefix returns all binaries whose ID starts with prefix.
 	FindByPrefix(
 		ctx context.Context,

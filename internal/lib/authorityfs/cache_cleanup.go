@@ -166,18 +166,15 @@ func (cache *CacheCleanup) checkBinding(ctx context.Context) error {
 }
 
 func sameCacheEntry(first, second int) (bool, error) {
-	const mask = unix.STATX_INO | unix.STATX_MNT_ID
-	var a, b unix.Statx_t
-	if err := unix.Statx(first, "", unix.AT_EMPTY_PATH, mask, &a); err != nil {
+	a, err := readCacheCleanupIdentity(first)
+	if err != nil {
 		return false, err
 	}
-	if err := unix.Statx(second, "", unix.AT_EMPTY_PATH, mask, &b); err != nil {
+	b, err := readCacheCleanupIdentity(second)
+	if err != nil {
 		return false, err
 	}
-	if a.Mask&mask != mask || b.Mask&mask != mask {
-		return false, fmt.Errorf("kernel did not report cache entry identity")
-	}
-	return a.Ino == b.Ino && a.Mnt_id == b.Mnt_id, nil
+	return a == b, nil
 }
 
 // PruneArtifacts handles the fixed service binary and appliance directories.

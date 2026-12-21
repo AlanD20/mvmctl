@@ -122,21 +122,32 @@ func (r *VolumeRepo) RemoveConfiguredVolume(
 	return errs.New(errs.CodeDatabaseError, "volume-only test repository cannot remove VM references")
 }
 
+func (r *VolumeRepo) ClaimLiveMutation(ctx context.Context, _, _ string) (func(), error) {
+	return func() {}, ctx.Err()
+}
+
 func (r *VolumeRepo) RequireNoPendingRemoval(ctx context.Context, _ string) error { return ctx.Err() }
 
 func (r *VolumeRepo) GrowConfiguredVolume(
 	ctx context.Context,
 	id string,
-	grow func(context.Context) (int64, error),
+	grow func(context.Context, []*model.VMItem) (int64, error),
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	size, err := grow(ctx)
+	size, err := grow(ctx, nil)
 	if err != nil {
 		return err
 	}
 	return r.UpdateSize(ctx, id, size)
+}
+
+func (r *VolumeRepo) RelaunchConfiguredVM(
+	context.Context, string, func(context.Context, model.VMStatus, []*model.VolumeItem) (*model.VMItem, error),
+	func(context.Context) error,
+) error {
+	return errs.New(errs.CodeDatabaseError, "volume-only test repository cannot relaunch a managed VM")
 }
 
 func (r *VolumeRepo) AttachConfiguredVolumes(

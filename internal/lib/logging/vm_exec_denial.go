@@ -35,7 +35,10 @@ type VMExecDenialRecord struct {
 	Reason              VMExecDenialReason
 }
 
+const redactedVMExecDestination = "[redacted]"
+
 // RecordDenial appends one closed pre-authorization denial to the same dedicated audit log.
+// An unresolved wire selector outside the log metadata grammar is projected to a fixed redaction.
 func (sink *VMExecAuditSink) RecordDenial(ctx context.Context, record VMExecDenialRecord) error {
 	if err := validateVMExecAuditContext(ctx); err != nil {
 		return err
@@ -55,6 +58,9 @@ func (sink *VMExecAuditSink) RecordDenial(ctx context.Context, record VMExecDeni
 	}
 	if sink.lifecycle.poisonErr != nil {
 		return sink.lifecycle.poisonErr
+	}
+	if record.Reason == VMExecDestinationUnresolved && !isVMExecDenialSelector(record.DestinationSelector) {
+		record.DestinationSelector = redactedVMExecDestination
 	}
 	if err := validateVMExecDenialRecord(record); err != nil {
 		return err
@@ -99,15 +105,9 @@ func validateVMExecDenialRecord(record VMExecDenialRecord) error {
 	if record.Reason != VMExecDestinationUnresolved && record.Reason != VMExecDestinationIsSource {
 		return vmExecAuditInvalid("vm-exec denial reason is invalid")
 	}
-	// Only selector syntax is observable. Arbitrary request text, commands, and tokens stay redacted.
-	selector := record.DestinationSelector
-	if len(selector) < 1 || len(selector) > 64 || strings.ContainsAny(selector, " \t\r\n/") {
+	if (record.Reason != VMExecDestinationUnresolved || record.DestinationSelector != redactedVMExecDestination) &&
+		!isVMExecDenialSelector(record.DestinationSelector) {
 		return vmExecAuditInvalid("vm-exec denial destination selector is invalid")
-	}
-	if !validators.IsIPAddress(selector) && !validators.ValidMACRegex.MatchString(selector) {
-		if err := validators.EntityName(selector, "VM", 63); err != nil {
-			return vmExecAuditInvalid("vm-exec denial destination selector is invalid")
-		}
 	}
 	if record.TargetUser == "root" || len(record.TargetUser) > 32 {
 		return vmExecAuditInvalid("vm-exec denial requires a non-root target user")
@@ -119,4 +119,13 @@ func validateVMExecDenialRecord(record VMExecDenialRecord) error {
 		return vmExecAuditInvalid("vm-exec denial timing is invalid")
 	}
 	return nil
+}
+
+// Only selector syntax is observable. Arbitrary request text, commands, and tokens stay redacted.
+func isVMExecDenialSelector(selector string) bool {
+	if len(selector) < 1 || len(selector) > 64 || strings.ContainsAny(selector, " \t\r\n/") {
+		return false
+	}
+	return validators.IsIPAddress(selector) || validators.ValidMACRegex.MatchString(selector) ||
+		validators.EntityName(selector, "VM", 63) == nil
 }

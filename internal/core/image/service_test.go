@@ -88,8 +88,18 @@ func TestExtractVMRootfsImage_UnrecognizedWholeImagePreservesExport(t *testing.T
 // keeping the service hermetic.
 type fakeRepo struct{}
 
+func (fakeRepo) RetireForPrune(
+	context.Context, *model.ImageItem, bool, func(context.Context, *model.ImageItem) error,
+) (bool, bool, error) {
+	return false, false, nil
+}
+
 func (fakeRepo) SaveImported(context.Context, *model.ImageItem) (bool, error) {
 	return false, fmt.Errorf("persistence is not supported by this service fixture")
+}
+
+func (fakeRepo) SaveResumedImport(context.Context, *model.ImageItem, string) error {
+	return fmt.Errorf("persistence is not supported by this service fixture")
 }
 
 func (fakeRepo) SavePulled(context.Context, *model.ImageItem) (bool, error) {

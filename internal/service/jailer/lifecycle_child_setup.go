@@ -103,6 +103,9 @@ func (lease *launchLease) sendChildSetup(
 	if err != nil {
 		return err
 	}
+	if state.record.launch.jailTree == nil || state.record.launch.jailTree.Directory != nil {
+		return instanceStateError(state.record.vmID, "launch child tree reservation is unavailable")
+	}
 	plan := launchChildPlan{
 		FirecrackerSHA256: state.record.launch.release.firecrackerSHA256,
 		JailerSHA256:      state.record.launch.release.jailerSHA256,
@@ -112,6 +115,7 @@ func (lease *launchLease) sendChildSetup(
 		NetworkPlacement:  state.record.launch.networkPlacement,
 		HostBootID:        state.record.launch.hostBootID,
 		LaunchGeneration:  state.record.launchGeneration,
+		JailTreeToken:     state.record.launch.jailTree.Token,
 		PCIEnabled:        resources.pciEnabled,
 		NestedVirt:        resources.nestedVirt,
 		Schema:            1,
@@ -178,10 +182,10 @@ func (lease *launchLease) sendChildSetup(
 	if plan.Metrics {
 		fds = append(fds, metricsFD)
 	}
-	for index, volume := range resources.volumes {
-		guestID := string(volume.spec.id)
-		if resources.restoredSnapshot != nil {
-			guestID = resources.restoredSnapshot.volumes[index].guestDriveID
+	for _, volume := range resources.volumes {
+		guestID := volume.guestDriveID
+		if guestID == "" {
+			guestID = string(volume.spec.id)
 		}
 		plan.GuestDriveIDs = append(plan.GuestDriveIDs, guestID)
 		binding, err := resources.protectedBackings.volumes[volume.spec.id].Binding(ctx)
@@ -197,8 +201,12 @@ func (lease *launchLease) sendChildSetup(
 			return instanceStateError(state.record.vmID, "pinned volume changed before child handoff")
 		}
 		plan.Volumes = append(plan.Volumes, VMLaunchVolume{
-			ID: string(volume.spec.id), Format: model.VolumeFormatRaw, ExpectedBytes: volume.spec.expectedBytes,
-			ReadOnly: volume.spec.access == vmVolumeReadOnly, CacheType: volume.spec.cacheType,
+			ID:            string(volume.spec.id),
+			Format:        model.VolumeFormatRaw,
+			ExpectedBytes: volume.spec.expectedBytes,
+			ReadOnly:      volume.spec.access == vmVolumeReadOnly,
+			Shareable:     volume.spec.shareable,
+			CacheType:     volume.spec.cacheType,
 		})
 		fds = append(fds, volume.fd)
 	}

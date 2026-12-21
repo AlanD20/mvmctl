@@ -126,7 +126,7 @@ func collectKernelObservationSnapshot(
 
 		// These four Linux dump handlers honor their table attribute. The strict decoder still verifies every returned
 		// rule identity and fails closed on any set, object, or flowtable reply.
-		dumpKinds := [...]kernelSnapshotDumpKind{
+		dumpKinds := [kernelObservationTableDumpCount]kernelSnapshotDumpKind{
 			{
 				requestType: unix.NFT_MSG_GETRULE, tableAttribute: unix.NFTA_RULE_TABLE,
 				replyFlags: netlink.Multi | netlink.Append,

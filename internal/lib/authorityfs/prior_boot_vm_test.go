@@ -1,6 +1,7 @@
 package authorityfs
 
 import (
+	"encoding/base64"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,13 +12,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+
+	"mvmctl/internal/lib/instancerecord"
 )
 
-// This record is written in the production schema-6 shape independently of
+// This record is written in the production schema-7 shape independently of
 // Jailer's encoder, so a writer and reader cannot share the same field bug.
-const priorBootSchemaSixCleaning = `{"schema_version":6,"owner_uid":1000,` +
+const priorBootSchemaSevenCleaning = `{"schema_version":7,"owner_uid":1000,` +
 	`"vm_id":"0123456789abcdef0123456789abcdef","network_placement":"managed",` +
-	`"lifecycle":"cleaning","launch_generation":1,"cleanup_generation":1,"launch":{` +
+	`"lifecycle":"cleaning","retirement":"none","launch_generation":1,"cleanup_generation":1,"launch":{` +
 	`"owner_gid":1001,"network_placement":"managed","execution_identity":{"uid":2000,"gid":2001},` +
 	`"snapshot_id":"","cache_locator":"/home/caller/mvmctl",` +
 	`"host_boot_id":"123e4567-e89b-42d3-a456-426614174001","pid":4242,"start_time_ticks":987654,` +
@@ -35,13 +38,15 @@ func TestReadPriorBootRecordSharedStateBase(t *testing.T) {
 	}
 	const fixtureMarker = "MVM_TEST_PRIOR_BOOT_RECORD_ROOT"
 	for name, tc := range map[string]struct {
-		baseMode      os.FileMode
-		instancesMode os.FileMode
-		recordMode    os.FileMode
-		refused       bool
-		mountCrossing bool
+		baseMode        os.FileMode
+		instancesMode   os.FileMode
+		recordMode      os.FileMode
+		refused         bool
+		mountCrossing   bool
+		snapshotReceipt bool
 	}{
 		"safe_shared_base":         {baseMode: 0755, instancesMode: 0700, recordMode: 0600},
+		"large_snapshot_receipt":   {baseMode: 0755, instancesMode: 0700, recordMode: 0600, snapshotReceipt: true},
 		"writable_shared_base":     {baseMode: 0777, instancesMode: 0700, recordMode: 0600, refused: true},
 		"nonprivate_instances":     {baseMode: 0700, instancesMode: 0755, recordMode: 0600, refused: true},
 		"nonprivate_record":        {baseMode: 0700, instancesMode: 0700, recordMode: 0644, refused: true},
@@ -58,7 +63,7 @@ func TestReadPriorBootRecordSharedStateBase(t *testing.T) {
 						unix.MS_NODEV|unix.MS_NOSUID|unix.MS_NOEXEC, "size=1m,mode=700"))
 					require.NoError(t, os.Mkdir(filepath.Join(instances, "1000"), 0700))
 					require.NoError(t, os.WriteFile(filepath.Join(instances,
-						"1000/0123456789abcdef0123456789abcdef.json"), []byte(priorBootSchemaSixCleaning), 0600))
+						"1000/0123456789abcdef0123456789abcdef.json"), []byte(priorBootSchemaSevenCleaning), 0600))
 				}
 				require.NoError(t, unix.Chroot(root))
 				require.NoError(t, os.Chdir("/"))
@@ -77,7 +82,7 @@ func TestReadPriorBootRecordSharedStateBase(t *testing.T) {
 					return
 				}
 				assert.Equal(t, "0123456789abcdef0123456789abcdef", got.VMID)
-				assert.Equal(t, "cleaning", got.Lifecycle)
+				assert.Equal(t, instancerecord.Cleaning, got.Lifecycle)
 				assert.Equal(t, uint64(1), got.CleanupGeneration)
 				return
 			}
@@ -87,7 +92,12 @@ func TestReadPriorBootRecordSharedStateBase(t *testing.T) {
 			require.NoError(t, os.Chmod(filepath.Dir(instances), tc.baseMode))
 			require.NoError(t, os.Chmod(instances, tc.instancesMode))
 			recordPath := filepath.Join(instances, "1000/0123456789abcdef0123456789abcdef.json")
-			require.NoError(t, os.WriteFile(recordPath, []byte(priorBootSchemaSixCleaning), tc.recordMode))
+			raw := priorBootSchemaSevenCleaning
+			if tc.snapshotReceipt {
+				raw = priorBootSnapshotFixture(strings.Repeat("A", instancerecord.MaxRecordBytes))
+				require.Greater(t, len(raw), instancerecord.MaxRecordBytes)
+			}
+			require.NoError(t, os.WriteFile(recordPath, []byte(raw), tc.recordMode))
 			require.NoError(t, os.Chmod(recordPath, tc.recordMode))
 			command := exec.CommandContext(t.Context(), os.Args[0],
 				"-test.run=^TestReadPriorBootRecordSharedStateBase$/^"+name+"$", "-test.v")
@@ -101,12 +111,12 @@ func TestReadPriorBootRecordSharedStateBase(t *testing.T) {
 	}
 }
 
-func TestDecodePriorBootSchemaSixCleaning(t *testing.T) {
+func TestDecodePriorBootSchemaSevenCleaning(t *testing.T) {
 	t.Parallel()
 	key, err := NewVMKey("0123456789abcdef0123456789abcdef")
 	require.NoError(t, err)
 
-	withOutputs := strings.Replace(priorBootSchemaSixCleaning,
+	withOutputs := strings.Replace(priorBootSchemaSevenCleaning,
 		`"snapshot_id":""`,
 		`"snapshot_id":"","output_identity":{"log":{"device":71,"inode":72},`+
 			`"metrics":{"device":73,"inode":74}}`, 1)
@@ -115,40 +125,45 @@ func TestDecodePriorBootSchemaSixCleaning(t *testing.T) {
 		placement string
 		outputs   bool
 	}{
-		"cleaning_from_managed_launch": {raw: priorBootSchemaSixCleaning, placement: "managed"},
+		"cleaning_from_managed_launch": {raw: priorBootSchemaSevenCleaning, placement: "managed"},
 		"cleaning_from_networkless_launch": {
-			raw: strings.ReplaceAll(priorBootSchemaSixCleaning, `"network_placement":"managed"`,
+			raw: strings.ReplaceAll(priorBootSchemaSevenCleaning, `"network_placement":"managed"`,
 				`"network_placement":"networkless"`),
 			placement: "networkless",
 		},
 		"cleaning_with_output_identity": {raw: withOutputs, placement: "managed", outputs: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, err := decodePriorBootRecord([]byte(tc.raw), 1000, key)
+			got, err := instancerecord.DecodeCleaning([]byte(tc.raw), 1000, key.value)
 			require.NoError(t, err)
-			assert.Equal(t, uint32(6), got.SchemaVersion)
+			assert.Equal(t, uint32(7), got.SchemaVersion)
 			assert.Equal(t, uint32(1000), got.OwnerUID)
 			assert.Equal(t, key.value, got.VMID)
-			assert.Equal(t, tc.placement, got.NetworkPlacement)
-			assert.Equal(t, tc.placement, got.Launch.NetworkPlacement)
-			assert.Equal(t, "cleaning", got.Lifecycle)
+			assert.Equal(t, tc.placement, string(got.NetworkPlacement))
+			assert.Equal(t, tc.placement, string(got.Launch.NetworkPlacement))
+			assert.Equal(t, instancerecord.Cleaning, got.Lifecycle)
 			assert.Equal(t, uint64(1), got.LaunchGeneration)
 			assert.Equal(t, uint64(1), got.CleanupGeneration)
 			assert.Equal(t, "123e4567-e89b-42d3-a456-426614174001", got.Launch.HostBootID)
 			assert.Equal(t, "/home/caller/mvmctl", got.Launch.CacheLocator)
-			assert.Equal(t, `{"uid":2000,"gid":2001}`, string(got.Launch.ExecutionIdentity))
+			assert.Equal(t, instancerecord.ExecutionIdentity{UID: 2000, GID: 2001}, got.Launch.ExecutionIdentity)
 			if tc.outputs {
-				assert.Equal(t, `{"log":{"device":71,"inode":72},"metrics":{"device":73,"inode":74}}`,
-					string(got.Launch.OutputIdentity))
+				require.NotNil(t, got.Launch.OutputIdentity)
+				assert.Equal(t, instancerecord.ObjectIdentity{Device: 71, Inode: 72}, got.Launch.OutputIdentity.Log)
+				assert.Equal(
+					t,
+					&instancerecord.ObjectIdentity{Device: 73, Inode: 74},
+					got.Launch.OutputIdentity.Metrics,
+				)
 			} else {
-				assert.Empty(t, got.Launch.OutputIdentity)
+				assert.Nil(t, got.Launch.OutputIdentity)
 			}
-			assert.Empty(t, got.Active)
+			assert.Nil(t, got.Active)
 		})
 	}
 }
 
-func TestDecodePriorBootSchemaSixCleaningFromActive(t *testing.T) {
+func TestDecodePriorBootSchemaSevenCleaningFromActive(t *testing.T) {
 	t.Parallel()
 	key, err := NewVMKey("0123456789abcdef0123456789abcdef")
 	require.NoError(t, err)
@@ -168,7 +183,7 @@ func TestDecodePriorBootSchemaSixCleaningFromActive(t *testing.T) {
 		`"sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}`
 	for _, lifecycle := range []string{"absent", "running", "stopping", "stopped"} {
 		t.Run(lifecycle, func(t *testing.T) {
-			launchRaw, activeRaw := priorBootSchemaSixCleaning, active
+			launchRaw, activeRaw := priorBootSchemaSevenCleaning, active
 			if lifecycle != "absent" {
 				launchRaw = strings.Replace(launchRaw, `"relay":{"kind":"absent"}`,
 					`"relay":{"kind":"present","pid":4243,"start_time_ticks":987655}`, 1)
@@ -177,11 +192,17 @@ func TestDecodePriorBootSchemaSixCleaningFromActive(t *testing.T) {
 				activeRaw = strings.Replace(activeRaw, `{"kind":"absent"}`, relayRaw, 1)
 			}
 			raw := strings.TrimSuffix(launchRaw, "}") + `,"active":` + activeRaw + "}"
-			got, err := decodePriorBootRecord([]byte(raw), 1000, key)
+			got, err := instancerecord.DecodeCleaning([]byte(raw), 1000, key.value)
 			require.NoError(t, err)
-			assert.Equal(t, uint32(6), got.SchemaVersion)
-			// The projection retains active evidence without interpreting its relay lifecycle.
-			assert.Equal(t, activeRaw, string(got.Active))
+			assert.Equal(t, uint32(7), got.SchemaVersion)
+			require.NotNil(t, got.Active)
+			assert.Equal(t, instancerecord.ObjectIdentity{Device: 43, Inode: 44}, got.Active.JailRoot)
+			if lifecycle == "absent" {
+				assert.Nil(t, got.Active.Relay.Lifecycle)
+				return
+			}
+			require.NotNil(t, got.Active.Relay.Lifecycle)
+			assert.Equal(t, lifecycle, string(*got.Active.Relay.Lifecycle))
 		})
 	}
 }
@@ -192,30 +213,89 @@ func TestDecodePriorBootRecordRejectsInvalidBinding(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := map[string]string{
-		"schema_three": strings.Replace(priorBootSchemaSixCleaning, `"schema_version":6`, `"schema_version":3`, 1),
-		"schema_four":  strings.Replace(priorBootSchemaSixCleaning, `"schema_version":6`, `"schema_version":4`, 1),
-		"schema_five":  strings.Replace(priorBootSchemaSixCleaning, `"schema_version":6`, `"schema_version":5`, 1),
-		"schema_seven": strings.Replace(priorBootSchemaSixCleaning, `"schema_version":6`, `"schema_version":7`, 1),
-		"unknown_record_field": strings.Replace(priorBootSchemaSixCleaning, `"lifecycle":"cleaning"`,
+		"legacy_schema": strings.Replace(priorBootSchemaSevenCleaning, `"schema_version":7`, `"schema_version":6`, 1),
+		"future_schema": strings.Replace(priorBootSchemaSevenCleaning, `"schema_version":7`, `"schema_version":8`, 1),
+		"wrong_owner":   strings.Replace(priorBootSchemaSevenCleaning, `"owner_uid":1000`, `"owner_uid":2000`, 1),
+		"wrong_vm": strings.Replace(priorBootSchemaSevenCleaning,
+			`"0123456789abcdef0123456789abcdef"`, `"0123456789abcdef0123456789abcdee"`, 1),
+		"wrong_generation": strings.Replace(priorBootSchemaSevenCleaning, `"cleanup_generation":1`,
+			`"cleanup_generation":2`, 1),
+		"not_cleaning": strings.Replace(
+			priorBootSchemaSevenCleaning,
+			`"lifecycle":"cleaning"`,
+			`"lifecycle":"launching"`,
+			1,
+		),
+		"missing_retirement": strings.Replace(priorBootSchemaSevenCleaning, `"retirement":"none",`, "", 1),
+		"unknown_retirement": strings.Replace(
+			priorBootSchemaSevenCleaning,
+			`"retirement":"none"`,
+			`"retirement":"unknown"`,
+			1,
+		),
+		"completed_retirement": strings.Replace(priorBootSchemaSevenCleaning,
+			`"retirement":"none"`, `"retirement":"complete"`, 1),
+		"unexpected_stopped_release": strings.Replace(priorBootSchemaSevenCleaning, `"launch":`,
+			`"stopped_release":{},"launch":`, 1),
+		"unknown_nested_field": strings.Replace(priorBootSchemaSevenCleaning, `"execution_identity":{"uid":`,
+			`"execution_identity":{"future":1,"uid":`, 1),
+		"null_nested_object": strings.Replace(
+			priorBootSchemaSevenCleaning,
+			`"execution_identity":{"uid":2000,"gid":2001}`,
+			`"execution_identity":null`,
+			1,
+		),
+		"bad_boot_id": strings.Replace(priorBootSchemaSevenCleaning, `123e4567-e89b-42d3-a456-426614174001`,
+			`00000000-0000-0000-0000-000000000000`, 1),
+		"unknown_record_field": strings.Replace(priorBootSchemaSevenCleaning, `"lifecycle":"cleaning"`,
 			`"future":1,"lifecycle":"cleaning"`, 1),
-		"unknown_launch_field": strings.Replace(priorBootSchemaSixCleaning, `"cache_locator":`,
+		"unknown_launch_field": strings.Replace(priorBootSchemaSevenCleaning, `"cache_locator":`,
 			`"future":1,"cache_locator":`, 1),
-		"placement_mismatch": strings.Replace(priorBootSchemaSixCleaning,
+		"placement_mismatch": strings.Replace(priorBootSchemaSevenCleaning,
 			`"owner_gid":1001,"network_placement":"managed"`,
 			`"owner_gid":1001,"network_placement":"networkless"`, 1),
-		"missing_execution_identity": strings.Replace(priorBootSchemaSixCleaning,
+		"missing_execution_identity": strings.Replace(priorBootSchemaSevenCleaning,
 			`"execution_identity":{"uid":2000,"gid":2001},`, "", 1),
-		"missing_cache_locator": strings.Replace(priorBootSchemaSixCleaning,
+		"missing_cache_locator": strings.Replace(priorBootSchemaSevenCleaning,
 			`"cache_locator":"/home/caller/mvmctl",`, "", 1),
-		"duplicate_boot_id": strings.Replace(priorBootSchemaSixCleaning, `"host_boot_id":`,
+		"duplicate_boot_id": strings.Replace(priorBootSchemaSevenCleaning, `"host_boot_id":`,
 			`"host_boot_id":"123e4567-e89b-42d3-a456-426614174002","host_boot_id":`, 1),
-		"case_folded_field": strings.Replace(priorBootSchemaSixCleaning, `"host_boot_id":`, `"HOST_BOOT_ID":`, 1),
-		"trailing_value":    priorBootSchemaSixCleaning + ` {}`,
+		"case_folded_field": strings.Replace(priorBootSchemaSevenCleaning, `"host_boot_id":`, `"HOST_BOOT_ID":`, 1),
+		"trailing_value":    priorBootSchemaSevenCleaning + ` {}`,
 	}
 	for name, raw := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, err := decodePriorBootRecord([]byte(raw), 1000, key)
+			_, err := instancerecord.DecodeCleaning([]byte(raw), 1000, key.value)
 			assert.Error(t, err)
 		})
 	}
+}
+
+func TestDecodePriorBootSnapshotReceiptBounds(t *testing.T) {
+	t.Parallel()
+	key, err := NewVMKey("0123456789abcdef0123456789abcdef")
+	require.NoError(t, err)
+
+	maxReceipt := base64.RawStdEncoding.EncodedLen(instancerecord.SnapshotRestoreReceiptMaxBytes)
+	withReceipt := priorBootSnapshotFixture(strings.Repeat("A", maxReceipt))
+	got, err := instancerecord.DecodeCleaning([]byte(withReceipt), 1000, key.value)
+	require.NoError(t, err)
+	assert.Len(t, got.Launch.SnapshotRestoreReceipt, maxReceipt)
+
+	for name, raw := range map[string]string{
+		"record_too_large_without_receipt": priorBootSchemaSevenCleaning + strings.Repeat(" ", instancerecord.MaxRecordBytes),
+		"receipt_too_large":                priorBootSnapshotFixture(strings.Repeat("A", maxReceipt+1)),
+		"record_too_large_with_receipt":    withReceipt + strings.Repeat(" ", instancerecord.MaxSnapshotRecordBytes-len(withReceipt)+1),
+		"receipt_without_snapshot":         strings.Replace(withReceipt, strings.Repeat("a", 64), "", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := instancerecord.DecodeCleaning([]byte(raw), 1000, key.value)
+			assert.Error(t, err)
+		})
+	}
+}
+
+func priorBootSnapshotFixture(receipt string) string {
+	return strings.Replace(priorBootSchemaSevenCleaning, `"snapshot_id":""`,
+		`"snapshot_id":"`+strings.Repeat("a", 64)+`","snapshot_restore_receipt":"`+receipt+`"`, 1)
 }

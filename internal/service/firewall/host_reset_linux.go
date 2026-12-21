@@ -109,36 +109,12 @@ func AcquireHostResetGuard(ctx context.Context) (_ *HostResetGuard, returnErr er
 		}
 		return guard, nil
 	}
-	if !recordFound || !intentFound {
+	if !recordFound || (!intentFound && record.lifecycle != generationRecordBootstrapping) {
 		return nil, generationAuthorityError("firewall reset authority metadata is partially missing", nil, nil)
 	}
-	if err := admitHostResetGenerationBinding(record, journal,
+	if err := admitHostResetIntent(ctx, state, record, journal, journalRaw, empty,
 		generationRecordBinding{bootID: bootID, namespace: identity}); err != nil {
 		return nil, err
-	}
-	if record.lifecycle != generationRecordCommitted ||
-		record.committed != generationRecordIdentityFromCompiled(empty) {
-		return nil, generationAuthorityError(
-			"firewall reset requires a committed empty generation; finish cleanup first",
-			nil,
-			nil,
-		)
-	}
-	// The previous graph is historical only after the exact target became committed. A newer pending
-	// target cannot be hidden by the preceding empty generation, including policies for stopped VMs.
-	if _, err := journal.Before.compile(); err != nil {
-		return nil, err
-	}
-	target, err := journal.Target.compile()
-	if err != nil {
-		return nil, err
-	}
-	if generationRecordIdentityFromCompiled(target) != record.committed || !hostResetIntentEmpty(journal.Target) {
-		return nil, generationAuthorityError(
-			"firewall reset requires an empty desired inventory without pending intent",
-			nil,
-			nil,
-		)
 	}
 	if err := verifyExactCommittedGeneration(ctx, state.kernel, empty); err != nil {
 		return nil, err
@@ -154,13 +130,59 @@ func AcquireHostResetGuard(ctx context.Context) (_ *HostResetGuard, returnErr er
 	if err != nil {
 		return nil, err
 	}
-	if !found || currentIntentEvidence != journalEvidence || !bytes.Equal(currentRaw, journalRaw) {
+	if found != intentFound || currentIntentEvidence != journalEvidence || !bytes.Equal(currentRaw, journalRaw) {
 		return nil, generationAuthorityError("firewall reset intent changed during inspection", nil, nil)
 	}
 	if err := recheckHostResetStore(ctx, state.store); err != nil {
 		return nil, err
 	}
 	return guard, nil
+}
+
+func admitHostResetIntent(
+	ctx context.Context, state *hostResetGuardState, record generationRecord, journal intentJournal,
+	raw []byte, empty compiledGeneration, current generationRecordBinding,
+) error {
+	if record.lifecycle == generationRecordBootstrapping {
+		if record.binding.bootID != current.bootID && journal.PriorBoot != nil {
+			_, err := inspectPriorBootRetirement(ctx, state.kernel, state.store, current, record)
+			return err
+		}
+		if err := verifyBootstrapIntent(record, empty, raw); err != nil {
+			return err
+		}
+		journal = initialIntentJournal(record.binding)
+		return admitHostResetGenerationBinding(record, journal, current)
+	}
+	if err := admitHostResetGenerationBinding(record, journal, current); err != nil {
+		return err
+	}
+	if record.lifecycle != generationRecordCommitted ||
+		record.committed != generationRecordIdentityFromCompiled(empty) {
+		return generationAuthorityError(
+			"firewall reset requires a committed empty generation; finish cleanup first",
+			nil,
+			nil,
+		)
+	}
+	// The previous graph is historical only after the exact target became committed. A newer pending
+	// target cannot be hidden by the preceding empty generation, including policies for stopped VMs.
+	if _, err := journal.Before.compile(); err != nil {
+		return err
+	}
+	target, err := journal.Target.compile()
+	if err != nil {
+		return err
+	}
+	if generationRecordIdentityFromCompiled(target) != record.committed || !hostResetIntentEmpty(journal.Target) {
+		return generationAuthorityError(
+			"firewall reset requires an empty desired inventory without pending intent",
+			nil,
+			nil,
+		)
+	}
+
+	return nil
 }
 
 // A committed empty prior-boot generation is historical evidence, never authority

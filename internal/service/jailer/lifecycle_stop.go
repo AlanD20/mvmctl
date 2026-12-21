@@ -74,6 +74,7 @@ func (server *VMLifecycleServer) Stop(
 		ctx,
 		instanceCaller{uid: ownerUID, gid: ownerGID},
 		request.VMID,
+		nil,
 	)
 	if err != nil {
 		return VMCleanupResult{}, err

@@ -175,11 +175,12 @@ Examples:
 					prog.UpdateText(e.Message)
 				}
 			})
-			common.RecordResult(kernelItem)
 			prog.Stop()
 			if err != nil {
+				recordKernelPublicationOnError(kernelItem)
 				return err
 			}
+			common.RecordResult(kernelItem)
 			if kernelItem != nil {
 				common.Cli.Success(
 					fmt.Sprintf("Pulled: %s (ID: %s)", kernelItem.Name, common.Cli.FormatID(kernelItem.ID)),
@@ -204,22 +205,64 @@ Examples:
 	return cmd
 }
 
+func recordKernelPublicationOnError(kernel *model.KernelItem) {
+	if kernel == nil {
+		return
+	}
+	if common.StructuredOutput() {
+		common.RecordPartialResult(kernel)
+		return
+	}
+	common.Cli.Info("Published kernel ID: " + kernel.ID)
+}
+
 func newKernelRemoveCmd(kernelAPI api.KernelAPI) *cobra.Command {
-	var force bool
+	var force, exactID bool
+	var generation uint64
 
 	cmd := &cobra.Command{
-		Use:               "rm <selector>...",
-		Aliases:           []string{"remove", "delete", "del"},
-		Short:             "Remove one or more kernels",
-		ValidArgsFunction: completeKernelIDs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 {
-				return fmt.Errorf("usage error")
+		Use:     "rm <selector>...",
+		Aliases: []string{"remove", "delete", "del"},
+		Short:   "Remove one or more kernels",
+		Example: "  mvm kernel rm <full-kernel-id> --exact-id --generation <generation> --json",
+		Args:    cobra.MinimumNArgs(1),
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, prefix string) ([]string, cobra.ShellCompDirective) {
+			if !exactID {
+				return completeKernelIDs(cmd, args, prefix)
 			}
-			result := kernelAPI.KernelRemove(
-				cmd.Context(),
-				inputs.KernelInput{Identifiers: args, Force: force, IncludeDeleted: true},
-			)
+			if len(args) != 0 {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			kernels, _, err := kernelAPI.KernelList(cmd.Context(), false, false, nil)
+			if err != nil {
+				return nil, cobra.ShellCompDirectiveError | cobra.ShellCompDirectiveNoFileComp
+			}
+			var matches []string
+			for _, item := range kernels {
+				if item != nil && strings.HasPrefix(item.ID, prefix) {
+					if _, err := inputs.NewExactKernelRemovalInput(item.ID, false, 0); err == nil {
+						matches = append(matches, item.ID)
+					}
+				}
+			}
+			return matches, cobra.ShellCompDirectiveNoFileComp
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			input := inputs.KernelInput{Identifiers: args, Force: force, IncludeDeleted: true}
+			if cmd.Flags().Changed("generation") && (!exactID || generation == 0) {
+				return fmt.Errorf("--generation requires --exact-id and a positive generation")
+			}
+			if exactID {
+				if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+					return err
+				}
+				var err error
+				input, err = inputs.NewExactKernelRemovalInput(args[0], force, generation)
+				if err != nil {
+					return err
+				}
+			}
+			result := kernelAPI.KernelRemove(cmd.Context(), input)
 			if common.StructuredOutput() {
 				return common.RecordBatch(result)
 			}
@@ -246,6 +289,10 @@ func newKernelRemoveCmd(kernelAPI api.KernelAPI) *cobra.Command {
 	}
 
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Remove even if referenced by VMs")
+	cmd.Flags().
+		BoolVar(&exactID, "exact-id", false, "Select one kernel by its full 64-character lowercase hexadecimal ID")
+	cmd.Flags().
+		Uint64Var(&generation, "generation", 0, "Require the reported protected kernel generation for exact retirement")
 
 	return cmd
 }
@@ -292,7 +339,10 @@ func newKernelDefaultCmd(kernelAPI api.KernelAPI) *cobra.Command {
 			if checkErr != nil {
 				return checkErr
 			}
-			if err := kernelAPI.KernelSetDefault(cmd.Context(), kernelID); err != nil {
+			if err := kernelAPI.KernelSetDefault(
+				cmd.Context(),
+				inputs.KernelInput{Identifiers: []string{kernelID}},
+			); err != nil {
 				return err
 			}
 			common.Cli.Success(fmt.Sprintf("Default kernel set to: %s", kernelID))
@@ -344,10 +394,11 @@ Examples:
 				SetDefault: setDefault,
 			}
 			kernelItem, err := kernelAPI.KernelImport(cmd.Context(), importInput)
-			common.RecordResult(kernelItem)
 			if err != nil {
+				recordKernelPublicationOnError(kernelItem)
 				return err
 			}
+			common.RecordResult(kernelItem)
 			common.Cli.Success(fmt.Sprintf("Imported: %s", kernelItem.Name))
 			common.Cli.Info(fmt.Sprintf("  ID:   %s", common.Cli.FormatID(kernelItem.ID)))
 			if setDefault {

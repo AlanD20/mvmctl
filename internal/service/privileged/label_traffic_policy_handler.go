@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"mvmctl/internal/lib/privilegedwire"
+	"mvmctl/internal/service/firewall"
 	"mvmctl/internal/service/network"
 )
 
@@ -39,13 +40,34 @@ func handleListLabelTrafficPolicies(
 	const action = network.LabelTrafficPolicyListAction
 	deadline := boundedReadDeadline(ctx, deps.now(), requestHeaderReadTimeout)
 	reader := newRequestReader(ctx, int(endpoint.Fd()), deadline, deps)
-	if _, err := privilegedwire.DecodeRequest[network.LabelTrafficPolicyListRequest](ctx, reader, action, 0); err != nil {
+	request, err := privilegedwire.DecodeRequest[network.LabelTrafficPolicyListRequest](ctx, reader, action, 0)
+	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}
-	result, err := network.NewTrafficPolicyServer().ListLabelTrafficPolicies(ctx, caller.uid)
+	result, err := network.NewTrafficPolicyServer().ListLabelTrafficPolicies(ctx, caller.uid, request.Body)
+	if err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	return deliverOperationSuccess(ctx, endpoint, action, result, deps)
+}
+
+func handleSelectPolicyRemoval(
+	ctx context.Context, endpoint controlEndpoint, caller callerIdentity, deps controlDeps, action string,
+	selectPolicy func(context.Context, uint32, firewall.PolicyRemovalRequest) (firewall.PolicyRemovalResult, error),
+) error {
+	deadline := boundedReadDeadline(ctx, deps.now(), requestHeaderReadTimeout)
+	reader := newRequestReader(ctx, int(endpoint.Fd()), deadline, deps)
+	request, err := privilegedwire.DecodeRequest[firewall.PolicyRemovalRequest](ctx, reader, action, 0)
+	if err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	if err := requireRequestEOF(ctx, reader); err != nil {
+		return deliverOperationError(ctx, endpoint, action, err, deps)
+	}
+	result, err := selectPolicy(ctx, caller.uid, request.Body)
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, action, err, deps)
 	}

@@ -38,7 +38,7 @@ def _kill_exact_test_firecracker(
     *,
     expected_placement: Literal["managed", "networkless"] = "managed",
 ) -> None:
-    """Runner-admin fault injection, admitted from schema-6 authority before signaling."""
+    """Admit the current active instance authority before fault injection."""
     qualification_host = os.environ.get("MVM_TEST_QUALIFICATION_HOST")
     assert (
         qualification_host and qualification_host == os.environ.get("MVM_TEST_VM")
@@ -120,11 +120,13 @@ try:
                              dir_fd=owner_dir))
     record_info, raw = record_bytes(record_fd)
     record = json.loads(raw, object_pairs_hook=unique_object)
-    assert set(record) == {"schema_version", "owner_uid", "vm_id", "network_placement",
-                           "lifecycle", "launch_generation", "cleanup_generation", "launch", "active"}
-    assert type(record["schema_version"]) is int and record["schema_version"] == 6
+    required = {"schema_version", "owner_uid", "vm_id", "network_placement", "lifecycle", "retirement",
+                "launch_generation", "cleanup_generation", "launch", "active"}
+    assert required <= set(record) <= required | {"topology_checkpoint"}
+    assert type(record["schema_version"]) is int and record["schema_version"] == 7
     assert type(record["owner_uid"]) is int and record["owner_uid"] == owner
     assert record["vm_id"] == vm_id and record["lifecycle"] == "active"
+    assert record["retirement"] == "none"
     assert record["network_placement"] == expected_placement
     generation, cleanup = record["launch_generation"], record["cleanup_generation"]
     assert type(generation) is int and type(cleanup) is int and generation > cleanup >= 0
@@ -184,7 +186,7 @@ try:
     assert len(events) == 1 and events[0][0] == pidfd
     assert not events[0][1] & (select.POLLERR | select.POLLNVAL)
     assert events[0][1] & (select.POLLIN | select.POLLHUP)
-    print(json.dumps({"schema_version": 6, "owner_uid": owner, "vm_id": vm_id,
+    print(json.dumps({"schema_version": record["schema_version"], "owner_uid": owner, "vm_id": vm_id,
                       "network_placement": record["network_placement"],
                       "launch_generation": generation, "host_boot_id": launch["host_boot_id"],
                       "pid": pid, "start_time_ticks": ticks, "exited": True}))
@@ -218,7 +220,7 @@ finally:
         result.stderr,
     )
     receipt = json.loads(result.stdout)
-    assert receipt["schema_version"] == 6 and receipt["owner_uid"] == os.getuid()
+    assert receipt["schema_version"] == 7 and receipt["owner_uid"] == os.getuid()
     assert receipt["network_placement"] == expected_placement
     assert (
         receipt["vm_id"] == vm_id
@@ -343,6 +345,7 @@ class _LifecycleOwner:
         }
         self.retired: dict[str, list[tuple]] = {}
         self.key_files: dict[str, dict[Path, tuple[int, int]]] = {}
+        self.external_keys: set[str] = set()
         assert self.baseline["vm"] == [], (
             "lifecycle gate requires an empty VM inventory; none are removed"
         )
@@ -506,8 +509,10 @@ class _LifecycleOwner:
             self._volume_rows(),
         )
 
-    def key_created(self, name: str, *, published: dict) -> None:
+    def key_created(self, name: str, *, published: dict, external_output: bool = False) -> None:
         self._remember("key", (name,), [published], self._key_rows())
+        if external_output:
+            self.external_keys.add(name)
 
     def owned_vm_id(self, name: str) -> str:
         self._remember("vm", (name,), self._vm_rows(), self._vm_rows())
@@ -585,9 +590,13 @@ class _LifecycleOwner:
         assert all(
             row["name"] != name and row["id"] != identifier for row in self._key_rows()
         ), ("key", name)
-        assert all(
-            not os.path.lexists(path) for path in self.key_files.get(name, {})
-        ), name
+        for path, identity in self.key_files.get(name, {}).items():
+            if name in self.external_keys:
+                metadata = path.lstat()
+                assert stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid(), path
+                assert (metadata.st_dev, metadata.st_ino) == identity, path
+            else:
+                assert not os.path.lexists(path), path
 
     def cleanup(self) -> None:
         failures = []
@@ -696,7 +705,7 @@ class TestVMAdvancedCreateFlags:
             ).stdout,
             dict,
         )
-        case["owner"].key_created(case["key"], published=key)
+        case["owner"].key_created(case["key"], published=key, external_output=True)
         case["owner"].before_vm_create(case["name"])
         created = _json_success_data(
             _run_mvm(
@@ -1242,13 +1251,13 @@ class TestVMConfigOptions:
         assert inspected["console"]["relay_pid"] is None
 
     @pytest.mark.parametrize(
-        ("flag", "value", "code"),
+        ("flag", "value"),
         [
-            ("--vcpu", "0", "vm.create.failed"),
-            ("--vcpu", "-1", "vm.create.failed"),
-            ("--mem", "0", "vm.create.failed"),
-            ("--disk-size", "0", "vm.create.failed"),
-            ("--disk-size", "abc", "validation.failed"),
+            ("--vcpu", "0"),
+            ("--vcpu", "-1"),
+            ("--mem", "0"),
+            ("--disk-size", "0"),
+            ("--disk-size", "abc"),
         ],
         ids=["zero-cpu", "negative-cpu", "zero-memory", "zero-disk", "malformed-disk"],
     )
@@ -1258,7 +1267,6 @@ class TestVMConfigOptions:
         config_vm_name,
         flag,
         value,
-        code,
     ):
         """An invalid allocation is a validation error, not an incidental launch failure."""
         before = _parse_vm_list(_run_mvm(runner_vm, "vm", "ls", "--json").stdout)
@@ -1280,7 +1288,7 @@ class TestVMConfigOptions:
         assert envelope["schema_version"] == 1
         assert envelope["status"] == "error"
         assert envelope["data"] is None
-        assert envelope["error"]["code"] == code
+        assert envelope["error"]["code"] == "validation.failed"
         assert envelope["error"]["class"] == 1
         assert (
             _parse_vm_list(_run_mvm(runner_vm, "vm", "ls", "--json").stdout) == before
@@ -3152,9 +3160,9 @@ class TestVMCreateCountNegative:
         assert result.returncode != 0
         data = json.loads(result.stdout)
         assert data["schema_version"] == 1 and data["status"] == "error"
-        assert data["data"] is None and data["error"]["code"] == "vm.create.failed"
+        assert data["data"] is None and data["error"]["code"] == "validation.failed"
         assert data["error"]["class"] == 1
-        assert data["error"]["message"] == "--count must be at least 1"
+        assert data["error"]["message"] == "count must be positive"
         assert (
             _parse_vm_list(_run_mvm(runner_vm, "vm", "ls", "--json").stdout) == before
         )

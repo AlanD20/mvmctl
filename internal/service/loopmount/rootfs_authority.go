@@ -367,7 +367,8 @@ func admitProvisionSelectedRootfs(
 			}
 			lease := &rootfsLease{
 				deps: deps, caller: caller, cacheIdentity: cacheIdentity, metadata: metadata,
-				admittedBytes: metadata.size, access: policy.access, parentFD: parentFD, stagingFD: -1,
+				expectedBytes: selection.expectedBytes, admittedBytes: metadata.size,
+				access: policy.access, parentFD: parentFD, stagingFD: -1,
 				rootfsFD: int(file.Fd()), retained: retained, protectedFile: file, protectedVM: provision,
 			}
 			retained = nil
@@ -409,6 +410,7 @@ func admitProvisionSelectedRootfs(
 		caller:        caller,
 		cacheIdentity: cacheIdentity,
 		metadata:      metadata,
+		expectedBytes: selection.expectedBytes,
 		admittedBytes: metadata.size,
 		access:        policy.access,
 		parentFD:      parentFD,

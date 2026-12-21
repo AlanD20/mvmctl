@@ -127,7 +127,7 @@ func TestProbeRootfsMountSourceProbesSparsePartitionsAndBindsMatch(t *testing.T)
 	fixture.identities[76] = rootfsBlockIdentity{major: 259, minor: 116}
 	fixture.results = []*system.RunResult{
 		{ExitCode: rootfsBlkidNoSignatureExitCode},
-		{ExitCode: rootfsBlkidNoSignatureExitCode},
+		{ExitCode: 0, Stdout: "vfat\n"}, // EFI system partition beside the supported root.
 		{ExitCode: 0, Stdout: "btrfs\n"},
 		{ExitCode: 0, Stdout: "ext4\n"},
 	}
@@ -194,9 +194,6 @@ func TestParseRootfsFilesystemProbeResultRejectsUntrustedOutput(t *testing.T) {
 		"missing result": {
 			wantErr: "result is missing",
 		},
-		"unsupported filesystem": {
-			result: &system.RunResult{ExitCode: 0, Stdout: "zfs\n"}, wantErr: "unsupported",
-		},
 		"missing canonical newline": {
 			result: &system.RunResult{ExitCode: 0, Stdout: "ext4"}, wantErr: "malformed",
 		},
@@ -249,6 +246,7 @@ func TestParseRootfsFilesystemProbeResultRejectsUntrustedOutput(t *testing.T) {
 		"ext4":  {result: &system.RunResult{ExitCode: 0, Stdout: "ext4\n"}, want: FilesystemExt4},
 		"btrfs": {result: &system.RunResult{ExitCode: 0, Stdout: "btrfs\n"}, want: FilesystemBtrfs},
 		"xfs":   {result: &system.RunResult{ExitCode: 0, Stdout: "xfs\n"}, want: FilesystemXFS},
+		"vfat":  {result: &system.RunResult{ExitCode: 0, Stdout: "vfat\n"}, want: Filesystem("vfat")},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {

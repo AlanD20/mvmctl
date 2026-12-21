@@ -25,9 +25,10 @@ const (
 )
 
 type sudoersStorePolicy struct {
-	rootPath string
-	uid      uint32
-	gid      uint32
+	rootPath     string
+	uid          uint32
+	gid          uint32
+	requireExact bool
 }
 
 type sudoersStoreDeps struct {
@@ -149,7 +150,20 @@ func publishSudoers(ctx context.Context, deps sudoersStoreDeps, policy sudoersSt
 			return false, err
 		}
 		if string(content) == want {
-			return false, verifySudoersLeaf(ctx, deps, directoryFD, sudoersFileName, previous, true)
+			if err := deps.fsync(ctx, previousFD); err != nil {
+				return false, sudoersStoreError("sync existing sudoers policy", err)
+			}
+			if err := verifySudoersLeaf(ctx, deps, directoryFD, sudoersFileName, previous, true); err != nil {
+				return false, err
+			}
+			if err := deps.fsync(ctx, directoryFD); err != nil {
+				return false, errs.WrapMsg(errs.CodePrivilegeSudoers, "sync sudoers policy directory", err,
+					errs.WithDetails(map[string]any{"durability_uncertain": true}))
+			}
+			return false, nil
+		}
+		if policy.requireExact {
+			return false, sudoersStoreError("verify current sudoers policy", errors.New("managed policy bytes changed"))
 		}
 	} else if !errors.Is(err, unix.ENOENT) {
 		return false, sudoersStoreError("open existing sudoers policy", err)

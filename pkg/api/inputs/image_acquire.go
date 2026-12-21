@@ -102,16 +102,17 @@ func (i *ImagePullInput) Resolve(
 
 // ImageImportInput holds options for importing a local image file.
 type ImageImportInput struct {
-	Name              string   `json:"name"                          yaml:"name"`
-	Source            string   `json:"source"                        yaml:"source"`
-	Force             bool     `json:"force"                         yaml:"force"`
-	Format            string   `json:"format,omitempty"              yaml:"format,omitempty"`
-	SetDefault        bool     `json:"set_default"                   yaml:"set_default"`
-	Version           string   `json:"version,omitempty"             yaml:"version,omitempty"`
-	Partition         int      `json:"partition,omitempty"           yaml:"partition,omitempty"`
-	SkipOptimization  bool     `json:"skip_optimization"             yaml:"skip_optimization"`
-	DisabledDetectors []string `json:"disabled_detectors,omitempty"  yaml:"disabled_detectors,omitempty"`
-	ResumeID          string   `json:"resume_id,omitempty"           yaml:"resume_id,omitempty"`
+	ExactSourceVMID   ExactResourceID `json:"-" yaml:"-"`
+	Name              string          `json:"name"                          yaml:"name"`
+	Source            string          `json:"source"                        yaml:"source"`
+	Force             bool            `json:"force"                         yaml:"force"`
+	Format            string          `json:"format,omitempty"              yaml:"format,omitempty"`
+	SetDefault        bool            `json:"set_default"                   yaml:"set_default"`
+	Version           string          `json:"version,omitempty"             yaml:"version,omitempty"`
+	Partition         int             `json:"partition,omitempty"           yaml:"partition,omitempty"`
+	SkipOptimization  bool            `json:"skip_optimization"             yaml:"skip_optimization"`
+	DisabledDetectors []string        `json:"disabled_detectors,omitempty"  yaml:"disabled_detectors,omitempty"`
+	ResumeID          string          `json:"resume_id,omitempty"           yaml:"resume_id,omitempty"`
 }
 
 // Validate checks that the image import input is valid.
@@ -119,7 +120,10 @@ func (i *ImageImportInput) Validate() error {
 	if i.Name == "" {
 		return fmt.Errorf("image name is required")
 	}
-	if i.Source == "" {
+	if err := i.ExactSourceVMID.validate(i.Source != ""); err != nil {
+		return err
+	}
+	if i.Source == "" && i.ExactSourceVMID == "" {
 		return fmt.Errorf("source is required")
 	}
 	if i.Partition < 0 {
@@ -166,21 +170,24 @@ func (i *ImageImportInput) Resolve(
 	source := i.Source
 	var resolvedVM *model.VMItem
 	if vmRepo != nil {
-		vmResolver := vm.NewResolver(vmRepo)
-		vmItem, vmErr := vmResolver.Resolve(ctx, source)
-		if vmErr == nil && vmItem != nil {
-			if i.ResumeID != "" {
-				return nil, errs.New(
-					errs.CodeValidationFailed,
-					"resume is supported only for retained local image imports",
-				)
-			}
-			source = vmItem.ID // Provenance only; root export selects the protected bytes.
+		vmItem, vmErr := resolveVMTarget(ctx, vmRepo, source, i.ExactSourceVMID)
+		if vmErr == nil {
 			resolvedVM = vmItem
-			i.Format = "raw"          // force raw for VM rootfs
-			i.SkipOptimization = true // skip deblob for VM imports
-			slog.Debug("Importing from VM", "vm", vmItem.Name)
+		} else if i.ExactSourceVMID != "" {
+			return nil, vmErr
 		}
+	}
+	if i.ExactSourceVMID != "" && resolvedVM == nil {
+		return nil, errs.NotFound(errs.CodeVMNotFound, string(i.ExactSourceVMID))
+	}
+	if resolvedVM != nil {
+		if i.ResumeID != "" {
+			return nil, errs.New(errs.CodeValidationFailed, "resume is supported only for retained local image imports")
+		}
+		source = resolvedVM.ID // Provenance only; root export selects the protected bytes.
+		i.Format = "raw"
+		i.SkipOptimization = true
+		slog.Debug("Importing from VM", "vm", resolvedVM.Name)
 	}
 
 	// --- 2. If NOT a VM, validate source file exists ---

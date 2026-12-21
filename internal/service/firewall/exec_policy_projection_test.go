@@ -2,11 +2,16 @@ package firewall
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"mvmctl/internal/infra"
 	"mvmctl/internal/lib/model"
 )
 
@@ -126,6 +131,72 @@ func TestExecPolicyIndexStoreDeniesDuringPublication(t *testing.T) {
 	verify(false)
 }
 
+func TestExecPolicyIndexSealsVisibleCommitBeforeRecoveryOrAdmission(t *testing.T) {
+	ctx := t.Context()
+	const ownerUID = 1000
+	root := prepareGenerationRecordTestRoot(t)
+	intent, _ := labelTrafficTestIntent(t)
+	source, destination := intent.Endpoints[0].VMID, intent.Endpoints[2].VMID
+	policy := ExecPolicyIntent{
+		OwnerUID: ownerUID, TargetUser: "alice",
+		Source: VMPolicyEndpoint{VMID: source}, Destination: VMPolicyEndpoint{VMID: destination},
+		Incarnation: "11111111-1111-4111-8111-111111111111",
+	}
+	var err error
+	policy.ID, err = policy.identity()
+	require.NoError(t, err)
+	intent.ExecPolicies = []ExecPolicyIntent{policy}
+	projection, err := intent.projectExecPolicies(ownerUID)
+	require.NoError(t, err)
+
+	syncFailure := errors.New("injected exec authorization directory sync failure")
+	failSync := true
+	openWithSyncFault := func() *generationRecordStore {
+		t.Helper()
+		store := openTestGenerationRecordStore(t, root)
+		t.Cleanup(func() { require.NoError(t, store.Release(ctx)) })
+		realSync := store.state.deps.fsync
+		store.state.deps.fsync = func(ctx context.Context, fd int) error {
+			if failSync && fd == store.state.directory {
+				return syncFailure
+			}
+			return realSync(ctx, fd)
+		}
+		return store
+	}
+	seed := openWithSyncFault()
+	failSync = false
+	require.NoError(t, seed.writeExecPolicyIndex(ctx, ownerUID, execPolicyProjection{}, false))
+	failSync = true
+	require.ErrorIs(t, seed.writeExecPolicyIndex(ctx, ownerUID, projection, true), syncFailure)
+	require.NoError(t, seed.Release(ctx))
+
+	path := filepath.Join(root, infra.FirewallGenerationRoot, execPolicyIndexName(ownerUID))
+	visible, err := os.Stat(path)
+	require.NoError(t, err)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	allowed, err := lookupExecPolicyIndex(bytes.NewReader(raw), int64(len(raw)), ownerUID, source, destination, "alice")
+	require.NoError(t, err)
+	require.True(t, allowed, "the committed grant is visible after the failed sync")
+
+	store := openWithSyncFault()
+	transaction := &logicalPolicyMutation{store: store, before: intent}
+	require.ErrorIs(t, transaction.recoverExecPolicyIndex(ctx, ownerUID), syncFailure)
+	allowed, err = store.execPolicyAllowed(ctx, ownerUID, source, destination, "alice")
+	require.ErrorIs(t, err, syncFailure)
+	assert.False(t, allowed)
+
+	failSync = false
+	require.NoError(t, transaction.recoverExecPolicyIndex(ctx, ownerUID))
+	sealed, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(visible, sealed), "recovery must seal the exact published index")
+	allowed, err = store.execPolicyAllowed(ctx, ownerUID, source, destination, "alice")
+	require.NoError(t, err)
+	assert.True(t, allowed)
+}
+
 func TestExecPolicyIndexRecoverySelectsTheCommittedIntent(t *testing.T) {
 	ctx := t.Context()
 	store := openTestGenerationRecordStore(t, prepareGenerationRecordTestRoot(t))
@@ -160,11 +231,28 @@ func TestExecPolicyIndexRecoverySelectsTheCommittedIntent(t *testing.T) {
 	require.NoError(t, transaction.recoverExecPolicyIndex(ctx, 1000))
 	verify(true)
 
+	// An index with the same layout but a different target user cannot acknowledge the committed grant.
+	otherIntent := cloneIntent(before)
+	otherPolicy := &otherIntent.ExecPolicies[0]
+	otherPolicy.TargetUser = "bob"
+	otherPolicy.ID, err = otherPolicy.identity()
+	require.NoError(t, err)
+	projection, err := otherIntent.projectExecPolicies(1000)
+	require.NoError(t, err)
+	require.NoError(t, store.writeExecPolicyIndex(ctx, 1000, projection, true))
+	require.Error(t, transaction.recoverExecPolicyIndex(ctx, 1000))
+
 	committed := cloneIntent(before)
 	_, err = committed.VMLabels.replace(1000, destination, 1, model.VMLabels{"role": "worker"})
 	require.NoError(t, err)
 	transaction.before = committed
 	require.NoError(t, store.writeExecPolicyIndex(ctx, 1000, execPolicyProjection{}, false))
+	require.NoError(t, transaction.recoverExecPolicyIndex(ctx, 1000))
+	verify(false)
+
+	committed.ExecPolicies = nil
+	delete(committed.VMLabels, source)
+	transaction.before = committed
 	require.NoError(t, transaction.recoverExecPolicyIndex(ctx, 1000))
 	verify(false)
 }

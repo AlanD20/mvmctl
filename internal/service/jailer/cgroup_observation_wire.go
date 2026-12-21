@@ -11,16 +11,15 @@ import (
 // VMCgroupObserveAction selects the closed, read-only managed VM cgroup observation.
 const VMCgroupObserveAction = "jailer-vm-cgroup-observe"
 
-// VMCgroupObserveRequest names one VM and its expected process and persisted resource intent.
+// VMCgroupObserveRequest names one VM and its persisted resource intent.
 // The caller's identity comes from the authenticated transport, not this body.
 type VMCgroupObserveRequest struct {
 	VMID      string               `json:"vm_id"`
-	PID       int                  `json:"pid"`
 	Requested model.VMCgroupLimits `json:"requested"`
 }
 
 func (request VMCgroupObserveRequest) Validate() error {
-	if !vmIDPattern.MatchString(request.VMID) || request.PID <= 0 {
+	if !vmIDPattern.MatchString(request.VMID) {
 		return errs.New(errs.CodeValidationFailed, "VM cgroup observation identity is invalid")
 	}
 	return validateManagedVMCgroupLimits(request.Requested)

@@ -121,6 +121,7 @@ func newLabelTrafficPolicyRemoveCmd(policyAPI api.LabelTrafficPolicyAPI) *cobra.
 			}
 			input := inputs.LabelTrafficPolicyInput{Identifiers: args}
 			if err := policyAPI.LabelTrafficPolicyRemove(cmd.Context(), input); err != nil {
+				common.RecordMutationError(err)
 				return err
 			}
 			if !common.StructuredOutput() {

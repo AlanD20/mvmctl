@@ -143,16 +143,28 @@ func (d *Handle) RunMigrationsCtx(ctx context.Context) (applied int, runErr erro
 }
 
 // GetPendingMigrations admits the database without modifying its schema or migration history.
-func (d *Handle) GetPendingMigrations(ctx context.Context) ([]string, error) {
+func (d *Handle) GetPendingMigrations(ctx context.Context) (pending []string, inspectErr error) {
 	files, err := listMigrationFiles()
 	if err != nil {
 		return nil, err
 	}
-	currentVersion, err := admittedMigrationVersion(ctx, d.DB(), files)
+	tx, err := d.DB().BeginTxx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, errs.WrapMsg(errs.CodeMigrationFailed, "begin migration inspection", err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			pending = nil
+			inspectErr = errors.Join(
+				inspectErr,
+				errs.WrapMsg(errs.CodeMigrationFailed, "close migration inspection", err),
+			)
+		}
+	}()
+	currentVersion, err := admittedMigrationVersion(ctx, tx, files)
 	if err != nil {
 		return nil, err
 	}
-	var pending []string
 	for _, f := range files[currentVersion:] {
 		pending = append(pending, f.name)
 	}
@@ -165,13 +177,13 @@ func migrationChecksum(f migrationFile) string {
 
 // Version numbers alone cannot distinguish the fresh baseline from earlier development databases.
 // Receipts are compatibility identity, not an authorization boundary for caller-owned SQLite.
-func admittedMigrationVersion(ctx context.Context, query sqlx.QueryerContext, files []migrationFile) (int, error) {
+func admittedMigrationVersion(ctx context.Context, tx *sqlx.Tx, files []migrationFile) (int, error) {
 	var version int
-	if err := sqlx.GetContext(ctx, query, &version, "PRAGMA user_version"); err != nil {
+	if err := tx.GetContext(ctx, &version, "PRAGMA user_version"); err != nil {
 		return 0, errs.WrapMsg(errs.CodeMigrationFailed, "read schema version", err)
 	}
 	var objects int
-	if err := sqlx.GetContext(ctx, query, &objects,
+	if err := tx.GetContext(ctx, &objects,
 		"SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"); err != nil {
 		return 0, errs.WrapMsg(errs.CodeMigrationFailed, "inspect database schema", err)
 	}
@@ -192,7 +204,7 @@ func admittedMigrationVersion(ctx context.Context, query sqlx.QueryerContext, fi
 		Name     string `db:"name"`
 		Checksum string `db:"checksum"`
 	}
-	if err := sqlx.SelectContext(ctx, query, &receipts,
+	if err := tx.SelectContext(ctx, &receipts,
 		"SELECT version, name, COALESCE(checksum, '') AS checksum FROM db_migrations ORDER BY version"); err != nil {
 		if ctx.Err() != nil {
 			return 0, errs.WrapMsg(errs.CodeMigrationFailed, "read migration history", ctx.Err())

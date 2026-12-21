@@ -94,6 +94,14 @@ func (lease *protectedBackingLease) copyAndPublish(
 	if !reimport && lease.record.Source.Inode != 0 && lease.record.Source != sourceIdentity {
 		return managedVMResourceValidationError("initial protected backing source changed during import recovery")
 	}
+	if lease.record.Kind == protectedBackingKernel && lease.record.Backing.Inode == 0 &&
+		!validProtectedKernelSourceCheckpoint(lease.record.Source) {
+		// An existing empty leaf is recoverable only after the producer's source checkpoint.
+		// Checking before writing it prevents a retry from blessing an unknown inode.
+		if err := protectedCacheNameAbsent(ctx, lease.directoryFD, "pending"); err != nil {
+			return managedVMResourceAtomicError("kernel candidate has no recorded source checkpoint", err)
+		}
+	}
 	lease.record.Source = sourceIdentity
 	if lease.record.Kind == protectedBackingVolume && !lease.record.SnapshotSource {
 		lease.record.SourceCTimeSec = before.Ctim.Sec
@@ -121,6 +129,11 @@ func (lease *protectedBackingLease) copyAndPublish(
 	if lease.record.Backing.Inode == 0 {
 		if identity.Size != 0 {
 			return managedVMResourceValidationError("unrecorded protected import candidate is not empty")
+		}
+		if lease.record.Kind == protectedBackingKernel {
+			if err := requireProtectedKernelPreparedCandidate(pending, identity); err != nil {
+				return err
+			}
 		}
 		// CRITICAL: Authority metadata may live on another filesystem. Make this exact inode
 		// and its name durable before committing the identity that every retry must retain.

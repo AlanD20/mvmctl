@@ -38,24 +38,38 @@ def _unique(pairs):
 
 def _bind_records(worker, instance, owner, group, vm_id, boot):
     assert set(worker) == {"schema", "resource_owner_uid", "resource_owner_gid", "vm_id", "boot_id",
-                           "launch_generation", "execution_uid", "generation", "revision", "phase", "process"}
+                           "launch_generation", "execution_uid", "generation", "revision", "phase",
+                           "session_id", "process"}, "unexpected current worker record fields"
     assert type(worker["schema"]) is int and worker["schema"] == 1
     for key in ("resource_owner_uid", "resource_owner_gid", "launch_generation", "execution_uid", "generation", "revision"):
         assert type(worker[key]) is int and 0 < worker[key] < 2**64
     assert worker["resource_owner_uid"] == owner > 0 and worker["resource_owner_gid"] == group > 0
     assert re.fullmatch(r"[0-9a-f]{32}", vm_id) and worker["vm_id"] == vm_id
     assert worker["phase"] == "ready" and worker["boot_id"] == boot
+    assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                        worker["session_id"]), "worker has no current session binding"
     assert type(worker["generation"]) is int and worker["revision"] >= worker["generation"] > 0
-    assert set(instance) == {"schema_version", "owner_uid", "vm_id", "network_placement", "lifecycle",
-                             "launch_generation", "cleanup_generation", "launch", "active"}
+    required = {"schema_version", "owner_uid", "vm_id", "network_placement", "lifecycle", "retirement",
+                "launch_generation", "cleanup_generation", "launch", "active"}
+    assert required <= set(instance) <= required | {"topology_checkpoint"}, "unexpected active instance record fields"
     for key in ("schema_version", "owner_uid", "launch_generation", "cleanup_generation"):
         assert type(instance[key]) is int and 0 <= instance[key] < 2**64
-    assert instance["schema_version"] == 6 and instance["owner_uid"] == owner
+    assert instance["schema_version"] == 7 and instance["owner_uid"] == owner
     assert instance["vm_id"] == vm_id and instance["lifecycle"] == "active"
+    assert instance["retirement"] == "none"
     assert instance["network_placement"] == "managed" and instance["active"] is not None
     assert instance["launch_generation"] == worker["launch_generation"] > instance["cleanup_generation"] >= 0
-    assert instance["launch"]["host_boot_id"] == boot
-    assert instance["launch"]["execution_identity"]["uid"] == worker["execution_uid"] not in (0, owner)
+    if "topology_checkpoint" in instance:
+        checkpoint = instance["topology_checkpoint"]
+        assert set(checkpoint) == {"generation", "sha256"}
+        generation, digest = checkpoint["generation"], checkpoint["sha256"]
+        assert type(generation) is int and 0 <= generation < instance["launch_generation"]
+        assert digest == "" if generation == 0 else re.fullmatch(r"[0-9a-f]{64}", digest)
+    launch = instance["launch"]
+    assert launch["host_boot_id"] == boot
+    assert type(launch["owner_gid"]) is int and launch["owner_gid"] == group
+    assert launch["network_placement"] == "managed"
+    assert launch["execution_identity"]["uid"] == worker["execution_uid"] not in (0, owner)
     process = worker["process"]
     assert set(process) == {"pid", "start_time_ticks", "expected_uid", "expected_gid", "executable",
                             "mount_device", "mount_inode", "network_device", "network_inode", "root_device", "root_inode"}
@@ -247,6 +261,7 @@ def _root_observer(vm_id, owner, group):
 _FIXTURE_EXECUTABLE = Path('/usr/local/libexec/mvmctl-qa-worker-stall')
 _FIXTURE_MANIFEST = Path('/var/lib/mvmctl-qa-worker-observer/manifest.json')
 _FIXTURE_PREFIX = b'#!/usr/bin/python3 -I\n'
+_DISPOSABLE_RUNNER = re.compile(r't2-floating-ip-worker-fault-[0-9a-f]{8}')
 
 
 def _fixture_read(path, mode):
@@ -278,8 +293,11 @@ def _validate_fixture_values(manifest, payload, source, owner, group, hostname, 
     assert set(manifest) == {'schema_version', 'hostname', 'boot_id', 'operator', 'source_sha256',
                              'payload_sha256', 'tool_sha256', 'enrollment_sha256', 'policy_sha256'}
     assert type(manifest['schema_version']) is int and manifest['schema_version'] == 1
-    assert hostname == manifest['hostname'] == 'mvmctl-030-test' and manifest['boot_id'] == boot
+    assert hostname == manifest['hostname'] and manifest['boot_id'] == boot
     assert set(manifest['operator']) == {'user', 'uid', 'gid', 'home'}
+    if hostname != 'mvmctl-030-test':
+        assert _DISPOSABLE_RUNNER.fullmatch(hostname)
+        assert (manifest['operator']['user'], manifest['operator']['home']) == ('runner', '/home/runner')
     assert type(owner) is int and type(group) is int and owner > 0 and group > 0
     assert type(manifest['operator']['uid']) is int and type(manifest['operator']['gid']) is int
     assert (manifest['operator']['uid'], manifest['operator']['gid']) == (owner, group)
@@ -291,7 +309,7 @@ def _validate_fixture_values(manifest, payload, source, owner, group, hostname, 
     return manifest
 
 
-def validate_worker_fixture(owner=None, group=None):
+def validate_worker_fixture(owner=None, group=None, *, runner=None):
     """Read-only ordinary-mode admission; no environment-selected executable path."""
     owner = os.getuid() if owner is None else owner
     group = os.getgid() if group is None else group
@@ -300,7 +318,9 @@ def validate_worker_fixture(owner=None, group=None):
     payload = _fixture_read(_FIXTURE_EXECUTABLE, 0o555)
     installed = Path(__file__).absolute() == _FIXTURE_EXECUTABLE
     source = payload[len(_FIXTURE_PREFIX):] if installed else Path(__file__).read_bytes()
-    _validate_fixture_values(manifest, payload, source, owner, group, socket.gethostname(),
+    hostname = socket.gethostname()
+    assert runner is None or hostname == runner
+    _validate_fixture_values(manifest, payload, source, owner, group, hostname,
                              Path('/proc/sys/kernel/random/boot_id').read_text().strip())
     account = pwd.getpwuid(owner)
     assert (account.pw_name, account.pw_gid, account.pw_dir) == (
@@ -310,13 +330,14 @@ def validate_worker_fixture(owner=None, group=None):
 
 @contextmanager
 def prepared_root_worker(runner, vm):
-    """Warm the explicit administrator channel before the ownership lease begins."""
-    if not os.environ.get('MVM_WORKER_STALL_ADMIN_TICKET'):
-        yield
-        return
+    """Admit the selected fault observer before the ownership lease begins."""
     assert os.getuid() > 0 and os.geteuid() == os.getuid()
     assert os.environ.get('MVM_TEST_QUALIFICATION_HOST') == os.environ.get('MVM_TEST_VM') == runner
     assert runner
+    if not os.environ.get('MVM_WORKER_STALL_ADMIN_TICKET'):
+        validate_worker_fixture(runner=runner)
+        yield
+        return
     with _administrator_preparation(vm['binding']['id']):
         yield
 
@@ -331,7 +352,7 @@ def stalled_root_worker(runner, vm):
         with _administrator_stall(vm_id) as receipt:
             yield receipt
         return
-    validate_worker_fixture()
+    fixture = validate_worker_fixture(runner=runner)
     command = ['/usr/bin/sudo', '-n', str(_FIXTURE_EXECUTABLE), vm_id, str(os.getuid()), str(os.getgid())]
     child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
@@ -339,6 +360,7 @@ def stalled_root_worker(runner, vm):
         line = child.stdout.readline(16385)
         receipt = json.loads(line)
         assert receipt['vm_id'] == vm_id and receipt['owner_uid'] == os.getuid()
+        assert receipt['boot_id'] == fixture['boot_id']
         assert receipt['all_threads_stopped'] is True
         yield receipt
     finally:

@@ -57,7 +57,9 @@ func openNetworklessJournal(
 	if owner == nil || owner.stateFD < 0 || !vmIDPattern.MatchString(string(vmID)) {
 		return nil, networkAuthorityValidationError("networkless journal owner or VM identity is invalid")
 	}
-	fd, err := openNetworkStoreDirectory(ctx, owner.deps, owner.stateFD, "networkless", create, owner.policy)
+	fd, err := openNetworkStoreDirectoryClassMode(
+		ctx, owner.deps, owner.stateFD, "networkless", networkStorePrivateDirectory, owner.policy, create,
+	)
 	if err != nil {
 		return nil, err
 	}

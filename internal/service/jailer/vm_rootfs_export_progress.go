@@ -18,6 +18,7 @@ const vmRootfsExportProgressLimit = 16384
 type vmRootfsExportJournal struct {
 	directory int
 	vmID      string
+	deps      instanceAuthorityDeps
 }
 
 type vmRootfsExportProgress struct {
@@ -48,7 +49,7 @@ func openVMRootfsExportJournal(
 	if err != nil {
 		return nil, err
 	}
-	return &vmRootfsExportJournal{directory: fd, vmID: vmID}, nil
+	return &vmRootfsExportJournal{directory: fd, vmID: vmID, deps: dirs.deps}, nil
 }
 
 func openVMRootfsExportUIDDirectory(
@@ -170,7 +171,7 @@ func (journal *vmRootfsExportJournal) write(ctx context.Context, progress vmRoot
 	if err := writeSnapshotBytes(ctx, fd, raw); err != nil {
 		return err
 	}
-	if err := errors.Join(unix.Fchmod(fd, 0600), unix.Fsync(fd)); err != nil {
+	if err := errors.Join(unix.Fchmod(fd, 0600), journal.deps.fsync(ctx, fd)); err != nil {
 		return err
 	}
 	temporary := journal.vmID + ".tmp"
@@ -185,7 +186,7 @@ func (journal *vmRootfsExportJournal) write(ctx context.Context, progress vmRoot
 	if err := unix.Renameat(journal.directory, temporary, journal.directory, journal.vmID+".json"); err != nil {
 		return err
 	}
-	return unix.Fsync(journal.directory)
+	return journal.deps.fsync(ctx, journal.directory)
 }
 
 func (journal *vmRootfsExportJournal) remove(ctx context.Context) error {

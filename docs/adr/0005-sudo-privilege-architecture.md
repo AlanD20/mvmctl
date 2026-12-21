@@ -16,7 +16,7 @@ This superseded design used a **group-based sudo model** where members of a dedi
 
 - [The Group Activation Mechanism](#the-group-activation-mechanism)
 - [The Actual Sudoers File](#the-actual-sudoers-file)
-- [How VM Creation Works Without losetup in Sudoers](#how-vm-creation-works-without-losetup-in-sudoers)
+- [How VM Creation Encapsulates Privileged Work](#how-vm-creation-encapsulates-privileged-work)
 - [How System Tests Interact with Sudo](#how-system-tests-interact-with-sudo)
 - [Why Not Run Everything as Root](#why-not-run-everything-as-root)
 - [Why a Group-Based Model](#why-a-group-based-model)

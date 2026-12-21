@@ -52,20 +52,19 @@ func grantIsolatedPersistentOutputs(
 			return annotatePersistentOutputError(err, state)
 		}
 		output.isolatedGrant = true
-		if stat.Mode == unix.S_IFREG|0660 {
-			continue
+		if stat.Mode == unix.S_IFREG|0600 {
+			state.mutationAttempted = true
+			// CREATE refuses an ACL that appeared since admission.
+			if err := state.deps.setAccessACL(ctx, output.fd, acl, unix.XATTR_CREATE); err != nil {
+				state.outcomeUnknown = true
+				return annotatePersistentOutputError(
+					persistentOutputError("grant isolated persistent output access", err),
+					state,
+				)
+			}
+			state.modified = true
 		}
-		state.mutationAttempted = true
-		// CREATE refuses an ACL that appeared since admission. Existing admitted grants need
-		// no replacement, so an unknown user ACL is never intentionally overwritten.
-		if err := state.deps.setAccessACL(ctx, output.fd, acl, unix.XATTR_CREATE); err != nil {
-			state.outcomeUnknown = true
-			return annotatePersistentOutputError(
-				persistentOutputError("grant isolated persistent output access", err),
-				state,
-			)
-		}
-		state.modified = true
+		// An admitted grant may be visible after an earlier failed sync.
 		if err := state.deps.fsync(context.WithoutCancel(ctx), output.fd); err != nil {
 			state.durabilityUncertain = true
 			return annotatePersistentOutputError(
@@ -177,22 +176,21 @@ func revokeIsolatedPersistentOutputLease(ctx context.Context, lease *managedVMPe
 		if err != nil {
 			return annotatePersistentOutputError(err, state)
 		}
-		if stat.Mode == unix.S_IFREG|0600 {
-			output.isolatedGrant = false
-			continue
-		}
 		if output.name != managedPersistentLog && output.name != managedPersistentMetrics {
 			return managedVMResourceValidationError("isolated output revocation has an unexpected destination")
 		}
-		state.mutationAttempted = true
-		if err := state.deps.setAccessACL(ctx, output.fd, privateACL, unix.XATTR_REPLACE); err != nil {
-			state.outcomeUnknown = true
-			return annotatePersistentOutputError(
-				persistentOutputError("revoke isolated persistent output access", err),
-				state,
-			)
+		if stat.Mode == unix.S_IFREG|0660 {
+			state.mutationAttempted = true
+			if err := state.deps.setAccessACL(ctx, output.fd, privateACL, unix.XATTR_REPLACE); err != nil {
+				state.outcomeUnknown = true
+				return annotatePersistentOutputError(
+					persistentOutputError("revoke isolated persistent output access", err),
+					state,
+				)
+			}
+			state.modified = true
 		}
-		state.modified = true
+		// A private inode may be visible even when the previous ACL update was not durable.
 		if err := state.deps.fsync(context.WithoutCancel(ctx), output.fd); err != nil {
 			state.durabilityUncertain = true
 			return annotatePersistentOutputError(
@@ -245,17 +243,31 @@ func revokeIsolatedPersistentOutputs(ctx context.Context, cleanup *cleanupLeaseS
 	}
 	lease := &managedVMPersistentOutputLease{state: state}
 	defer func() { returnErr = errors.Join(returnErr, lease.Release(context.WithoutCancel(ctx))) }()
+	return revokeRecordedIsolatedPersistentOutputs(ctx, lease, record.vmID, record.launch.outputIdentity)
+}
+
+// The cleanup lease owns the reopened output lease throughout identity checks and revocation.
+func revokeRecordedIsolatedPersistentOutputs(
+	ctx context.Context,
+	lease *managedVMPersistentOutputLease,
+	vmID string,
+	identities *instanceOutputIdentities,
+) error {
+	state := lease.state
 	state.mu.Lock()
-	err = admitManagedPersistentOutputs(ctx, state, record.vmID)
+	err := admitManagedPersistentOutputs(ctx, state, vmID)
 	if err == nil {
-		for _, output := range state.outputs {
-			expected := record.launch.outputIdentity.log
+		for index := range state.outputs {
+			output := &state.outputs[index]
+			expected := identities.log
 			if output.name == managedPersistentMetrics {
-				expected = *record.launch.outputIdentity.metrics
+				expected = *identities.metrics
 			}
-			if err = requireIsolatedPersistentOutputIdentity(ctx, state, output, expected); err != nil {
+			if err = requireIsolatedPersistentOutputIdentity(ctx, state, *output, expected); err != nil {
 				break
 			}
+			// The durable identity requires a revocation barrier even if admission saw mode 0600.
+			output.isolatedGrant = true
 		}
 	}
 	state.mu.Unlock()
@@ -268,9 +280,9 @@ func revokeIsolatedPersistentOutputs(ctx context.Context, cleanup *cleanupLeaseS
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	for _, output := range state.outputs {
-		expected := record.launch.outputIdentity.log
+		expected := identities.log
 		if output.name == managedPersistentMetrics {
-			expected = *record.launch.outputIdentity.metrics
+			expected = *identities.metrics
 		}
 		if err := requireIsolatedPersistentOutputIdentity(ctx, state, output, expected); err != nil {
 			return err

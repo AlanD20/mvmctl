@@ -920,11 +920,10 @@ func TestBuilder_BuildAgentOps(t *testing.T) {
 	var b provcontent.Builder
 	ops := b.BuildAgentOps(agentBinary, port, token)
 
-	require.Len(t, ops, 5, "BuildAgentOps must return 5 operations")
+	require.Len(t, ops, 4)
 
 	// ops[0]: Agent binary at /usr/bin/mvm-agent
-	op0, ok0 := ops[0].(provcontent.FileOp)
-	require.True(t, ok0, "ops[0] must be FileOp")
+	op0 := ops[0]
 	assert.Equal(t, "/usr/bin/mvm-agent", op0.Path)
 	assert.Equal(t, 0755, op0.Mode, "agent binary must be executable")
 	if diff := cmp.Diff(agentBinary, op0.Data); diff != "" {
@@ -932,15 +931,13 @@ func TestBuilder_BuildAgentOps(t *testing.T) {
 	}
 
 	// ops[1]: Auth token at the persistent fixed path.
-	op1, ok1 := ops[1].(provcontent.FileOp)
-	require.True(t, ok1, "ops[1] must be FileOp")
+	op1 := ops[1]
 	assert.Equal(t, infra.GuestAgentTokenPath, op1.Path)
 	assert.Equal(t, 0600, op1.Mode, "token file mode must be 0600")
 	assert.Equal(t, token, string(op1.Data), "token file content must match")
 
 	// ops[2]: Systemd unit at /etc/systemd/system/mvm-agent.service
-	op2, ok2 := ops[2].(provcontent.FileOp)
-	require.True(t, ok2, "ops[2] must be FileOp")
+	op2 := ops[2]
 	assert.Equal(t, "/etc/systemd/system/mvm-agent.service", op2.Path)
 	assert.Equal(t, 0644, op2.Mode)
 
@@ -954,8 +951,7 @@ func TestBuilder_BuildAgentOps(t *testing.T) {
 	assert.NotContains(t, unitContent, "Requires=", "systemd unit must not have Requires=")
 
 	// ops[3]: OpenRC init script at /etc/init.d/mvm-agent
-	op3, ok3 := ops[3].(provcontent.FileOp)
-	require.True(t, ok3, "ops[3] must be FileOp")
+	op3 := ops[3]
 	assert.Equal(t, "/etc/init.d/mvm-agent", op3.Path)
 	assert.Equal(t, 0755, op3.Mode, "init script must be executable")
 
@@ -963,19 +959,4 @@ func TestBuilder_BuildAgentOps(t *testing.T) {
 	assert.Contains(t, initContent, `command_args="-port 1024 -token-file `+infra.GuestAgentTokenPath+`"`)
 	assert.Contains(t, initContent, "command_background=true")
 	assert.Contains(t, initContent, "depend()")
-
-	// ops[4]: Enable command (ChrootOp)
-	op4, ok4 := ops[4].(provcontent.ChrootOp)
-	require.True(t, ok4, "ops[4] must be ChrootOp")
-	assert.Contains(t, op4.Command, "chmod 0700 "+infra.GuestAgentConfigDirectory)
-	assert.Contains(
-		t,
-		op4.Command,
-		"ln -sf /etc/systemd/system/mvm-agent.service /etc/systemd/system/sysinit.target.wants/mvm-agent.service",
-	)
-	assert.NotContains(t, op4.Command, "multi-user.target.wants")
-	assert.Contains(t, op4.Command, "rc-update add mvm-agent default")
-	assert.Contains(t, op4.Command, "unsupported init system")
-	assert.Contains(t, op4.Command, "exit 1")
-	assert.NotContains(t, op4.Command, "warning")
 }

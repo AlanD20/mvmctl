@@ -31,6 +31,13 @@ type ctxKeyRepo struct {
 
 var _ key.Repository = (*ctxKeyRepo)(nil)
 
+func (r *ctxKeyRepo) Get(ctx context.Context, id string) (*model.SSHKeyItem, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return r.KeyRepo.Get(ctx, id)
+}
+
 func (r *ctxKeyRepo) GetByName(ctx context.Context, name string) (*model.SSHKeyItem, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -38,13 +45,17 @@ func (r *ctxKeyRepo) GetByName(ctx context.Context, name string) (*model.SSHKeyI
 	return r.KeyRepo.GetByName(ctx, name)
 }
 
-// errorKeyRepo wraps testutil.KeyRepo to inject errors into GetByName.
+// errorKeyRepo wraps testutil.KeyRepo to inject lookup errors.
 type errorKeyRepo struct {
 	*testutil.KeyRepo
 	getErr error
 }
 
 var _ key.Repository = (*errorKeyRepo)(nil)
+
+func (r *errorKeyRepo) Get(_ context.Context, _ string) (*model.SSHKeyItem, error) {
+	return nil, r.getErr
+}
 
 func (r *errorKeyRepo) GetByName(_ context.Context, _ string) (*model.SSHKeyItem, error) {
 	return nil, r.getErr
@@ -367,9 +378,7 @@ func TestKeyStep_Destroy_ContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	// Must use WasCreated=true so Destroy actually calls KeyRemove,
-	// which passes the context to repo methods. With WasCreated=false or
-	// nil saved, Destroy returns early without checking context.
+	// Owned cleanup must pass cancellation to the exact key lookup.
 	op := &api.Operation{
 		Repos: api.Repos{
 			Key: &ctxKeyRepo{KeyRepo: testutil.NewKeyRepo()},
@@ -386,10 +395,7 @@ func TestKeyStep_Destroy_ContextCancelled(t *testing.T) {
 	}
 	err := step.Destroy(ctx, saved, writer, noopProgress)
 
-	require.Error(t, err)
-	// KeyRemove wraps the context error in a BatchResult message,
-	// so we check the message rather than errors.Is.
-	assert.Contains(t, err.Error(), "context canceled")
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // --- KeyStep.Destroy write-failure propagation ---
@@ -603,4 +609,36 @@ func TestKeyStepDestroyRetainsOwnedKeyReferencedByVM(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, retained)
 	assert.Equal(t, "SHA256:owned-key", retained.ID)
+}
+
+// A failed state write after exact cleanup can be retried without touching the key
+// that still matches the ordinary selector.
+func TestKeyStepDestroyRetriesExactIdentityAfterStateWriteFailure(t *testing.T) {
+	ctx := t.Context()
+	repo := testutil.NewKeyRepo()
+	owned := &model.SSHKeyItem{ID: "owned-key-id", Name: "created-key"}
+	survivor := &model.SSHKeyItem{ID: "replacement-id", Name: "owned-key-id"}
+	require.NoError(t, repo.Upsert(ctx, owned))
+	require.NoError(t, repo.Upsert(ctx, survivor))
+	op := newKeyOp(t, repo)
+	saved := model.ResourceState{
+		Output: model.ResourceMap{"key_id": "owned-key-id"},
+		Meta:   model.ResourceMeta{WasCreated: true},
+	}
+	writeErr := errors.New("state storage unavailable")
+	err := newKeyStep(t, op).Destroy(ctx, saved, failingWriter(writeErr), noopProgress)
+	require.ErrorIs(t, err, writeErr)
+	deleted, err := repo.Get(ctx, "owned-key-id")
+	require.NoError(t, err)
+	assert.Nil(t, deleted)
+
+	writer, writes := recordingWriter()
+	require.NoError(t, newKeyStep(t, op).Destroy(ctx, saved, writer, noopProgress))
+	require.Len(t, *writes, 1)
+	assert.Equal(t, "owned-key-id", (*writes)[0].Output["key_id"])
+	preserved, err := repo.Get(ctx, "replacement-id")
+	require.NoError(t, err)
+	if diff := cmp.Diff(survivor, preserved); diff != "" {
+		t.Errorf("unrelated key changed (-want +got):\n%s", diff)
+	}
 }

@@ -104,13 +104,24 @@ func ResolveWorkflowID(specOrID string) (string, error) {
 
 	var match string
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), specOrID) {
+		name := entry.Name()
+		if !entry.IsDir() {
+			var finalizing bool
+			name, finalizing = strings.CutPrefix(name, workflow.FinalizingStatePrefix)
+			if !finalizing || !entry.Type().IsRegular() {
+				continue
+			}
+			if name == specOrID {
+				return name, nil
+			}
+		}
+		if !strings.HasPrefix(name, specOrID) || name == match {
 			continue
 		}
 		if match != "" {
 			return "", errs.New(errs.CodeValidationFailed, fmt.Sprintf("workflow ID %q is ambiguous", specOrID))
 		}
-		match = entry.Name()
+		match = name
 	}
 	if match != "" {
 		return match, nil

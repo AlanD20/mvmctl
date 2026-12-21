@@ -57,13 +57,18 @@ func (guard *HostResetGuard) requireRetiredGuestControlWorkers(ctx context.Conte
 			return err
 		}
 		retained = append(retained, directory)
+		directories := &instanceUIDDirectories{deps: roots.deps, policy: roots.policy, uid: uid, stateFD: directory}
 		names, err := roots.deps.readDirNames(ctx, directory)
 		if err != nil {
 			return err
 		}
 		for _, leaf := range names {
-			if isInstanceTempName(leaf) {
-				return instanceValidationError("worker reset has unfinished publication")
+			if _, scoped := guestControlStageVMID(leaf); scoped || isInstanceTempName(leaf) {
+				// Exclusive host admission excludes every worker writer, including those using legacy stage names.
+				if _, err := inspectGuestControlStage(ctx, directories, leaf); err != nil {
+					return err
+				}
+				continue
 			}
 			ackVM, isAck := strings.CutSuffix(leaf, ".aliases.json")
 			vmID, isRecord := strings.CutSuffix(leaf, ".json")
@@ -95,15 +100,7 @@ func (guard *HostResetGuard) requireRetiredGuestControlWorkers(ctx context.Conte
 			if !vmIDPattern.MatchString(vmID) {
 				return instanceValidationError("worker reset record name is invalid")
 			}
-			store := &guestControlWorkerStore{
-				directories: &instanceUIDDirectories{
-					deps:    roots.deps,
-					policy:  roots.policy,
-					uid:     uid,
-					stateFD: directory,
-				},
-				vmID: vmID,
-			}
+			store := &guestControlWorkerStore{directories: directories, vmID: vmID}
 			record, _, found, err := store.read(ctx)
 			if err != nil {
 				return err

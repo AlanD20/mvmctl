@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -12,6 +13,12 @@ import (
 
 // NewHostAdministratorRoot exposes only administrator commands, without ordinary application initialization.
 func NewHostAdministratorRoot(run func(*cobra.Command, string, bool) error) *cobra.Command {
+	root := newHostAdministratorRoot(run)
+	registerStructuredOutputFlag(root)
+	return root
+}
+
+func newHostAdministratorRoot(run func(*cobra.Command, string, bool) error) *cobra.Command {
 	host := newHostAdministratorCommands(run)
 	host.RunE = requireHostAdministratorCommand
 	root := &cobra.Command{
@@ -20,7 +27,6 @@ func NewHostAdministratorRoot(run func(*cobra.Command, string, bool) error) *cob
 		SilenceUsage:  true,
 		RunE:          requireHostAdministratorCommand,
 	}
-	root.PersistentFlags().Bool("json", false, "Emit one structured JSON response")
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
 		return errs.WrapMsg(errs.CodeValidationFailed, "invalid host administrator flags", err)
 	})
@@ -41,6 +47,50 @@ func NewHostAdministratorRoot(run func(*cobra.Command, string, bool) error) *cob
 		},
 	})
 	return root
+}
+
+// HostAdministratorInvocation resolves the reserved command position before ordinary initialization.
+func HostAdministratorInvocation(args []string) (action string, topicHelp bool) {
+	root := newHostAdministratorRoot(nil)
+	registerRootFlags(root)
+	root.InitDefaultHelpCmd()
+	action, topicHelp = findHostAdministratorCommand(root, args)
+	if action != "" || !slices.Contains(args, "host") {
+		return action, topicHelp
+	}
+	// Recover the command for early rejection. Execution still gets the original arguments.
+	discoveryArgs := slices.DeleteFunc(slices.Clone(args), func(arg string) bool { return arg == "--" })
+	for i := 0; i < len(discoveryArgs) && strings.HasPrefix(discoveryArgs[i], "-"); i++ {
+		name, longOption := strings.CutPrefix(discoveryArgs[i], "--")
+		if !longOption {
+			continue
+		}
+		flag := root.Flags().Lookup(name)
+		if flag == nil || flag.NoOptDefVal == "" || flag.Value.Type() != "bool" {
+			continue
+		}
+		end := i + 1
+		for end < len(discoveryArgs) && (discoveryArgs[end] == "true" || discoveryArgs[end] == "false") {
+			end++
+		}
+		discoveryArgs = slices.Delete(discoveryArgs, i+1, end)
+	}
+	if len(discoveryArgs) == len(args) {
+		return "", false
+	}
+	return findHostAdministratorCommand(root, discoveryArgs)
+}
+
+func findHostAdministratorCommand(root *cobra.Command, args []string) (action string, topicHelp bool) {
+	cmd, remaining, _ := root.Find(args)
+	topicHelp = cmd.Name() == "help"
+	if topicHelp {
+		cmd, _, _ = root.Find(remaining)
+	}
+	if cmd.Parent() == nil || cmd.Parent().Name() != "host" {
+		return "", false
+	}
+	return cmd.Name(), topicHelp
 }
 
 // newHostAdministratorCommands is shared with the ordinary CLI for help and discovery.

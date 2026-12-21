@@ -128,6 +128,54 @@ func TestRemoteSubcommandRejectsPrematureTrailingAndMalformedResponses(t *testin
 	}
 }
 
+func TestRemoteSubcommandRequiresTypedTerminalNumbers(t *testing.T) {
+	tests := map[string]struct {
+		fields string
+		valid  bool
+	}{
+		"zero exit and duration": {`,"exit_code":0,"duration_ms":0`, true},
+		"null exit":              {fields: `,"exit_code":null,"duration_ms":0`},
+		"null duration":          {fields: `,"exit_code":0,"duration_ms":null`},
+		"missing exit":           {fields: `,"duration_ms":0`},
+		"missing duration":       {fields: `,"exit_code":0`},
+		"wrong exit type":        {fields: `,"exit_code":"0","duration_ms":0`},
+		"wrong duration type":    {fields: `,"exit_code":0,"duration_ms":false`},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			client := startSourceDaemon(t, func(conn net.Conn) {
+				request, err := vmexecwire.DecodeSourceRequest(context.Background(), conn)
+				if err != nil {
+					return
+				}
+				body := `{"schema_version":1,"request_id":"` + request.RequestID + `","type":"result"` + tc.fields + "}"
+				prefix := make([]byte, len(vmexecwire.FrameMagic)+2+4)
+				copy(prefix, vmexecwire.FrameMagic)
+				binary.BigEndian.PutUint16(prefix[len(vmexecwire.FrameMagic):], 1)
+				binary.BigEndian.PutUint32(prefix[len(vmexecwire.FrameMagic)+2:], uint32(len(body)))
+				_, _ = conn.Write(append(prefix, body...))
+			})
+
+			var status int
+			stdout, stderr := captureRemoteOutput(t, func() int {
+				status = runRemoteExchange(client, vmexecwire.SourceRequest{
+					RequestID:   "00112233445566778899aabbccddeeff",
+					Destination: "target", TargetUser: "alice", Command: "true",
+				})
+				return status
+			})
+			if !tc.valid {
+				assert.Equal(t, 1, status)
+				assert.Equal(t, "error: invalid source response\n", stderr)
+				return
+			}
+			assert.Zero(t, status)
+			assert.Empty(t, stdout)
+			assert.Empty(t, stderr)
+		})
+	}
+}
+
 func TestRemoteSubcommandRedactsRequestDataFromFailures(t *testing.T) {
 	const secretCommand = "echo command-secret-7c25"
 	requests := make(chan vmexecwire.SourceRequest, 1)

@@ -24,6 +24,7 @@ type FloatingIPGuestResult struct {
 	Lifetime             string
 	Ownership            FloatingIPGuestOwnership
 	LeaseRemainingMillis uint64
+	ExpiredSelf          bool
 }
 
 func floatingIPGuestResult(
@@ -40,6 +41,8 @@ func floatingIPGuestResult(
 		ResourceID: record.ID, IPv4: record.IPv4, Generation: record.Generation, Ownership: FloatingIPGuestUnassociated,
 	}
 	if !observed.Present || (record.Owner.Lifetime == firewall.FloatingIPFinite && observed.Remaining <= 0) {
+		result.ExpiredSelf = record.Phase == floatingIPOwned && record.Owner.Lifetime == firewall.FloatingIPFinite &&
+			principal.owns(record.Owner)
 		return result, nil
 	}
 	result.Lifetime = string(record.Owner.Lifetime)

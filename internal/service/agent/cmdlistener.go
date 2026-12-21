@@ -97,10 +97,8 @@ func (a *Agent) handleLegacyConnection(ctx context.Context, reader io.Reader, co
 			handleReady(ctx, req, conn, connMu)
 			return
 		case requestTypeExec:
-			if req.SourceSessionID == "" {
-				a.handleExec(ctx, req, conn, connMu)
-				continue
-			}
+			// Exec is the last request on this connection. A disconnect must
+			// interrupt a silent command as well as a streaming one.
 			execCtx, cancel := context.WithCancel(ctx)
 			go func() {
 				var unexpectedInput [1]byte

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -17,7 +18,7 @@ const (
 	managedFileMode = 0o600
 	lockRetryDelay  = 5 * time.Millisecond
 
-	logOpenFlags  = unix.O_WRONLY | unix.O_APPEND | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	logOpenFlags  = unix.O_RDWR | unix.O_APPEND | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	lockOpenFlags = unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 )
 
@@ -35,6 +36,7 @@ type RotatingFileWriter struct {
 	gate      chan struct{}
 	fileFD    int
 	lockFD    int
+	lockStat  unix.Stat_t
 	closed    bool
 	closeErr  error
 	poisoned  bool
@@ -42,20 +44,26 @@ type RotatingFileWriter struct {
 }
 
 type writerDependencies struct {
-	open   func(context.Context, string, int, uint32) (int, error)
-	fchmod func(context.Context, int, uint32) error
-	fstat  func(context.Context, int, *unix.Stat_t) error
-	lstat  func(context.Context, string, *unix.Stat_t) error
-	flock  func(context.Context, int, int) error
-	close  func(context.Context, int) error
-	rename func(context.Context, string, string) error
-	unlink func(context.Context, string) error
-	write  func(context.Context, int, []byte) (int, error)
-	wait   func(context.Context) error
-	euid   func() uint32
+	open     func(context.Context, string, int, uint32) (int, error)
+	fchmod   func(context.Context, int, uint32) error
+	fstat    func(context.Context, int, *unix.Stat_t) error
+	lstat    func(context.Context, string, *unix.Stat_t) error
+	flock    func(context.Context, int, int) error
+	close    func(context.Context, int) error
+	rename   func(context.Context, string, string) error
+	unlink   func(context.Context, string) error
+	write    func(context.Context, int, []byte) (int, error)
+	pread    func(context.Context, int, []byte, int64) (int, error)
+	pwrite   func(context.Context, int, []byte, int64) (int, error)
+	truncate func(context.Context, int, int64) error
+	sync     func(context.Context, int) error
+	syncDir  func(context.Context, string) error
+	wait     func(context.Context) error
+	euid     func() uint32
 }
 
 // NewRotatingFileWriter opens or creates path and its stable sibling lock file.
+// It settles an interrupted rotation or refuses an uncertain append before opening the current log.
 func NewRotatingFileWriter(ctx context.Context, path string) (*RotatingFileWriter, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("rotating: initialize writer: nil context")
@@ -68,7 +76,7 @@ func newRotatingFileWriter(ctx context.Context, path string, deps writerDependen
 		path:        path,
 		lockPath:    path + ".lock",
 		maxBytes:    10 * 1024 * 1024,
-		backupCount: 3,
+		backupCount: maxBackups,
 		deps:        deps,
 		gate:        make(chan struct{}, 1),
 		fileFD:      -1,
@@ -76,11 +84,11 @@ func newRotatingFileWriter(ctx context.Context, path string, deps writerDependen
 	}
 	writer.gate <- struct{}{}
 
-	lockFD, _, err := openManagedFile(ctx, deps, writer.lockPath, lockOpenFlags, true)
+	lockFD, lockStat, err := openManagedFile(ctx, deps, writer.lockPath, lockOpenFlags)
 	if err != nil {
 		return nil, fmt.Errorf("rotating: initialize lock file: %w", err)
 	}
-	writer.lockFD = lockFD
+	writer.lockFD, writer.lockStat = lockFD, lockStat
 	if err := writer.acquireLock(ctx); err != nil {
 		return nil, writer.abortInitialization(ctx, fmt.Errorf("acquire lock: %w", err))
 	}
@@ -92,16 +100,9 @@ func newRotatingFileWriter(ctx context.Context, path string, deps writerDependen
 		)
 	}
 
-	stageErr := ensureRotationStagesAbsent(ctx, deps, writer.path, writer.backupCount)
-	var fileFD int
-	var openErr error
-	if stageErr == nil {
-		fileFD, _, openErr = openManagedFile(ctx, deps, writer.path, logOpenFlags, false)
-	} else {
-		openErr = stageErr
-	}
+	openErr := writer.recoverPending(ctx)
 	if openErr == nil {
-		writer.fileFD = fileFD
+		_, openErr = writer.ensureCurrentFile(ctx)
 	}
 	unlockErr := writer.releaseLock(ctx)
 	if err := errors.Join(openErr, unlockErr); err != nil {
@@ -147,29 +148,55 @@ func (w *RotatingFileWriter) WriteContext(ctx context.Context, p []byte) (n int,
 		return 0, fmt.Errorf("rotating: write: context after acquiring lock: %w", err)
 	}
 
+	if err := w.recoverPending(ctx); err != nil {
+		return 0, err
+	}
 	stat, err := w.ensureCurrentFile(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("rotating: write: %w", err)
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if shouldRotate(stat.Size, int64(len(p)), w.maxBytes) {
-		if err := w.rotate(ctx, stat); err != nil {
+		stat, err = w.rotate(ctx, stat)
+		if err != nil {
 			return 0, fmt.Errorf("rotating: write: rotate: %w", err)
 		}
 	}
+	if err := w.verifyCurrentExtent(ctx, stat); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := w.setEvidence(ctx, []byte{appendPending}); err != nil {
+		return 0, err
+	}
 
 	n, err = w.deps.write(ctx, w.fileFD, p)
+	cleanupCtx := context.WithoutCancel(ctx)
 	if n < 0 || n > len(p) {
-		invalidCountErr := fmt.Errorf("rotating: write record: invalid byte count %d for %d-byte input", n, len(p))
-		poisonCause = errors.Join(invalidCountErr, err)
+		invalidCountErr := fmt.Errorf("invalid byte count %d for %d-byte input", n, len(p))
+		poisonCause = errors.Join(invalidCountErr, err, w.rollbackAppend(cleanupCtx, stat, nil))
 		return 0, poisonCause
 	}
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
-		poisonCause = fmt.Errorf("rotating: write record: %w", err)
+		rollbackErr := w.rollbackAppend(cleanupCtx, stat, p[:n])
+		poisonCause = errors.Join(fmt.Errorf("rotating: write record: %w", err), rollbackErr)
 		return n, poisonCause
 	}
-	if n != len(p) {
-		poisonCause = fmt.Errorf("rotating: write record: %w", io.ErrShortWrite)
+	stat.Size += int64(n)
+	if err := w.verifyCurrentExtent(cleanupCtx, stat); err != nil {
+		poisonCause = errors.Join(ErrRecoveryRequired, err)
 		return n, poisonCause
+	}
+	if err := w.sealAppend(cleanupCtx); err != nil {
+		poisonCause = err
+		return n, err
 	}
 	return n, nil
 }
@@ -279,16 +306,12 @@ func (w *RotatingFileWriter) poison(ctx context.Context, cause error) error {
 }
 
 func (w *RotatingFileWriter) ensureCurrentFile(ctx context.Context) (unix.Stat_t, error) {
-	if err := ensureRotationStagesAbsent(ctx, w.deps, w.path, w.backupCount); err != nil {
-		return unix.Stat_t{}, err
-	}
-	candidateFD, candidateStat, err := openManagedFile(ctx, w.deps, w.path, logOpenFlags, false)
+	candidateFD, candidateStat, err := openManagedFile(ctx, w.deps, w.path, logOpenFlags)
 	if err != nil {
 		return unix.Stat_t{}, fmt.Errorf("reopen current log: %w", err)
 	}
 	if w.fileFD < 0 {
-		w.fileFD = candidateFD
-		return candidateStat, nil
+		return w.installCurrent(ctx, candidateFD, candidateStat)
 	}
 
 	var currentStat unix.Stat_t
@@ -315,255 +338,16 @@ func (w *RotatingFileWriter) ensureCurrentFile(ctx context.Context) (unix.Stat_t
 			wrapCloseError("reopened log file", candidateCloseErr),
 		)
 	}
-	w.fileFD = candidateFD
-	return candidateStat, nil
+	return w.installCurrent(ctx, candidateFD, candidateStat)
 }
 
-func (w *RotatingFileWriter) rotate(ctx context.Context, currentStat unix.Stat_t) error {
-	transaction, err := prepareRotation(ctx, w, currentStat)
-	if err != nil {
-		return err
+func (w *RotatingFileWriter) installCurrent(ctx context.Context, fd int, stat unix.Stat_t) (unix.Stat_t, error) {
+	// Seal the stable lock and current names before either can carry durable append evidence.
+	if err := w.syncLogDirectory(ctx); err != nil {
+		return stat, errors.Join(err, wrapCloseError("current log", w.deps.close(context.WithoutCancel(ctx), fd)))
 	}
-	currentFD := w.fileFD
-	w.fileFD = -1
-	if err := w.deps.close(context.WithoutCancel(ctx), currentFD); err != nil {
-		return fmt.Errorf("close current log: %w", err)
-	}
-
-	rollback := func(primary error) error {
-		return errors.Join(primary, transaction.rollback(context.WithoutCancel(ctx)))
-	}
-	for index := range transaction.entries {
-		entry := &transaction.entries[index]
-		if !entry.exists {
-			continue
-		}
-		if err := transaction.move(ctx, index, entry.stage); err != nil {
-			return rollback(fmt.Errorf("stage rotation entry %d: %w", index, err))
-		}
-	}
-
-	for index := 0; index < w.backupCount; index++ {
-		entry := &transaction.entries[index]
-		if !entry.exists {
-			continue
-		}
-		destination := transaction.entries[index+1].original
-		if err := transaction.move(ctx, index, destination); err != nil {
-			return rollback(fmt.Errorf("publish rotation entry %d: %w", index, err))
-		}
-	}
-
-	fileFD, fileStat, err := openManagedFile(ctx, w.deps, w.path, logOpenFlags, false)
-	if err != nil {
-		return rollback(fmt.Errorf("reopen rotated log: %w", err))
-	}
-	w.fileFD = fileFD
-	transaction.newCurrentFD = fileFD
-	transaction.newCurrentStat = fileStat
-
-	oldest := &transaction.entries[len(transaction.entries)-1]
-	if oldest.exists {
-		if err := transaction.removeOldest(ctx, oldest); err != nil {
-			return rollback(fmt.Errorf("remove oldest backup: %w", err))
-		}
-	}
-	transaction.committed = true
-	return nil
-}
-
-type rotationEntry struct {
-	original string
-	stage    string
-	location string
-	stat     unix.Stat_t
-	exists   bool
-}
-
-type rotationTransaction struct {
-	writer         *RotatingFileWriter
-	entries        []rotationEntry
-	newCurrentFD   int
-	newCurrentStat unix.Stat_t
-	committed      bool
-}
-
-func prepareRotation(
-	ctx context.Context,
-	writer *RotatingFileWriter,
-	currentStat unix.Stat_t,
-) (*rotationTransaction, error) {
-	transaction := &rotationTransaction{writer: writer, newCurrentFD: -1}
-	for index := 0; index <= writer.backupCount; index++ {
-		original := writer.path
-		if index > 0 {
-			original = fmt.Sprintf("%s.%d", writer.path, index)
-		}
-		stat, exists, err := inspectManagedPath(ctx, writer.deps, original)
-		if err != nil {
-			return nil, fmt.Errorf("inspect rotation entry %d: %w", index, err)
-		}
-		if index == 0 && (!exists || !sameFileIdentity(stat, currentStat)) {
-			return nil, fmt.Errorf("admit current log: path no longer names the open file")
-		}
-		stage := rotationStagePath(writer.path, index)
-		if _, stageExists, err := inspectManagedPath(ctx, writer.deps, stage); err != nil {
-			return nil, fmt.Errorf("inspect rotation stage %d: %w", index, err)
-		} else if stageExists {
-			return nil, fmt.Errorf("admit rotation stage %d: unfinished rotation state exists", index)
-		}
-		transaction.entries = append(transaction.entries, rotationEntry{
-			original: original,
-			stage:    stage,
-			location: original,
-			stat:     stat,
-			exists:   exists,
-		})
-	}
-	return transaction, nil
-}
-
-func (transaction *rotationTransaction) move(ctx context.Context, index int, destination string) error {
-	entry := &transaction.entries[index]
-	if !entry.exists {
-		return nil
-	}
-	source := entry.location
-	if err := verifyExpectedPath(ctx, transaction.writer.deps, source, entry.stat); err != nil {
-		return err
-	}
-	if _, exists, err := inspectManagedPath(ctx, transaction.writer.deps, destination); err != nil {
-		return fmt.Errorf("inspect rename destination %q: %w", destination, err)
-	} else if exists {
-		return fmt.Errorf("admit rename destination %q: path already exists", destination)
-	}
-
-	renameErr := transaction.writer.deps.rename(ctx, source, destination)
-	locatedAt, verifyErr := locateExpectedPath(ctx, transaction.writer.deps, entry.stat, source, destination)
-	if locatedAt != "" {
-		entry.location = locatedAt
-	}
-	if renameErr != nil {
-		renameErr = fmt.Errorf("rename %q to %q: %w", source, destination, renameErr)
-	}
-	return errors.Join(renameErr, verifyErr)
-}
-
-func (transaction *rotationTransaction) removeOldest(ctx context.Context, entry *rotationEntry) error {
-	if err := verifyExpectedPath(ctx, transaction.writer.deps, entry.location, entry.stat); err != nil {
-		return err
-	}
-	evidencePath := rotationPruneEvidencePath(transaction.writer.path)
-	evidenceStat, err := createRotationEvidence(ctx, transaction.writer.deps, evidencePath)
-	if err != nil {
-		return fmt.Errorf("create prune evidence: %w", err)
-	}
-
-	unlinkErr := transaction.writer.deps.unlink(ctx, entry.location)
-	remainingStat, exists, inspectErr := inspectManagedPath(ctx, transaction.writer.deps, entry.location)
-	if inspectErr != nil {
-		return errors.Join(unlinkErr, fmt.Errorf("inspect oldest backup after unlink: %w", inspectErr))
-	}
-	if exists {
-		var outcomeErr error
-		if sameFileIdentity(remainingStat, entry.stat) {
-			outcomeErr = unlinkErr
-			if outcomeErr == nil {
-				outcomeErr = fmt.Errorf("unlink oldest backup reported success but inode remains")
-			}
-		} else {
-			outcomeErr = errors.Join(unlinkErr, fmt.Errorf("oldest backup inode changed during unlink"))
-			// An unexpected inode at the stage path is itself fail-closed evidence. Retain the explicit evidence too.
-			return outcomeErr
-		}
-		cleanupErr := unlinkExpectedPath(
-			context.WithoutCancel(ctx),
-			transaction.writer.deps,
-			evidencePath,
-			evidenceStat,
-		)
-		return errors.Join(outcomeErr, wrapCleanupError("prune evidence", cleanupErr))
-	}
-
-	entry.exists = false
-	entry.location = ""
-	transaction.committed = true
-	cleanupErr := unlinkExpectedPath(
-		context.WithoutCancel(ctx),
-		transaction.writer.deps,
-		evidencePath,
-		evidenceStat,
-	)
-	return errors.Join(unlinkErr, wrapCleanupError("prune evidence", cleanupErr))
-}
-
-func (transaction *rotationTransaction) rollback(ctx context.Context) error {
-	if transaction.committed {
-		return nil
-	}
-	var rollbackErrors []error
-	if transaction.newCurrentFD >= 0 {
-		rollbackErrors = append(
-			rollbackErrors,
-			wrapCloseError("new current log", transaction.writer.deps.close(ctx, transaction.newCurrentFD)),
-		)
-		transaction.writer.fileFD = -1
-		transaction.newCurrentFD = -1
-		if err := unlinkExpectedPath(
-			ctx,
-			transaction.writer.deps,
-			transaction.writer.path,
-			transaction.newCurrentStat,
-		); err != nil {
-			rollbackErrors = append(rollbackErrors, fmt.Errorf("remove new current log: %w", err))
-		}
-	}
-
-	for index := range transaction.entries {
-		entry := &transaction.entries[index]
-		if !entry.exists || entry.location == entry.stage {
-			continue
-		}
-		if err := transaction.move(ctx, index, entry.stage); err != nil {
-			rollbackErrors = append(rollbackErrors, fmt.Errorf("restage rotation entry %d: %w", index, err))
-		}
-	}
-	for index := len(transaction.entries) - 1; index >= 0; index-- {
-		entry := &transaction.entries[index]
-		if !entry.exists || entry.location != entry.stage {
-			continue
-		}
-		if err := transaction.move(ctx, index, entry.original); err != nil {
-			rollbackErrors = append(rollbackErrors, fmt.Errorf("restore rotation entry %d: %w", index, err))
-		}
-	}
-	if err := errors.Join(rollbackErrors...); err != nil {
-		return fmt.Errorf("rollback rotation: %w", err)
-	}
-	return nil
-}
-
-func ensureRotationStagesAbsent(
-	ctx context.Context,
-	deps writerDependencies,
-	path string,
-	backupCount int,
-) error {
-	for index := 0; index <= backupCount; index++ {
-		stage := rotationStagePath(path, index)
-		if _, exists, err := inspectManagedPath(ctx, deps, stage); err != nil {
-			return fmt.Errorf("inspect rotation stage %d: %w", index, err)
-		} else if exists {
-			return fmt.Errorf("admit rotation stage %d: unfinished rotation state exists", index)
-		}
-	}
-	evidencePath := rotationPruneEvidencePath(path)
-	if _, exists, err := inspectManagedPath(ctx, deps, evidencePath); err != nil {
-		return fmt.Errorf("inspect rotation prune evidence: %w", err)
-	} else if exists {
-		return fmt.Errorf("admit rotation prune evidence: unfinished rotation state exists")
-	}
-	return nil
+	w.fileFD = fd
+	return stat, nil
 }
 
 func rotationStagePath(path string, index int) string {
@@ -574,41 +358,12 @@ func rotationPruneEvidencePath(path string) string {
 	return path + ".rotate-prune"
 }
 
-func createRotationEvidence(
-	ctx context.Context,
-	deps writerDependencies,
-	path string,
-) (unix.Stat_t, error) {
-	fd, err := deps.open(ctx, path, logOpenFlags|unix.O_CREAT|unix.O_EXCL, managedFileMode)
-	if err != nil {
-		return unix.Stat_t{}, fmt.Errorf("create %q: %w", path, err)
-	}
-	abort := func(primary error) (unix.Stat_t, error) {
-		closeErr := deps.close(context.WithoutCancel(ctx), fd)
-		return unix.Stat_t{}, errors.Join(primary, wrapCloseError(path, closeErr))
-	}
-	if err := deps.fchmod(ctx, fd, managedFileMode); err != nil {
-		return abort(fmt.Errorf("set mode on %q: %w", path, err))
-	}
-	var stat unix.Stat_t
-	if err := deps.fstat(ctx, fd, &stat); err != nil {
-		return abort(fmt.Errorf("stat %q: %w", path, err))
-	}
-	if err := admitManagedFile(path, stat, deps.euid(), true); err != nil {
-		return abort(err)
-	}
-	if err := deps.close(context.WithoutCancel(ctx), fd); err != nil {
-		return unix.Stat_t{}, wrapCloseError(path, err)
-	}
-	return stat, nil
-}
-
 func verifyExpectedPath(ctx context.Context, deps writerDependencies, path string, expected unix.Stat_t) error {
 	stat, exists, err := inspectManagedPath(ctx, deps, path)
 	if err != nil {
 		return fmt.Errorf("inspect %q before rename: %w", path, err)
 	}
-	if !exists || !sameFileIdentity(stat, expected) {
+	if !exists || !sameFileExtent(stat, expected) {
 		return fmt.Errorf("admit %q before rename: inode changed", path)
 	}
 	return nil
@@ -626,8 +381,8 @@ func locateExpectedPath(
 	if err := errors.Join(sourceErr, destinationErr); err != nil {
 		return "", fmt.Errorf("verify rename result: %w", err)
 	}
-	sourceMatches := sourceExists && sameFileIdentity(sourceStat, expected)
-	destinationMatches := destinationExists && sameFileIdentity(destinationStat, expected)
+	sourceMatches := sourceExists && sameFileExtent(sourceStat, expected)
+	destinationMatches := destinationExists && sameFileExtent(destinationStat, expected)
 	switch {
 	case sourceMatches && !destinationExists:
 		return source, nil
@@ -660,6 +415,17 @@ func sameFileIdentity(left, right unix.Stat_t) bool {
 	return left.Dev == right.Dev && left.Ino == right.Ino
 }
 
+func sameFileExtent(left, right unix.Stat_t) bool {
+	return sameFileIdentity(left, right) && left.Size == right.Size
+}
+
+func (w *RotatingFileWriter) syncLogDirectory(ctx context.Context) error {
+	if err := w.deps.syncDir(ctx, filepath.Dir(w.path)); err != nil {
+		return fmt.Errorf("rotating: sync log directory: %w", err)
+	}
+	return nil
+}
+
 func (w *RotatingFileWriter) abortInitialization(ctx context.Context, primary error) error {
 	var cleanupErrors []error
 	if w.fileFD >= 0 {
@@ -684,13 +450,12 @@ func openManagedFile(
 	deps writerDependencies,
 	path string,
 	baseFlags int,
-	requireEmpty bool,
 ) (int, unix.Stat_t, error) {
 	// CRITICAL: The exclusive create distinguishes new files that need mode finalization; every existing-file open
 	// rejects a symlink leaf and admits only the expected user's private, one-link regular file.
 	fd, err := deps.open(ctx, path, baseFlags|unix.O_CREAT|unix.O_EXCL, managedFileMode)
 	created := err == nil
-	if errors.Is(err, unix.EEXIST) {
+	if errors.Is(err, unix.EEXIST) && baseFlags&unix.O_EXCL == 0 {
 		fd, err = deps.open(ctx, path, baseFlags, 0)
 	}
 	if err != nil {
@@ -710,7 +475,7 @@ func openManagedFile(
 	if err := deps.fstat(ctx, fd, &stat); err != nil {
 		return abort(fmt.Errorf("stat %q: %w", path, err))
 	}
-	if err := admitManagedFile(path, stat, deps.euid(), requireEmpty); err != nil {
+	if err := admitManagedFile(path, stat, deps.euid()); err != nil {
 		return abort(err)
 	}
 	return fd, stat, nil
@@ -724,13 +489,13 @@ func inspectManagedPath(ctx context.Context, deps writerDependencies, path strin
 		}
 		return unix.Stat_t{}, false, err
 	}
-	if err := admitManagedFile(path, stat, deps.euid(), false); err != nil {
+	if err := admitManagedFile(path, stat, deps.euid()); err != nil {
 		return unix.Stat_t{}, false, err
 	}
 	return stat, true, nil
 }
 
-func admitManagedFile(path string, stat unix.Stat_t, expectedEUID uint32, requireEmpty bool) error {
+func admitManagedFile(path string, stat unix.Stat_t, expectedEUID uint32) error {
 	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
 		return fmt.Errorf("admit %q: not a regular file", path)
 	}
@@ -742,9 +507,6 @@ func admitManagedFile(path string, stat unix.Stat_t, expectedEUID uint32, requir
 	}
 	if stat.Mode&0o7777 != managedFileMode {
 		return fmt.Errorf("admit %q: mode is not 0600", path)
-	}
-	if requireEmpty && stat.Size != 0 {
-		return fmt.Errorf("admit %q: lock file is not empty", path)
 	}
 	return nil
 }
@@ -761,13 +523,6 @@ func wrapCloseError(description string, err error) error {
 		return nil
 	}
 	return fmt.Errorf("close %s: %w", description, err)
-}
-
-func wrapCleanupError(description string, err error) error {
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("clean up %s: %w", description, err)
 }
 
 func defaultWriterDependencies() writerDependencies {
@@ -804,6 +559,25 @@ func defaultWriterDependencies() writerDependencies {
 		},
 		write: func(_ context.Context, fd int, p []byte) (int, error) {
 			return unix.Write(fd, p)
+		},
+		pread: func(_ context.Context, fd int, p []byte, offset int64) (int, error) {
+			return unix.Pread(fd, p, offset)
+		},
+		pwrite: func(_ context.Context, fd int, p []byte, offset int64) (int, error) {
+			return unix.Pwrite(fd, p, offset)
+		},
+		truncate: func(_ context.Context, fd int, size int64) error {
+			return unix.Ftruncate(fd, size)
+		},
+		sync: func(_ context.Context, fd int) error {
+			return unix.Fsync(fd)
+		},
+		syncDir: func(_ context.Context, path string) error {
+			fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				return err
+			}
+			return errors.Join(unix.Fsync(fd), unix.Close(fd))
 		},
 		wait: func(ctx context.Context) error {
 			timer := time.NewTimer(lockRetryDelay)

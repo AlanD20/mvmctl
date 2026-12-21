@@ -8,15 +8,28 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// conntrackExchange is deliberately separate from the read-only nftables whitelist. Its only callers
-// construct an AF_INET dump or a fully identified deletion from a decoded kernel flow.
-func conntrackExchange(
+type conntrackTransport struct {
+	*kernelObservationTransport
+	datagram [kernelObservationDatagramBytes]byte
+}
+
+func newConntrackTransport(
+	connection kernelObservationNetlinkConnection,
+	recvmsg kernelObservationRecvmsg,
+) *conntrackTransport {
+	return &conntrackTransport{kernelObservationTransport: newKernelObservationTransport(connection, recvmsg)}
+}
+
+// conntrackExchange is separate from the read-only nftables whitelist. Its only callers construct
+// an AF_INET dump or a fully identified deletion from a decoded kernel flow. Like observation
+// exchanges, it owns its connection exclusively until completion.
+func (transport *conntrackTransport) conntrackExchange(
 	ctx context.Context,
-	transport *kernelObservationTransport,
 	request netlink.Message,
-) (replies []netlink.Message, returnErr error) {
+	visitFlow func(conntrackFlow) error,
+) (returnErr error) {
 	if err := ctx.Err(); err != nil {
-		return nil, kernelObservationTransportError("conntrack context ended before send", err, false)
+		return kernelObservationTransportError("conntrack context ended before send", err, false)
 	}
 	closed := make(chan error, 1)
 	stop := context.AfterFunc(ctx, func() { closed <- transport.closeConnection(context.WithoutCancel(ctx)) })
@@ -26,7 +39,6 @@ func conntrackExchange(
 			closeErr = <-closed
 		}
 		if err := ctx.Err(); err != nil {
-			replies = nil
 			returnErr = kernelObservationTransportError("conntrack request context ended", err, true)
 		}
 		if closeErr != nil {
@@ -35,7 +47,7 @@ func conntrackExchange(
 	}()
 	sent, err := transport.connection.Send(request)
 	if err != nil {
-		return nil, kernelObservationTransportError("send conntrack request", err, true)
+		return kernelObservationTransportError("send conntrack request", err, true)
 	}
 	length := uint32((netlinkHeaderBytes + len(request.Data) + 3) &^ 3)
 	if sent.Header.Type != request.Header.Type ||
@@ -44,70 +56,66 @@ func conntrackExchange(
 		sent.Header.Sequence == 0 ||
 		sent.Header.PID == 0 ||
 		!bytes.Equal(sent.Data, request.Data) {
-		return nil, kernelObservationTransportError("sent conntrack request identity differs", nil, true)
+		return kernelObservationTransportError("sent conntrack request identity differs", nil, true)
 	}
 	raw, err := transport.connection.SyscallConn()
 	if err != nil {
-		return nil, kernelObservationTransportError("acquire conntrack raw socket", err, true)
+		return kernelObservationTransportError("acquire conntrack raw socket", err, true)
 	}
 	if raw == nil {
-		return nil, kernelObservationTransportError("conntrack raw socket is unavailable", nil, true)
+		return kernelObservationTransportError("conntrack raw socket is unavailable", nil, true)
 	}
-	storage := make([]byte, kernelObservationDatagramBytes)
 	for {
-		data, err := transport.receiveDatagram(ctx, raw, storage)
+		data, err := transport.receiveDatagram(ctx, raw, transport.datagram[:])
 		if err != nil {
-			return nil, kernelObservationTransportError("receive conntrack response", err, true)
+			return kernelObservationTransportError("receive conntrack response", err, true)
 		}
-		messages, err := transport.parseDatagram(data, sent.Header.Sequence, sent.Header.PID, transport.budget)
+		// The fixed receive buffer bounds each datagram. Process and discard its records before
+		// reading another datagram, with no snapshot budget charged for unrelated flows.
+		var datagramBudget kernelObservationReceiveBudget
+		messages, err := transport.parseDatagram(data, sent.Header.Sequence, sent.Header.PID, &datagramBudget)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for i, message := range messages {
 			switch message.Header.Type {
 			case netlink.Error:
 				if len(messages) != 1 {
-					return nil, kernelObservationTransportError("conntrack error shares a datagram", nil, true)
+					return kernelObservationTransportError("conntrack error shares a datagram", nil, true)
 				}
-				return nil, decodeKernelNetlinkAcknowledgement(message, sent, request.Header.Type == conntrackDelete)
+				return decodeKernelNetlinkAcknowledgement(message, sent, request.Header.Type == conntrackDelete)
 			case netlink.Done:
 				if request.Header.Type != conntrackGet || i != len(messages)-1 {
-					return nil, kernelObservationTransportError("conntrack terminal response is invalid", nil, true)
+					return kernelObservationTransportError("conntrack terminal response is invalid", nil, true)
 				}
-				if err := validateKernelObservationDone(message, kernelObservationReplyMultipart); err != nil {
-					return nil, err
-				}
-				return replies, nil
+				return validateKernelObservationDone(message, kernelObservationReplyMultipart)
 			default:
 				// An AF_INET conntrack dump marks flow records DUMP_FILTERED on Linux. It still
 				// requires MULTI; interruption and every other unexpected flag remain refusals.
 				if request.Header.Type != conntrackGet ||
-					message.Header.Type != conntrackNew ||
+					visitFlow == nil || message.Header.Type != conntrackNew ||
 					message.Header.Flags & ^netlink.DumpFiltered != netlink.Multi {
-					return nil, kernelObservationTransportError("conntrack response type or flags differ", nil, true)
+					return kernelObservationTransportError("conntrack response type or flags differ", nil, true)
 				}
-				replies = append(replies, message)
+				flow, err := decodeConntrackFlow(message.Data)
+				if err != nil {
+					return err
+				}
+				if err := visitFlow(flow); err != nil {
+					return err
+				}
 			}
 		}
 	}
 }
 
-func collectConntrackFlows(ctx context.Context, transport *kernelObservationTransport) ([]conntrackFlow, error) {
+func (transport *conntrackTransport) scanFlows(
+	ctx context.Context,
+	visitFlow func(conntrackFlow) error,
+) error {
 	request := netlink.Message{
 		Header: netlink.Header{Type: conntrackGet, Flags: netlink.Request | netlink.Dump},
 		Data:   []byte{unix.AF_INET, 0, 0, 0},
 	}
-	replies, err := conntrackExchange(ctx, transport, request)
-	if err != nil {
-		return nil, err
-	}
-	flows := make([]conntrackFlow, 0, len(replies))
-	for _, reply := range replies {
-		flow, err := decodeConntrackFlow(reply.Data)
-		if err != nil {
-			return nil, err
-		}
-		flows = append(flows, flow)
-	}
-	return flows, nil
+	return transport.conntrackExchange(ctx, request, visitFlow)
 }

@@ -730,6 +730,12 @@ func (*recordingGenerationApplicationStore) read(
 	return generationRecord{}, generationRecordFileEvidence{}, false, errors.New("unexpected record read")
 }
 
+func (*recordingGenerationApplicationStore) sealGenerationRecord(
+	context.Context, generationRecord, generationRecordFileEvidence,
+) error {
+	return nil
+}
+
 func (store *recordingGenerationApplicationStore) replace(
 	_ context.Context,
 	_ generationRecord,

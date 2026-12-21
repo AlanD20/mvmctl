@@ -3,9 +3,10 @@ pkgname=mvmctl-bin
 pkgver=0.2.0
 pkgrel=1
 pkgdesc="MicroVM Manager - Container speed, VM isolation"
-arch=('x86_64' 'aarch64')
+arch=('x86_64')
 url="https://github.com/AlanD20/mvmctl"
 license=('MIT')
+options=('!strip' '!debug')
 depends=(
   'iproute2'                      # networking
   'qemu-img'                       # image conversion
@@ -24,21 +25,24 @@ makedepends=()
 provides=('mvmctl')
 conflicts=('mvmctl')
 
-# Release binaries: mvm (x86_64) and mvm-arm64 (aarch64).
-# Arch Linux $CARCH is "x86_64" or "aarch64".
-_arch_suffix=""
-if [[ "$CARCH" == "aarch64" ]]; then
-  _arch_suffix="-arm64"
+_sha256_manpage='07f67bfad8a40379b603cf77001ecac12b0f74093116160485e556841329c239'
+_sha256_x86_64='dc2c1863d2bd6cd7e5dabcfcb39265fe430b36fae1eb2bf12ef38bc0b9b3ddca'
+_sha256_aarch64=''
+
+source=("mvm.1-${pkgver}::https://raw.githubusercontent.com/AlanD20/mvmctl/v${pkgver}/docs/mvm.1")
+sha256sums=("${_sha256_manpage}")
+source_x86_64=("mvm-${pkgver}-x86_64::https://github.com/AlanD20/mvmctl/releases/download/v${pkgver}/mvm")
+sha256sums_x86_64=("${_sha256_x86_64}")
+
+# Only advertise aarch64 once its matching release asset has a verified digest.
+if [[ -n "${_sha256_aarch64}" ]]; then
+  arch+=('aarch64')
+  source_aarch64=("mvm-${pkgver}-aarch64::https://github.com/AlanD20/mvmctl/releases/download/v${pkgver}/mvm-arm64")
+  sha256sums_aarch64=("${_sha256_aarch64}")
 fi
-source=("mvm-${pkgver}::https://github.com/AlanD20/mvmctl/releases/download/v${pkgver}/mvm${_arch_suffix}"
-  "mvm.1-${pkgver}::https://raw.githubusercontent.com/AlanD20/mvmctl/v${pkgver}/docs/mvm.1")
-sha256sums=('dc2c1863d2bd6cd7e5dabcfcb39265fe430b36fae1eb2bf12ef38bc0b9b3ddca' '07f67bfad8a40379b603cf77001ecac12b0f74093116160485e556841329c239')
 
 package() {
-  # Install binary
-  install -Dm755 "${srcdir}/mvm-${pkgver}" "${pkgdir}/usr/bin/mvm"
-
-  # Install man page
-  install -Dm644 "${srcdir}/mvm.1-${pkgver}" "${pkgdir}/usr/share/man/man1/mvm.1"
-  gzip -9 "${pkgdir}/usr/share/man/man1/mvm.1"
+    install -Dm755 "${srcdir}/mvm-${pkgver}-${CARCH}" "${pkgdir}/usr/bin/mvm"
+    install -Dm644 "${srcdir}/mvm.1-${pkgver}" "${pkgdir}/usr/share/man/man1/mvm.1"
+    gzip -9 "${pkgdir}/usr/share/man/man1/mvm.1"
 }

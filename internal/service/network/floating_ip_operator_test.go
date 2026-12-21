@@ -137,6 +137,101 @@ func TestOperatorFloatingIPGenerationAndRetainedAdmission(t *testing.T) {
 	}
 }
 
+func TestOperatorFloatingIPAssociationReplayAdoptsExactActiveOwnership(t *testing.T) {
+	ctx := t.Context()
+	_, store := floatingIPStoreFixture(t)
+	records := floatingIPAssociationRecords()
+	for i, record := range records {
+		if record.TargetOwner != (floatingIPOwner{}) {
+			record.TargetOwner = persistentFloatingIPOwner()
+		}
+		if record.Owner != (floatingIPOwner{}) {
+			record.Owner = persistentFloatingIPOwner()
+		}
+		var previous *floatingIPRecord
+		if i > 0 {
+			previous = &records[i-1]
+		}
+		records[i] = record
+		require.NoError(t, store.persist(ctx, record, previous))
+	}
+	owned := records[len(records)-1]
+	_, principal, _ := delegationFixture(t)
+	observation := firewall.FloatingIPLeaseObservation{
+		Binding:  floatingIPFirewallBinding(owned, owned.Owner),
+		Present:  true,
+		Lifetime: firewall.FloatingIPPersistent,
+	}
+	for name, generation := range map[string]uint64{"original": 1, "current": 2} {
+		t.Run(name, func(t *testing.T) {
+			require.True(t, matchesOperatorFloatingIPAssociationReplay(owned, principal, generation))
+			got, err := adoptOperatorFloatingIPAssociationReplay(t.Context(), store, owned, observation)
+			require.NoError(t, err)
+			want := owned.result()
+			want.AuthorityState = "active"
+			want.AliasSynchronization = "pending"
+			require.Equal(t, want, got)
+			requireFloatingIPReadback(t, store, owned)
+		})
+	}
+
+	for name, change := range map[string]func(*floatingIPGuestPrincipal){
+		"different owner":         func(p *floatingIPGuestPrincipal) { p.ownerUID++ },
+		"different network":       func(p *floatingIPGuestPrincipal) { p.networkID = "different" },
+		"different VM":            func(p *floatingIPGuestPrincipal) { p.vmID = strings.Repeat("c", 32) },
+		"different boot":          func(p *floatingIPGuestPrincipal) { p.bootID = "123e4567-e89b-42d3-a456-426614174001" },
+		"different launch":        func(p *floatingIPGuestPrincipal) { p.launchGeneration++ },
+		"different execution UID": func(p *floatingIPGuestPrincipal) { p.executionUID++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			foreign := principal
+			change(&foreign)
+			require.False(t, matchesOperatorFloatingIPAssociationReplay(owned, foreign, 1))
+			require.False(t, matchesOperatorFloatingIPAssociationReplay(owned, foreign, 2))
+		})
+	}
+	require.False(t, matchesOperatorFloatingIPAssociationReplay(owned, principal, 0))
+	require.False(t, matchesOperatorFloatingIPAssociationReplay(owned, principal, 3))
+	delegated := owned
+	delegated.Owner = floatingIPTransitionOwner()
+	require.False(t, matchesOperatorFloatingIPAssociationReplay(delegated, principal, 1))
+
+	absent := observation
+	absent.Present = false
+	_, err := adoptOperatorFloatingIPAssociationReplay(ctx, store, owned, absent)
+	require.Error(t, err)
+	foreign := observation
+	foreign.Binding.OwnerLaunchGeneration++
+	_, err = adoptOperatorFloatingIPAssociationReplay(ctx, store, owned, foreign)
+	require.Error(t, err)
+	requireFloatingIPReadback(t, store, owned)
+}
+
+func TestOperatorFloatingIPAssociationReplayAcknowledgementMayRetainGeneration(t *testing.T) {
+	record := floatingIPContractRecord()
+	record.Generation = 2
+	record.Phase = floatingIPOwned
+	record.Owner = persistentFloatingIPOwner()
+	result := record.result()
+	result.AuthorityState = "active"
+	result.AliasSynchronization = "synchronized"
+	for _, generation := range []uint64{1, 2} {
+		require.NoError(t, validateFloatingIPOperatorResult(
+			result, record.ID, record.NetworkID, record.Owner.VMID, generation, true,
+		))
+	}
+	require.Error(t, validateFloatingIPOperatorResult(
+		result, record.ID, record.NetworkID, record.Owner.VMID, 3, true,
+	))
+	require.Error(t, validateFloatingIPOperatorResult(
+		result, record.ID, record.NetworkID, record.Owner.VMID, 2, false,
+	))
+	result.AliasSynchronization = "pending"
+	require.Error(t, validateFloatingIPOperatorResult(
+		result, record.ID, record.NetworkID, record.Owner.VMID, 2, true,
+	))
+}
+
 func TestOperatorFloatingIPReleaseFailureOutcomeTracksPublicationAndDeferredCleanup(t *testing.T) {
 	// Rationale: root intent can be durable before fencing fails; an authoritative error frame must still
 	// tell the operator to inspect rather than replay a release using its old generation.

@@ -137,7 +137,8 @@ func observeUplink(
 		link.flags&unix.IFF_UP == 0 || isManagedUplinkLink(*link) {
 		return selectedUplink{}, fmt.Errorf("NAT uplink %q must be an up, independent host interface", name)
 	}
-	addresses, err := adapter.listIPv4Addresses(ctx, fd, link.ifIndex)
+	pointToPoint := link.flags&unix.IFF_POINTOPOINT != 0
+	addresses, err := adapter.readIPv4Addresses(ctx, fd, link.ifIndex, pointToPoint)
 	if err != nil {
 		return selectedUplink{}, err
 	}
@@ -149,6 +150,11 @@ func observeUplink(
 		return selectedUplink{}, fmt.Errorf("NAT uplink %q has no usable IPv4 address", name)
 	}
 	if slices.ContainsFunc(addresses, func(address routeAddressObservation) bool {
+		if address.peer.IsValid() {
+			// In a point-to-point address the prefix describes the peer.
+			peerPrefix := netip.PrefixFrom(address.peer, address.prefix.Bits())
+			return guestPrefix.Contains(address.prefix.Addr()) || peerPrefix.Overlaps(guestPrefix)
+		}
 		return address.prefix.Overlaps(guestPrefix)
 	}) {
 		return selectedUplink{}, fmt.Errorf("NAT uplink %q overlaps the managed guest subnet", name)
@@ -158,9 +164,14 @@ func observeUplink(
 		kind: link.kind, deviceType: link.deviceType, alias: link.alias, master: link.master}
 	if gateway.IsValid() {
 		if !slices.ContainsFunc(addresses, func(address routeAddressObservation) bool {
-			return address.scope == unix.RT_SCOPE_UNIVERSE &&
-				address.flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) == 0 &&
-				usableOnLinkGateway(address.prefix, gateway)
+			if address.scope != unix.RT_SCOPE_UNIVERSE ||
+				address.flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) != 0 {
+				return false
+			}
+			if address.peer.IsValid() {
+				return gateway == address.peer
+			}
+			return usableOnLinkGateway(address.prefix, gateway)
 		}) {
 			return selectedUplink{}, fmt.Errorf("NAT gateway %s is not on-link for %q", gateway, name)
 		}
@@ -282,12 +293,16 @@ func isManagedUplinkLink(link routeLinkObservation) bool {
 	if strings.HasPrefix(link.alias, "mvmctl:") {
 		return true
 	}
-	for _, prefix := range []string{"mvb", "mvh", "mvn", "mvl", "mvt"} {
-		if strings.HasPrefix(link.name.String(), prefix) {
-			return true
-		}
+	if len(link.name) != linuxInterfaceNameMax {
+		return false
 	}
-	return false
+	prefix := link.name.String()[:3]
+	switch prefix {
+	case "mvb", "mvh", "mvn", "mvl", "mvt":
+		return validateDerivedEffectLinkName(link.name, prefix) == nil
+	default:
+		return false
+	}
 }
 
 func (adapter *directRouteNetlink) listDefaultIPv4Routes(

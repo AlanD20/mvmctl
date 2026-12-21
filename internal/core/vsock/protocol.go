@@ -78,90 +78,57 @@ func dialAndHandshake(ctx context.Context, vmID string, port int, attemptNum int
 }
 
 // connectGuest performs the guest CONNECT protocol on an admitted host-vsock connection.
-func connectGuest(ctx context.Context, conn net.Conn, vmID string, port int, attemptNum int) (net.Conn, error) {
+func connectGuest(
+	ctx context.Context, conn net.Conn, vmID string, port int, attemptNum int,
+) (_ net.Conn, returnErr error) {
+	defer func() {
+		if returnErr != nil {
+			_ = conn.Close()
+		}
+	}()
 	deadline := time.Now().Add(constConnectTimeout)
 	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
 		deadline = callerDeadline
 	}
 	if err := conn.SetDeadline(deadline); err != nil {
-		conn.Close()
 		return nil, errs.WrapMsg(errs.CodeVsockHandshakeFailed, "set CONNECT deadline", err)
 	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	// The unprivileged caller alone selects the guest port and later supplies its agent token.
-	_, err := fmt.Fprintf(conn, "CONNECT %d\n", port)
+	if _, err := fmt.Fprintf(conn, "CONNECT %d\n", port); err != nil {
+		return nil, connectHandshakeError(ctx, "failed to write CONNECT handshake", err)
+	}
+
+	response, err := readConnectResponseLine(conn)
 	if err != nil {
-		conn.Close()
-		return nil, errs.WrapMsg(errs.CodeVsockHandshakeFailed,
-			"failed to write CONNECT handshake", err)
+		slog.Debug("vsock handshake read failed", "vm_id", vmID, "port", port, "attempt", attemptNum, "error", err)
+		return nil, connectHandshakeError(ctx, "failed to read CONNECT response", err)
 	}
-
-	// Set per-attempt read timeout to prevent blocking on a half-open
-	// connection (Firecracker accepts UDS connect but never responds).
-	if err := conn.SetReadDeadline(deadline); err != nil {
-		conn.Close()
-		return nil, errs.WrapMsg(errs.CodeVsockHandshakeFailed,
-			"failed to set read deadline", err)
+	// Firecracker acknowledges with "OK <assigned_hostside_port>\n".
+	if !validConnectResponse(response) {
+		got := trimTrailingNewline(response)
+		slog.Debug("vsock handshake failed", "vm_id", vmID, "port", port, "attempt", attemptNum, "response", got)
+		return nil, errs.New(errs.CodeVsockHandshakeFailed,
+			fmt.Sprintf("handshake failed: got %q, expected \"OK ...\"", got))
 	}
-
-	// Read response with context awareness: launch a goroutine and select
-	// on both the read result and context cancellation.
-	type readResult struct {
-		resp string
-		err  error
+	stop()
+	if err := setupContextError(ctx); err != nil {
+		return nil, errs.WrapMsg(errs.CodeVsockHandshakeFailed, "handshake cancelled by context", err)
 	}
-	resCh := make(chan readResult, 1)
-	go func() {
-		resp, err := readConnectResponseLine(conn)
-		resCh <- readResult{resp, err}
-	}()
-
-	select {
-	case res := <-resCh:
-		if res.err != nil {
-			conn.Close()
-			slog.Debug("vsock handshake read failed",
-				"vm_id", vmID,
-				"port", port,
-				"attempt", attemptNum,
-				"error", res.err,
-			)
-			return nil, errs.WrapMsg(errs.CodeVsockHandshakeFailed,
-				"failed to read CONNECT response", res.err)
-		}
-		// Firecracker acknowledges with "OK <assigned_hostside_port>\n" where
-		// the host-side port is dynamically assigned, NOT the requested port.
-		// See https://github.com/firecracker-microvm/firecracker/blob/main/docs/vsock.md
-		if !validConnectResponse(res.resp) {
-			conn.Close()
-			// Build safe error message (avoid panic on empty/short response).
-			got := res.resp
-			if len(got) > 0 && got[len(got)-1] == '\n' {
-				got = got[:len(got)-1]
-			}
-			slog.Debug("vsock handshake failed",
-				"vm_id", vmID,
-				"port", port,
-				"attempt", attemptNum,
-				"response", got,
-			)
-			return nil, errs.New(errs.CodeVsockHandshakeFailed,
-				fmt.Sprintf("handshake failed: got %q, expected \"OK ...\"", got))
-		}
-		// Clear read deadline so the caller's own deadline governs later reads.
-		_ = conn.SetDeadline(time.Time{}) // The ordinary command/copy context owns the later lifetime.
-		slog.Debug("vsock handshake succeeded",
-			"vm_id", vmID,
-			"port", port,
-			"attempt", attemptNum,
-			"response", trimTrailingNewline(res.resp),
-		)
-		return conn, nil
-
-	case <-ctx.Done():
-		conn.Close()
-		return nil, errs.WrapMsg(errs.CodeVsockHandshakeFailed,
-			"handshake cancelled by context", ctx.Err())
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return nil, errs.WrapMsg(errs.CodeVsockHandshakeFailed, "clear CONNECT deadline", err)
 	}
+	slog.Debug("vsock handshake succeeded",
+		"vm_id", vmID, "port", port, "attempt", attemptNum, "response", trimTrailingNewline(response))
+	return conn, nil
+}
+
+func connectHandshakeError(ctx context.Context, message string, err error) error {
+	if contextErr := setupContextError(ctx); contextErr != nil {
+		return errs.WrapMsg(errs.CodeVsockHandshakeFailed, "handshake cancelled by context", contextErr)
+	}
+	return errs.WrapMsg(errs.CodeVsockHandshakeFailed, message, err)
 }
 
 // readConnectResponseLine reads only the ACK bytes, preserving any immediately following guest data.

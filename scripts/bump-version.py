@@ -3,7 +3,6 @@
 
 This script updates version numbers in:
 - internal/lib/version/info.go (Go source version defaults)
-- packaging/PKGBUILD (pkgver)
 - packaging/mvmctl.spec (Version)
 - packaging/debian/changelog (new entry)
 - docs/mvm.1 (version in .TH header)
@@ -81,39 +80,6 @@ def update_go_version(root: Path, new_version: str, dry_run: bool) -> None:
     if not dry_run:
         file_path.write_text(new_content)
     print(f"  internal/lib/version/info.go: {old_version} \u2192 {new_version}")
-
-
-def update_pkgbuild(
-    root: Path,
-    new_version: str,
-    dry_run: bool,
-    author: tuple[str, str] = (_DEFAULT_AUTHOR_NAME, _DEFAULT_AUTHOR_EMAIL),
-) -> None:
-    """Update pkgver and maintainer in packaging/PKGBUILD."""
-    file_path = root / "packaging" / "PKGBUILD"
-    if not file_path.exists():
-        print(f"  \u26a0\ufe0f  packaging/PKGBUILD: file not found")
-        return
-
-    content = file_path.read_text()
-    old_version = re.search(r"^pkgver=([0-9.]+)", content, re.M)
-
-    if old_version:
-        old = old_version.group(1)
-        base_version = new_version.split("-")[0]
-        new_content = re.sub(r"^pkgver=[0-9.]+", f"pkgver={base_version}", content, flags=re.M)
-
-        # Update maintainer
-        new_content = re.sub(
-            r"# Maintainer: .*", f"# Maintainer: {author[0]} <{author[1]}>", new_content
-        )
-
-        if not dry_run:
-            file_path.write_text(new_content)
-        print(f"  packaging/PKGBUILD: {old} \u2192 {base_version}")
-
-    else:
-        print(f"  \u26a0\ufe0f  packaging/PKGBUILD: pkgver not found")
 
 
 def update_rpm_spec(root: Path, new_version: str, dry_run: bool) -> None:
@@ -391,7 +357,6 @@ Examples:
     # Update all files
     print("Updating files:")
     update_go_version(root, args.version, args.dry_run)
-    update_pkgbuild(root, args.version, args.dry_run, author)
     update_rpm_spec(root, args.version, args.dry_run)
     update_rpm_changelog(root, args.version, args.dry_run, changelog_content, author)
     update_debian_changelog(root, args.version, args.dry_run, changelog_content, author)

@@ -2,14 +2,12 @@ package api
 
 import (
 	"context"
-	"strings"
 
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/firewall"
 	"mvmctl/internal/service/network"
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
-	"mvmctl/pkg/errs"
 )
 
 type LabelTrafficPolicyAPI interface {
@@ -82,39 +80,7 @@ func (op *Operation) LabelTrafficPolicyRemove(ctx context.Context, input inputs.
 		return err
 	}
 	client := network.NewTrafficPolicyClient()
-	policies, err := client.ListLabelTrafficPolicies(ctx)
-	if err != nil {
-		return err
-	}
-	resolved := make(map[string]firewall.LabelTrafficPolicy, len(input.Identifiers))
-	for _, identifier := range input.Identifiers {
-		var match firewall.LabelTrafficPolicy
-		for _, policy := range policies {
-			if !strings.HasPrefix(policy.ID, identifier) {
-				continue
-			}
-			if match.ID != "" {
-				return errs.New(errs.CodePolicyAmbiguous, "ambiguous label traffic policy", errs.WithEntity(identifier))
-			}
-			match = policy
-		}
-		if match.ID == "" {
-			return errs.NotFound(errs.CodePolicyNotFound, "label traffic policy not found", errs.WithEntity(identifier))
-		}
-		resolved[match.ID] = match
-	}
-	for _, policy := range policies {
-		if _, found := resolved[policy.ID]; !found {
-			continue
-		}
-		request := labelTrafficPolicyRequest(policy)
-		request.Incarnation = policy.Incarnation
-		request.ClaimID = policy.ClaimID
-		if _, err := client.RemoveLabelTrafficPolicy(ctx, request); err != nil {
-			return err
-		}
-	}
-	return nil
+	return removeRootPolicySelections(ctx, input.Identifiers, client.SelectLabelTrafficPolicy)
 }
 
 func labelTrafficPolicyRequest(policy firewall.LabelTrafficPolicy) network.LabelTrafficPolicyRequest {

@@ -90,7 +90,7 @@ func (transaction *imageConversionTransaction) load(ctx context.Context) (return
 		return rootfsAtomicError("open image conversion receipt", err)
 	}
 	defer func() { returnErr = appendRootfsCleanupError(returnErr, "close conversion receipt", unix.Close(fd)) }()
-	before, err := inspectImageConversionFile(ctx, fd, 0, 0, maxImageTransactionBytes)
+	before, err := inspectImageTransactionRecord(ctx, fd)
 	if err != nil {
 		return err
 	}
@@ -105,10 +105,6 @@ func (transaction *imageConversionTransaction) load(ctx context.Context) (return
 	canonical, err := json.Marshal(record)
 	if err != nil || !bytes.Equal(data, canonical) {
 		return rootfsAtomicError("image conversion receipt is not canonical", err)
-	}
-	after, err := inspectImageConversionFile(ctx, fd, 0, 0, maxImageTransactionBytes)
-	if err != nil || after != before {
-		return rootfsAtomicError("image conversion receipt changed during admission", err)
 	}
 	wanted, err := json.Marshal(transaction.request)
 	if err != nil {
@@ -136,6 +132,9 @@ func (transaction *imageConversionTransaction) load(ctx context.Context) (return
 		}
 	default:
 		return rootfsAtomicError("conversion receipt phase is unknown", nil)
+	}
+	if err := sealImageTransactionRecord(ctx, transaction.directoryFD, transaction.leaf, fd, before); err != nil {
+		return err
 	}
 	transaction.record = &record
 	return nil

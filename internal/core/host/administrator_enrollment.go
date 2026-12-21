@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -19,6 +18,7 @@ type administratorEnrollment struct {
 	Operator      string `json:"operator"`
 	UID           string `json:"uid"`
 	GID           string `json:"gid"`
+	EnrollmentID  string `json:"enrollment_id,omitempty"`
 	MemberExisted bool   `json:"member_existed"`
 	Completed     bool   `json:"completed"`
 	Reverted      bool   `json:"reverted,omitempty"`
@@ -33,19 +33,24 @@ func enrollAdministratorOperator(
 	journal *administratorJournal,
 	result *AdministratorInitResult,
 ) (*AdministratorInitResult, error) {
-	record, err := loadAdministratorEnrollment(dir, operator)
+	record, err := readAdministratorEnrollment(dir, operator.uid)
 	if err != nil {
 		return result, administratorFailure("read operator enrollment", err)
 	}
-	groupExists, memberExists, err := administratorMembership(operator)
+	if record != nil {
+		if !record.Reverted && (!record.activeFor(journal) || !record.belongsTo(operator)) {
+			return result, errs.New(errs.CodeHostInitFailed, "operator enrollment identity changed")
+		}
+		if record.EnrollmentID == journal.EnrollmentID &&
+			(record.Reverted || operator.uid == journal.UID && !record.matchesInitial(journal)) {
+			return result, errs.New(errs.CodeHostInitFailed, "operator enrollment contradicts administrator journal")
+		}
+	}
+	memberExists, err := requireAdministratorMembership(operator, journal)
 	if err != nil {
 		return result, administratorFailure("read operator membership", err)
 	}
-	if !groupExists {
-		return result, errs.New(errs.CodeHostInitFailed,
-			"initialized operator group is missing; refusing to repeat global host mutations")
-	}
-	if record == nil || record.Reverted {
+	if !record.activeFor(journal) {
 		priorMembership := memberExists
 		if journal.UID == operator.uid {
 			if journal.Operator != operator.name || journal.GID != operator.gid {
@@ -57,7 +62,7 @@ func enrollAdministratorOperator(
 		}
 		record = &administratorEnrollment{
 			Version: 1, Operator: operator.name, UID: operator.uid, GID: operator.gid,
-			MemberExisted: priorMembership,
+			EnrollmentID: journal.EnrollmentID, MemberExisted: priorMembership,
 		}
 		if err := saveAdministratorEnrollment(ctx, dir, operator, record); err != nil {
 			return result, administratorFailure("persist operator enrollment intent", err)
@@ -70,7 +75,7 @@ func enrollAdministratorOperator(
 				return result, administratorFailure("persist renewed operator enrollment intent", err)
 			}
 		}
-		changes, err := applyAdministratorStep(ctx, operator, 1)
+		changes, err := ensureAdministratorMembership(ctx, operator, journal)
 		result.Changes = append(result.Changes, changes...)
 		if err != nil {
 			return result, administratorFailure("enroll operator", err)
@@ -78,6 +83,11 @@ func enrollAdministratorOperator(
 		result.UserAddedToGroup = true
 	}
 	if !record.Completed {
+		if memberExists {
+			if err := sealAdministratorGroup(ctx); err != nil {
+				return result, administratorFailure("seal observed operator membership", err)
+			}
+		}
 		record.Completed = true
 		if err := saveAdministratorEnrollment(context.WithoutCancel(ctx), dir, operator, record); err != nil {
 			return result, administratorFailure("persist operator enrollment outcome", err)
@@ -87,15 +97,28 @@ func enrollAdministratorOperator(
 }
 
 func administratorEnrollmentName(operator AdministratorOperator) (string, error) {
-	uid, err := strconv.ParseUint(operator.uid, 10, 32)
-	if err != nil || uid == 0 || uid == 1<<32-1 || strconv.FormatUint(uid, 10) != operator.uid {
+	if !validAdministratorID(operator.uid) {
 		return "", errors.New("operator enrollment requires a canonical non-root UID")
 	}
 	return "operator-" + operator.uid + ".json", nil
 }
 
-func loadAdministratorEnrollment(dir *os.File, operator AdministratorOperator) (*administratorEnrollment, error) {
-	name, err := administratorEnrollmentName(operator)
+func (record *administratorEnrollment) activeFor(journal *administratorJournal) bool {
+	return record != nil && !record.Reverted && record.EnrollmentID == journal.EnrollmentID
+}
+
+func (record *administratorEnrollment) belongsTo(operator AdministratorOperator) bool {
+	return record.UID == operator.uid && record.GID == operator.gid && record.Operator == operator.name
+}
+
+func (record *administratorEnrollment) matchesInitial(journal *administratorJournal) bool {
+	initial := AdministratorOperator{name: journal.Operator, uid: journal.UID, gid: journal.GID}
+	return record != nil && record.EnrollmentID == journal.EnrollmentID && record.belongsTo(initial) &&
+		record.MemberExisted == journal.MemberExisted
+}
+
+func readAdministratorEnrollment(dir *os.File, uid string) (*administratorEnrollment, error) {
+	name, err := administratorEnrollmentName(AdministratorOperator{uid: uid})
 	if err != nil {
 		return nil, err
 	}
@@ -111,6 +134,7 @@ func loadAdministratorEnrollment(dir *os.File, operator AdministratorOperator) (
 		Operator      string `json:"operator"`
 		UID           string `json:"uid"`
 		GID           string `json:"gid"`
+		EnrollmentID  string `json:"enrollment_id,omitempty"`
 		MemberExisted *bool  `json:"member_existed"`
 		Completed     *bool  `json:"completed"`
 		Reverted      bool   `json:"reverted,omitempty"`
@@ -124,14 +148,20 @@ func loadAdministratorEnrollment(dir *os.File, operator AdministratorOperator) (
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, errors.New("trailing operator enrollment data")
 	}
-	if wire.Version != 1 || wire.UID != operator.uid || wire.GID != operator.gid ||
-		wire.Operator != operator.name || wire.MemberExisted == nil || wire.Completed == nil {
+	if wire.Version != 1 || wire.UID != uid || !validAdministratorID(wire.GID) ||
+		!validAdministratorName(wire.Operator) ||
+		wire.MemberExisted == nil || wire.Completed == nil {
 		return nil, errors.New("operator enrollment identity mismatch")
 	}
 	return &administratorEnrollment{
 		Version: wire.Version, Operator: wire.Operator, UID: wire.UID, GID: wire.GID,
-		MemberExisted: *wire.MemberExisted, Completed: *wire.Completed, Reverted: wire.Reverted,
+		EnrollmentID: wire.EnrollmentID, MemberExisted: *wire.MemberExisted, Completed: *wire.Completed,
+		Reverted: wire.Reverted,
 	}, nil
+}
+
+func validAdministratorName(name string) bool {
+	return name != "" && !strings.HasPrefix(name, "-") && !strings.ContainsAny(name, ":/\x00\n\r\t ")
 }
 
 func saveAdministratorEnrollment(

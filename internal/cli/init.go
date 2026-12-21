@@ -169,6 +169,9 @@ func (s *initState) dispatch(ctx context.Context, interaction *errs.NeedsInterac
 func (s *initState) handleSudoRequired(ctx context.Context, interaction *errs.NeedsInteraction) error {
 	// Run pre-flight probes before prompting for sudo
 	probeResult := s.initAPI.InitCheckReadiness(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if s.nonInteractive {
 		proc := common.RunHostInitWithSudo(ctx)

@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"strings"
+	"slices"
 
 	"github.com/spf13/cobra"
 
@@ -14,19 +14,15 @@ import (
 	"mvmctl/pkg/errs"
 )
 
-// hostAdministratorHelp keeps both administrator help forms outside ordinary initialization.
-func hostAdministratorHelp(args []string) bool {
-	if len(args) == 3 && args[0] == "host" && app.IsHostInstallSystemBinaryInvocation(args) &&
+func routeHostAdministrator(args []string) (action string, help bool) {
+	if app.IsExactHostInstallSystemBinaryInvocation(args) {
+		return "install-system", false
+	}
+	if len(args) == 3 && app.IsExactHostInstallSystemBinaryInvocation(args[:2]) &&
 		(args[2] == "--help" || args[2] == "-h") {
-		return true
+		return "install-system", true
 	}
-	for i, arg := range args {
-		if !strings.HasPrefix(arg, "-") {
-			return arg == "help" && (app.IsHostAdministratorInvocation(args[i+1:]) ||
-				app.IsHostInstallSystemBinaryInvocation(args[i+1:]))
-		}
-	}
-	return false
+	return cli.HostAdministratorInvocation(args)
 }
 
 func runHostAdministrator(
@@ -36,7 +32,14 @@ func runHostAdministrator(
 	out io.Writer,
 ) int {
 	common.BeginOutput(false)
+	var argumentErr error
+	if slices.Contains(args, "--") {
+		argumentErr = errs.New(errs.CodeValidationFailed, "unexpected host administrator argument separator")
+	}
 	root := cli.NewHostAdministratorRoot(func(cmd *cobra.Command, operator string, force bool) error {
+		if argumentErr != nil {
+			return argumentErr
+		}
 		structured, _ := cmd.Flags().GetBool("json")
 		common.BeginOutput(structured)
 		result, err := entry(cmd.Context(), cmd.Name(), operator, force)
@@ -64,7 +67,10 @@ func runHostAdministrator(
 	root.SetArgs(args)
 	err := root.ExecuteContext(ctx)
 	if err == nil {
-		err = helpErr
+		err = argumentErr
+		if err == nil {
+			err = helpErr
+		}
 	}
 	structured, _ := root.PersistentFlags().GetBool("json")
 	if structured {

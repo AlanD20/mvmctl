@@ -26,6 +26,39 @@ func vmRootfsExportError(vmID, state string, cause error) error {
 		errs.WithDetails(map[string]any{"source_vm_id": vmID, "vm_state": state}))
 }
 
+// The first progress write precedes source control effects. A failed write may
+// still have installed the prepared record before directory sync.
+func publishPreparedVMRootfsExportProgress(
+	ctx context.Context,
+	journal *vmRootfsExportJournal,
+	progress *vmRootfsExportProgress,
+	output *vmRootfsExportOutput,
+) (string, error) {
+	record := output.entry.record
+	progress.OutputDevice, progress.OutputInode = record.File.Device, record.File.Inode
+	progress.ParentDevice, progress.ParentInode = record.Directory.Device, record.Directory.Inode
+	writeErr := journal.write(ctx, *progress)
+	if writeErr == nil {
+		return progress.OriginalState, nil
+	}
+
+	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmRootfsExportRecoveryTimeout)
+	defer cancel()
+	visible, readErr := journal.read(recovery)
+	if readErr == nil && visible != nil && *visible != *progress {
+		readErr = instanceStateError(progress.VMID, "VM export prepared journal differs after publication failure")
+	}
+	discardErr := output.discard(recovery)
+	if readErr != nil {
+		return "unknown", errors.Join(writeErr, readErr, discardErr)
+	}
+	// Keep any matching journal until the exact copy has been durably retired.
+	if discardErr == nil {
+		discardErr = journal.remove(recovery)
+	}
+	return progress.OriginalState, errors.Join(writeErr, discardErr)
+}
+
 // restoreVMRootfsExportState runs after synchronous copy I/O has ceased, retaining
 // the lifecycle/backing/control leases. It never retries a possibly applied mutation.
 func restoreVMRootfsExportState(

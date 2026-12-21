@@ -33,13 +33,15 @@ These are already implemented in the Go codebase:
 | libguestfs: direct backend, minimal vCPU/mem, tmpfs cache, kernel detection ✅ | `internal/lib/provisioner/guestfs/base.go` | [`guestfs-boot.md`](guestfs-boot.md) |
 | Fixed appliance, disabled recovery/autosync, QEMU_LOCKING=off ✅ | `internal/lib/provisioner/guestfs/utils.go` | [`guestfs-boot.md`](guestfs-boot.md) |
 | Loop-mount backend (faster than guestfs, primary) ✅ | `internal/lib/provisioner/loopmount/` + `internal/service/loopmount/` | `docs/RUNTIME.md` |
-| Atomic firewall rule sync (nftables default, iptables fallback) ✅ | `internal/lib/firewall/` | [`network-sync-atomicity.md`](network-sync-atomicity.md) |
+| Atomic managed nftables generation updates ✅ | `internal/service/firewall/` | [Managed networking](../RUNTIME.md) |
 | Firecracker snapshot/resume API (SnapshotCreate, SnapshotRestore) ✅ | `internal/core/vm/controller.go` | — |
 | Compiled binary (Go) — no interpreter startup overhead ✅ | `cmd/mvm/main.go` | — |
 | Boot args builder with user overrides ✅ | `internal/core/vm/firecracker.go:bootArgsBuilder` | — |
 | Kernel building with custom configs ✅ | `internal/core/kernel/service.go` | — |
 
-### 1.2 Current VM Creation Timing Profile (Go)
+### 1.2 Historical VM Creation Timing Profile (Go)
+
+These estimates describe the earlier Go launch path. Use current benchmarks to evaluate the typed Jailer and networking paths.
 
 ```
 [resolution]          ~5ms     (DB queries, validation)
@@ -61,7 +63,7 @@ TOTAL:                ~1.5s    (best case, Alpine, fast NVMe)
 | `image_clone` | 100-300ms | Disk I/O (sendfile ~400MB sparse image) | **None** — I/O bound |
 | `provisioner_*` | 500-2000ms | Disk I/O (loopmount resize + write) | **None** — I/O bound |
 | `firecracker_spawn` | 100-800ms | Kernel boot + init system | **None** — kernel time |
-| `network_setup` | 50-250ms | Subprocess (ip, iptables/nftables) | **Minimal** — subprocess spawn |
+| `network_setup` | 50-250ms | Network and firewall setup in the earlier launch path | Re-measure on the current path |
 | Go overhead | ~2ms | Compiled binary, no GC pause at startup | Already minimal |
 
 ---
@@ -205,9 +207,8 @@ Additional safe params that could still be added: `audit=0`, `elevator=noop`.
 
 ### 4.3 nftables Migration ✅ IMPLEMENTED
 
-**What it is:** Replaces `iptables` commands with `nft` (nftables) commands.
-
-**Status:** ✅ IMPLEMENTED — `internal/lib/firewall/nftables.go` provides a full `NFTablesTracker` implementation. `internal/lib/firewall/tracker.go` abstracts both backends as `FirewallTracker`. The default `firewall_backend` in config is `"nftables"`. nftables is the default; iptables is the legacy fallback configured via the `firewall_backend` setting.
+The root firewall adapter in `internal/service/firewall/` uses `github.com/google/nftables` to submit typed
+generations over netlink. Managed networks require kernel support for nftables `inet` and `bridge` families.
 
 ### 4.4 Compiled Binary (Go) ✅ IMPLEMENTED
 
@@ -217,11 +218,8 @@ Additional safe params that could still be added: `audit=0`, `elevator=noop`.
 
 ### 4.5 Lower-Level Jailer Process Spawn ⏳ NOT IMPLEMENTED
 
-**What it would be:** Replace the current `system.SpawnService()` handoff to the privileged Jailer service with a lower-level process primitive while preserving sudo, console descriptors, PID tracking, and the trusted-path contract.
-
-**Current approach:** `internal/core/vm/firecracker.go` launches the privileged `mvm run jailer` service through `system.SpawnService()`. The service validates the per-VM manifest and uses `syscall.Exec` to hand off to the trusted Jailer/Firecracker pair without daemonization.
-
-**Feasibility:** Low impact. Jail setup and mount traversal dominate the process-spawn wrapper cost, so optimize only after Jailer launch benchmarks identify this handoff as material.
+The typed lifecycle receiver in `internal/service/jailer/` prepares the isolated VM and hands it off to the
+verified Jailer/Firecracker pair. Benchmark jail preparation and process startup separately before changing that handoff.
 
 ### 4.6 Pre-Allocated Resource Pools (General) ⏳ NOT IMPLEMENTED
 

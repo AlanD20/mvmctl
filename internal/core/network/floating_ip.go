@@ -58,6 +58,21 @@ func (service *Service) ListFloatingIPs(ctx context.Context, networkID string) (
 	}
 }
 
+// GetFloatingIPPolicyDestination resolves the exact live reservation named by a local policy.
+func (service *Service) GetFloatingIPPolicyDestination(ctx context.Context, id string) (*model.FloatingIPItem, error) {
+	result, err := service.floating.GetFloatingIPPolicyDestination(
+		ctx,
+		networkservice.FloatingIPPolicyDestinationRequest{
+			ID: id,
+		},
+	)
+	if err != nil {
+		slog.Error("failed to read floating-IP policy destination", "id", id, "error", err)
+		return nil, err
+	}
+	return floatingIPProjection(result), nil
+}
+
 // HasFloatingIPs reads only the first root inventory page when deciding whether a network is unused.
 func (service *Service) HasFloatingIPs(ctx context.Context, networkID string) (bool, error) {
 	page, err := service.floating.ListFloatingIPs(ctx, networkservice.FloatingIPListRequest{NetworkID: networkID})

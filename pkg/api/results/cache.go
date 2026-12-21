@@ -2,8 +2,10 @@ package results
 
 import "mvmctl/pkg/errs"
 
-// CachePruneFailure preserves one resource family's failure in aggregate pruning.
+// CachePruneFailure preserves one target's failure in aggregate pruning.
 type CachePruneFailure struct {
+	TargetID string         `json:"target_id,omitempty"`
+	Effect   MutationEffect `json:"effect,omitempty"`
 	Resource string         `json:"resource"`
 	Code     errs.Code      `json:"code"`
 	Class    errs.Class     `json:"class"`

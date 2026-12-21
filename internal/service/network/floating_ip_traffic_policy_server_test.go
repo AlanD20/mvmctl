@@ -11,9 +11,10 @@ import (
 
 func TestFloatingIPTrafficPolicyRootAdmissionAllowsOwnerlessAndRejectsForeignOrUnfinished(t *testing.T) {
 	record := floatingIPContractRecord()
-	require.NoError(t, admitFloatingIPPolicyRecord(record, true, record.OwnerUID, record.ID, false))
+	require.NoError(t, admitFloatingIPPolicyRecord(record, true, record.OwnerUID, record.ID, record.NetworkID, false))
 	for name, change := range map[string]func(*floatingIPRecord){
 		"foreign owner":    func(r *floatingIPRecord) { r.OwnerUID++ },
+		"wrong network":    func(r *floatingIPRecord) { r.NetworkID = strings.Repeat("e", 64) },
 		"resource rebound": func(r *floatingIPRecord) { r.ID = strings.Repeat("e", 32) },
 		"retired":          func(r *floatingIPRecord) { r.Retired = true },
 		"unfinished":       func(r *floatingIPRecord) { r.Phase = floatingIPFencing },
@@ -21,14 +22,15 @@ func TestFloatingIPTrafficPolicyRootAdmissionAllowsOwnerlessAndRejectsForeignOrU
 		t.Run(name, func(t *testing.T) {
 			other := record
 			change(&other)
-			require.Error(t, admitFloatingIPPolicyRecord(other, true, record.OwnerUID, record.ID, false))
+			err := admitFloatingIPPolicyRecord(other, true, record.OwnerUID, record.ID, record.NetworkID, false)
+			require.Error(t, err)
 		})
 	}
-	require.Error(t, admitFloatingIPPolicyRecord(record, false, record.OwnerUID, record.ID, false))
+	require.Error(t, admitFloatingIPPolicyRecord(record, false, record.OwnerUID, record.ID, record.NetworkID, false))
 	record.Retired = true
 	require.NoError(
 		t,
-		admitFloatingIPPolicyRecord(record, true, record.OwnerUID, record.ID, true),
+		admitFloatingIPPolicyRecord(record, true, record.OwnerUID, record.ID, record.NetworkID, true),
 		"a completed tombstone permits revocation retry only",
 	)
 }
@@ -47,6 +49,7 @@ func TestFloatingIPTrafficPolicyRequestsRejectMutableDestinationAndInvalidTraffi
 	for name, change := range map[string]func(*VMFloatingIPTrafficPolicyRequest){
 		"address":       func(r *VMFloatingIPTrafficPolicyRequest) { r.DestinationFloatingIPID = "10.0.0.2" },
 		"name":          func(r *VMFloatingIPTrafficPolicyRequest) { r.DestinationFloatingIPID = "service" },
+		"network name":  func(r *VMFloatingIPTrafficPolicyRequest) { r.DestinationNetworkID = "cluster" },
 		"source prefix": func(r *VMFloatingIPTrafficPolicyRequest) { r.SourceVMID = "abc" },
 		"protocol":      func(r *VMFloatingIPTrafficPolicyRequest) { r.Protocol = "icmp" },
 		"port":          func(r *VMFloatingIPTrafficPolicyRequest) { r.PortStart = 0 },

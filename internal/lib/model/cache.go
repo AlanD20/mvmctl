@@ -4,9 +4,10 @@ package model
 
 // PruneAllResult holds the result of a full cache prune across all resource types.
 type PruneAllResult struct {
-	PrunedIDs     []string `json:"pruned_ids"`
-	FailedIDs     []string `json:"failed_ids"`
-	HadRunningVMs bool     `json:"had_running_vms"`
+	PrunedIDs          []string `json:"pruned_ids"`
+	FailedIDs          []string `json:"failed_ids"`
+	HadRunningVMs      bool     `json:"had_running_vms"`
+	EffectAcknowledged bool     `json:"-"` // Includes acknowledged effects with local projection failures.
 }
 
 // --- CleanResult ---

@@ -15,6 +15,7 @@ import (
 	"mvmctl/internal/lib/version"
 	"mvmctl/internal/service/jailer"
 	"mvmctl/pkg/api/inputs"
+	"mvmctl/pkg/api/results"
 	"mvmctl/pkg/errs"
 )
 
@@ -68,25 +69,35 @@ func (op *Operation) BinaryPrune(ctx context.Context, dryRun bool, force bool) (
 		versions = append(versions, bin.Version)
 	}
 	var removed []string
+	var outcomes mutationOutcomes
 	for _, releaseVersion := range versions {
-		if !dryRun {
-			removeResult := op.BinaryRemove(
-				ctx,
-				inputs.BinaryRemoveInput{Versions: []string{releaseVersion}},
-				force,
-			)
-			if removeResult.HasErrors() {
-				failure := removeResult.Errors()[0]
-				if failure.Exception != nil {
-					return removed, failure.Exception
-				}
-				return removed, failure.ToError()
+		slot := jailer.ReleaseSlot{Version: releaseVersion, Architecture: architecture}
+		if dryRun {
+			observed, err := op.observeTrustedReleases(ctx, jailer.TrustedReleaseObserveRequest{
+				Slots: []jailer.ReleaseSlot{slot}, RemovalEligibility: true,
+			})
+			if err != nil {
+				return removed, outcomes.failure(slot.Version, results.MutationUnattempted, err)
 			}
-			if removeResult.Items[0].Code == binaryRemoveSuperseded {
+			if observed[0].Removal == jailer.TrustedReleaseRemovable {
+				removed = append(removed, slot.Version)
+			}
+			continue
+		}
+		item, effect := op.binaryRemoveSlot(ctx, slot, force, true)
+		if item.IsError() {
+			cause := operationFailure(item)
+			if jailer.TrustedReleaseIsInUse(cause) {
 				continue
 			}
+			return removed, outcomes.failure(slot.Version, effect, cause)
 		}
-		removed = append(removed, releaseVersion)
+		if effect != results.MutationUnattempted {
+			outcomes.record(slot.Version, effect, nil)
+		}
+		if item.Status == string(errs.StatusSuccess) {
+			removed = append(removed, slot.Version)
+		}
 	}
 	return removed, nil
 }
@@ -158,56 +169,103 @@ func (op *Operation) BinaryRemove(ctx context.Context, input inputs.BinaryRemove
 	}
 	items := make([]errs.OperationResult, 0, len(versions))
 	for _, releaseVersion := range versions {
-		var warnings []string
-		if !force {
-			warnings = op.binaryReleaseAdvisoryWarnings(ctx, architecture, releaseVersion)
-		}
-		if op.trustedReleaseClient == nil {
-			items = append(items, binaryRemoveError(
-				releaseVersion,
-				errs.New(errs.CodeInternal, "trusted release client is not configured"),
-			))
-			continue
-		}
 		slot := jailer.ReleaseSlot{Version: releaseVersion, Architecture: architecture}
-		rootResult, err := op.trustedReleaseClient.Remove(ctx, jailer.TrustedReleaseRemoveRequest{Slot: slot})
-		if err != nil {
-			item := binaryRemoveError(releaseVersion, err)
-			item.Warnings = warnings
-			items = append(items, item)
-			continue
-		}
-		current, _, err := op.reconcileMutatedRelease(ctx, slot, nil, false)
-		if err != nil {
-			projectionErr := releaseProjectionFailure("trusted release removal", rootResult.Removed, err)
-			item := binaryRemoveError(releaseVersion, projectionErr)
-			item.Warnings = warnings
-			items = append(items, item)
-			continue
-		}
-		if op.AuditLog != nil {
-			_ = op.AuditLog.LogOperation("binary.remove", map[string]any{
-				"version": releaseVersion,
-				"removed": rootResult.Removed,
-			}, "")
-		}
-		status, code, message := "success", "binary.removed", fmt.Sprintf("Removed release v%s", releaseVersion)
-		if !rootResult.Removed {
-			status, code, message = "skipped", "binary.remove_absent", fmt.Sprintf(
-				"Release v%s was already absent",
-				releaseVersion,
-			)
-		}
-		if current != nil {
-			status, code, message = "skipped", binaryRemoveSuperseded, fmt.Sprintf(
-				"Release v%s was installed after the root removal completed", releaseVersion,
-			)
-		}
-		items = append(items, errs.OperationResult{
-			Status: status, Code: code, Message: message, Item: releaseVersion, Warnings: warnings,
-		})
+		item, _ := op.binaryRemoveSlot(ctx, slot, force, false)
+		items = append(items, item)
 	}
 	return &errs.BatchResult{Items: items}
+}
+
+func (op *Operation) binaryRemoveSlot(
+	ctx context.Context, slot jailer.ReleaseSlot, force, protectDefault bool,
+) (errs.OperationResult, results.MutationEffect) {
+	var warnings []string
+	if !force {
+		warnings = op.binaryReleaseAdvisoryWarnings(ctx, slot.Architecture, slot.Version)
+	}
+	if op.trustedReleaseClient == nil {
+		item := binaryRemoveError(slot.Version, errs.New(errs.CodeInternal, "trusted release client is not configured"))
+		return item, results.MutationUnattempted
+	}
+	request := jailer.TrustedReleaseRemoveRequest{Slot: slot}
+	var current *model.BinaryPair
+	var rootResult jailer.TrustedReleaseRemoveResult
+	var rootErr, err error
+	if protectDefault {
+		attempted := false
+		err = op.Repos.Binary.WriteReleaseProjection(ctx, func(writer binary.ReleaseProjectionWriter) error {
+			defaultBinary, err := writer.GetDefault(ctx, "firecracker", slot.Architecture)
+			if err != nil || (defaultBinary != nil && defaultBinary.Version == slot.Version) {
+				return err
+			}
+			attempted = true
+			rootResult, rootErr = op.trustedReleaseClient.Remove(ctx, request)
+			if rootErr != nil {
+				return rootErr
+			}
+			current, _, err = op.writeMutatedReleaseProjection(ctx, writer, slot, nil, false)
+			return err
+		})
+		if !attempted {
+			if err != nil {
+				item := binaryRemoveError(slot.Version, err)
+				item.Item = nil
+				return item, results.MutationUnattempted
+			}
+			item := errs.OperationResult{Status: "skipped", Code: "binary.prune_default", Item: slot.Version}
+			return item, results.MutationUnattempted
+		}
+	} else {
+		rootResult, rootErr = op.trustedReleaseClient.Remove(ctx, request)
+		if rootErr == nil {
+			current, _, err = op.reconcileMutatedRelease(ctx, slot, nil, false)
+		}
+	}
+	if rootErr != nil {
+		item := binaryRemoveError(slot.Version, rootErr)
+		if domain := errs.AsDomainError(rootErr); domain != nil {
+			item.EffectAcknowledged = domain.Details["release_removed"] == true &&
+				domain.Details["durability_uncertain"] != true
+		}
+		item.Warnings = warnings
+		if item.EffectAcknowledged {
+			return item, results.MutationAcknowledged
+		}
+		return item, remoteMutationFailure(rootErr)
+	}
+	effect := results.MutationAbsent
+	if rootResult.Removed {
+		effect = results.MutationAcknowledged
+	}
+	if err != nil {
+		projectionErr := releaseProjectionFailure("trusted release removal", rootResult.Removed, err)
+		item := binaryRemoveError(slot.Version, projectionErr)
+		item.EffectAcknowledged = rootResult.Removed
+		item.Warnings = warnings
+		return item, effect
+	}
+	if op.AuditLog != nil {
+		_ = op.AuditLog.LogOperation("binary.remove", map[string]any{
+			"version": slot.Version,
+			"removed": rootResult.Removed,
+		}, "")
+	}
+	status, code, message := "success", "binary.removed", fmt.Sprintf("Removed release v%s", slot.Version)
+	if !rootResult.Removed {
+		status, code, message = "skipped", "binary.remove_absent", fmt.Sprintf(
+			"Release v%s was already absent",
+			slot.Version,
+		)
+	}
+	if current != nil {
+		status, code, message = "skipped", binaryRemoveSuperseded, fmt.Sprintf(
+			"Release v%s was installed after the root removal completed", slot.Version,
+		)
+	}
+	return errs.OperationResult{
+		Status: status, Code: code, Message: message, Item: slot.Version, Warnings: warnings,
+		EffectAcknowledged: rootResult.Removed,
+	}, effect
 }
 
 func binaryRemoveError(version string, err error) errs.OperationResult {
@@ -332,8 +390,12 @@ func (op *Operation) BinarySetDefault(ctx context.Context, input inputs.BinaryIn
 	// Use BinaryController for the default-setting operation.
 	ctrl := binary.NewController(bin, op.Repos.Binary)
 	if err := ctrl.SetDefault(ctx); err != nil {
+		if errs.IsNotFound(err) {
+			return nil, err
+		}
 		return nil, errs.WrapMsg(errs.CodeBinaryDefaultSetFailed, fmt.Sprintf("Failed to set default: %v", err), err)
 	}
+	bin.IsDefault = true
 	op.AuditLog.LogOperation("binary.set_default", map[string]any{
 		"id":      bin.ID,
 		"type":    bin.Type,
@@ -382,6 +444,7 @@ func (op *Operation) BinaryEnsureDefault(ctx context.Context) (*model.BinaryItem
 			err,
 		)
 	}
+	latest.IsDefault = true
 	op.AuditLog.LogOperation("binary.ensure_default", map[string]any{
 		"id":      latest.ID,
 		"type":    latest.Type,

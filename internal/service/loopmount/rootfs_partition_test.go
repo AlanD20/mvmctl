@@ -223,7 +223,7 @@ func TestSelectRootfsMountSource(t *testing.T) {
 		"invalid raw probed filesystem": {
 			expected: FilesystemExt4,
 			raw: rootfsFilesystemProbe{
-				identity: rawExt4.identity, filesystem: Filesystem("zfs"),
+				identity: rawExt4.identity, filesystem: Filesystem("invalid type"),
 			},
 			wantErr: "raw probed filesystem is invalid",
 		},
@@ -231,7 +231,7 @@ func TestSelectRootfsMountSource(t *testing.T) {
 			expected: FilesystemExt4,
 			raw:      rootfsFilesystemProbe{identity: rawExt4.identity},
 			partitions: []rootfsFilesystemProbe{
-				{identity: partitionTwoExt4.identity, partition: 2, filesystem: Filesystem("zfs")},
+				{identity: partitionTwoExt4.identity, partition: 2, filesystem: Filesystem("invalid type")},
 			},
 			wantErr: "partition probed filesystem is invalid",
 		},

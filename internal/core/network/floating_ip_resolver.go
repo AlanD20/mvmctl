@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"mvmctl/internal/lib/model"
+	"mvmctl/internal/lib/validators"
 	"mvmctl/pkg/errs"
 )
 
@@ -33,6 +34,9 @@ func (resolver *FloatingIPResolver) Resolve(
 		if item.ID == identifier {
 			return item, nil
 		}
+	}
+	if validators.IsFloatingIPID(identifier) {
+		return nil, errs.NotFound(errs.CodeNetworkNotFound, identifier)
 	}
 	for _, item := range items {
 		if item.Name == identifier {

@@ -30,6 +30,7 @@ type managedNetworkRecordWire struct {
 	Gateway       string                   `json:"gateway"`
 	NAT           bool                     `json:"nat"`
 	Uplink        *managedUplinkWire       `json:"uplink"`
+	CreationMAC   string                   `json:"creation_mac,omitempty"`
 }
 
 type managedUplinkWire struct {
@@ -116,12 +117,16 @@ func networkLinkFromWire(wire networkAuthorityLinkWire) linkIdentity {
 }
 
 func encodeManagedNetworkRecord(record networkAuthorityRecord) ([]byte, error) {
+	return encodeManagedNetworkWire(record, "")
+}
+
+func encodeManagedNetworkWire(record networkAuthorityRecord, creationMAC string) ([]byte, error) {
 	configuration := record.configuration
 	wire := managedNetworkRecordWire{
 		SchemaVersion: record.schemaVersion, OwnerUID: record.ownerUID, NetworkID: string(record.networkID),
 		BootID: record.bootID, ManagedBridge: networkLinkWire(record.managedBridge),
 		Prefix: configuration.l3.prefix.value.String(), Gateway: configuration.l3.gateway.value.String(),
-		NAT: configuration.nat,
+		NAT: configuration.nat, CreationMAC: creationMAC,
 	}
 	if uplink := configuration.uplink; uplink != nil {
 		wire.Uplink = &managedUplinkWire{
@@ -157,17 +162,33 @@ func encodeManagedNetworkRecord(record networkAuthorityRecord) ([]byte, error) {
 }
 
 func decodeManagedNetworkRecord(raw []byte) (networkAuthorityRecord, error) {
+	wire, err := decodeManagedNetworkWire(raw, false)
+	if err != nil {
+		return networkAuthorityRecord{}, err
+	}
+	record, err := parseManagedNetworkWire(wire)
+	if err != nil {
+		return networkAuthorityRecord{}, err
+	}
+	return record, validateNetworkAuthorityRecord(record)
+}
+
+func decodeManagedNetworkWire(raw []byte, preparing bool) (managedNetworkRecordWire, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
-	if err := scanManagedNetworkObject(decoder, "", 0); err != nil {
-		return networkAuthorityRecord{}, networkAuthorityCorruptError("decode strict managed network record", err)
+	if err := scanManagedNetworkObject(decoder, "", 0, preparing); err != nil {
+		return managedNetworkRecordWire{}, networkAuthorityCorruptError("decode strict managed network record", err)
 	}
 	if err := requireNetworkAuthorityJSONEOF(decoder); err != nil {
-		return networkAuthorityRecord{}, err
+		return managedNetworkRecordWire{}, err
 	}
 	var wire managedNetworkRecordWire
 	if err := json.Unmarshal(raw, &wire); err != nil {
-		return networkAuthorityRecord{}, networkAuthorityCorruptError("decode managed network record", err)
+		return managedNetworkRecordWire{}, networkAuthorityCorruptError("decode managed network record", err)
 	}
+	return wire, nil
+}
+
+func parseManagedNetworkWire(wire managedNetworkRecordWire) (networkAuthorityRecord, error) {
 	prefix, prefixErr := netip.ParsePrefix(wire.Prefix)
 	gateway, gatewayErr := netip.ParseAddr(wire.Gateway)
 	if prefixErr != nil || gatewayErr != nil || prefix.String() != wire.Prefix || gateway.String() != wire.Gateway {
@@ -225,10 +246,10 @@ func decodeManagedNetworkRecord(raw []byte) (networkAuthorityRecord, error) {
 		}
 		record.configuration.uplink = uplink
 	}
-	return record, validateNetworkAuthorityRecord(record)
+	return record, nil
 }
 
-func scanManagedNetworkObject(decoder *json.Decoder, name string, depth int) error {
+func scanManagedNetworkObject(decoder *json.Decoder, name string, depth int, preparing bool) error {
 	if depth > 4 {
 		return fmt.Errorf("managed network JSON nesting exceeds its schema")
 	}
@@ -243,7 +264,11 @@ func scanManagedNetworkObject(decoder *json.Decoder, name string, depth int) err
 		return fmt.Errorf("managed network %q must be an object", name)
 	}
 	allowed := managedNetworkObjectFields[name]
-	seen := make(map[string]bool, len(allowed))
+	expectedFields := len(allowed)
+	if name == "" && preparing {
+		expectedFields++
+	}
+	seen := make(map[string]bool, expectedFields)
 	for decoder.More() {
 		key, err := decoder.Token()
 		if err != nil {
@@ -253,13 +278,14 @@ func scanManagedNetworkObject(decoder *json.Decoder, name string, depth int) err
 		if !ok {
 			return fmt.Errorf("managed network object key must be text")
 		}
-		if _, ok := allowed[field]; !ok || seen[strings.ToLower(field)] {
+		_, allowedField := allowed[field]
+		if (!allowedField && !(name == "" && preparing && field == "creation_mac")) || seen[strings.ToLower(field)] {
 			return fmt.Errorf("unknown or duplicate managed network field %q", field)
 		}
 		seen[strings.ToLower(field)] = true
 		switch field {
 		case "managed_bridge", "link", "namespace", "uplink":
-			if err := scanManagedNetworkObject(decoder, field, depth+1); err != nil {
+			if err := scanManagedNetworkObject(decoder, field, depth+1, false); err != nil {
 				return err
 			}
 		default:
@@ -275,7 +301,7 @@ func scanManagedNetworkObject(decoder *json.Decoder, name string, depth int) err
 	if _, err := decoder.Token(); err != nil {
 		return err
 	}
-	if len(seen) != len(allowed) {
+	if len(seen) != expectedFields {
 		return fmt.Errorf("managed network object %q is missing fields", name)
 	}
 	return nil

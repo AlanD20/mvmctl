@@ -7,8 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"mvmctl/internal/lib/guestcontrolwire"
+
+	"github.com/stretchr/testify/require"
 )
 
 func operatorAliasSnapshot() guestcontrolwire.FloatingIPAliasSnapshot {

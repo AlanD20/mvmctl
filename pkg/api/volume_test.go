@@ -146,13 +146,16 @@ func TestVolumeOperationsRejectUnsupportedOrMissingBeforeEffects(t *testing.T) {
 				}
 				vol := originalVolume
 				require.NoError(t, repo.Upsert(t.Context(), &vol))
-				originalVM := model.VMItem{ID: volumeTestVMID, Name: "vm-test", Status: model.VMStatusStopped}
+				vmItem := &model.VMItem{ID: volumeTestVMID, Name: "vm-test", Status: model.VMStatusStopped}
 				if operation == "hotplug" {
-					originalVM.Status = model.VMStatusRunning
-					originalVM.PCIEnabled = true
+					vmItem.Status = model.VMStatusRunning
+					vmItem.PCIEnabled = true
 				}
-				vmItem := originalVM
-				require.NoError(t, vmRepo.Upsert(t.Context(), &vmItem))
+				require.NoError(t, vmRepo.Upsert(t.Context(), vmItem))
+				persistedVM, err := vmRepo.Get(t.Context(), vmItem.ID)
+				require.NoError(t, err)
+				require.NotNil(t, persistedVM)
+				beforeVM := *persistedVM
 				runner := &testutil.FakeRunner{}
 				old := system.DefaultRunner
 				system.DefaultRunner = runner
@@ -162,7 +165,6 @@ func TestVolumeOperationsRejectUnsupportedOrMissingBeforeEffects(t *testing.T) {
 					Services: api.Services{Volume: volume.NewService(repo)},
 					AuditLog: &logging.AuditLog{},
 				}
-				var err error
 				if operation == "resize" {
 					err = op.VolumeResize(t.Context(), inputs.VolumeCreateInput{Name: tc.identifiers[0], Size: "2MB"})
 				} else {
@@ -181,7 +183,7 @@ func TestVolumeOperationsRejectUnsupportedOrMissingBeforeEffects(t *testing.T) {
 				testutil.AssertDiff(t, &originalVolume, storedVolume)
 				storedVM, err := vmRepo.Get(t.Context(), vmItem.ID)
 				require.NoError(t, err)
-				testutil.AssertDiff(t, &originalVM, storedVM)
+				testutil.AssertDiff(t, &beforeVM, storedVM)
 				data, err := os.ReadFile(path)
 				require.NoError(t, err)
 				assert.Equal(t, "preserve data", string(data))

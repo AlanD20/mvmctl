@@ -192,13 +192,13 @@ def host_guard_case(runner_vm):
 class TestHostInfo:
     """Test host info command (read-only, non-destructive)."""
 
-    def test_host_info_detects_first_capacity_snapshot(self, runner_vm, host_guard_case, monkeypatch):
+    def test_host_info_detects_first_capacity_snapshot(self, runner_vm, host_guard_case, monkeypatch, tmp_path):
         """A fresh operator cache must not need a prior refresh to show host info."""
         mirror = os.environ.get("MVM_ASSET_MIRROR")
         assert mirror, "the runner must provide its pre-cached asset mirror"
         host_guard_case.require_launch_assets()
         with tempfile.TemporaryDirectory(
-            prefix="mvm-host-info-", dir="/home/runner/.cache"
+            prefix="mvm-host-info-", dir=tmp_path
         ) as cache_dir:
             with monkeypatch.context() as selection:
                 selection.setenv("MVM_CACHE_DIR", cache_dir)

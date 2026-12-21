@@ -57,7 +57,34 @@ func (server *ProtectedKernelServer) Import(
 	if err := lease.active(ctx); err != nil {
 		return ProtectedKernelImportResult{}, err
 	}
-	return ProtectedKernelImportResult{KernelID: request.KernelID, Imported: true}, nil
+	return ProtectedKernelImportResult{
+		KernelID: request.KernelID, Generation: lease.kernelGeneration, Imported: true,
+	}, nil
+}
+
+// Observe seals an existing ready receipt without resuming import or retirement.
+func (server *ProtectedKernelServer) Observe(
+	ctx context.Context, uid, gid uint32, request ProtectedKernelImportRequest,
+) (_ ProtectedKernelImportResult, returnErr error) {
+	defer func() { returnErr = protectedKernelOperationError("observe", request.KernelID, returnErr) }()
+	if err := request.Validate(); err != nil {
+		return ProtectedKernelImportResult{}, err
+	}
+	cache, err := pinSnapshotCache(ctx, instanceCaller{uid: uid, gid: gid}, request.CacheRoot)
+	if err != nil {
+		return ProtectedKernelImportResult{}, err
+	}
+	defer func() { returnErr = errors.Join(returnErr, cache.Release(context.WithoutCancel(ctx))) }()
+	lease, err := lookupProtectedKernelForRecovery(
+		ctx, cache, request.KernelID, server.peer.bind(cache), protectedKernelLookup{observe: true},
+	)
+	if err != nil {
+		return ProtectedKernelImportResult{}, err
+	}
+	defer func() { returnErr = errors.Join(returnErr, lease.Release(context.WithoutCancel(ctx))) }()
+	return ProtectedKernelImportResult{
+		KernelID: request.KernelID, Generation: lease.kernelGeneration, Imported: true,
+	}, nil
 }
 
 // Remove pins and hashes actual protected bytes before committing durable unlink intent.
@@ -77,9 +104,14 @@ func (server *ProtectedKernelServer) Remove(
 	if err := peer.requireCurrent(ctx, request.KernelID); err != nil {
 		return ProtectedKernelRemoveResult{}, err
 	}
-	lease, _, err := lookupProtectedBackingWithKernelPeer(
-		ctx, cache, protectedBackingKernel, request.KernelID, peer,
-	)
+	var lease *protectedBackingLease
+	if request.Generation == 0 {
+		lease, _, err = lookupProtectedBackingWithKernelPeer(ctx, cache, protectedBackingKernel, request.KernelID, peer)
+	} else {
+		lease, err = lookupProtectedKernelForRecovery(
+			ctx, cache, request.KernelID, peer, protectedKernelLookup{generation: request.Generation},
+		)
+	}
 	if err != nil {
 		return ProtectedKernelRemoveResult{}, err
 	}
@@ -87,26 +119,58 @@ func (server *ProtectedKernelServer) Remove(
 	if len(lease.record.References) != 0 || len(lease.record.NextReferences) != 0 {
 		return ProtectedKernelRemoveResult{}, managedVMResourceValidationError("kernel retains root VM references")
 	}
-	if err := requireKernelSnapshotReferencesAbsent(ctx, cache, request.KernelID); err != nil {
+	if request.Generation == 0 {
+		if err := requireKernelSnapshotReferencesAbsent(ctx, cache, request.KernelID); err != nil {
+			return ProtectedKernelRemoveResult{}, err
+		}
+	}
+	if lease.record.Phase == "absent" || lease.record.Phase == "kernel-unprotected-removed" {
+		if err := lease.retireUnprotectedKernel(ctx, realProtectedKernelPublicationDeps()); err != nil {
+			return ProtectedKernelRemoveResult{}, err
+		}
+	} else if err := lease.Remove(ctx); err != nil {
 		return ProtectedKernelRemoveResult{}, err
 	}
-	if lease.record.Phase == "absent" {
+	return ProtectedKernelRemoveResult{
+		KernelID: request.KernelID, Generation: request.Generation, Removed: true,
+	}, nil
+}
+
+// CALLER MUST HOLD: the kernel logical and backing object locks.
+func (lease *protectedBackingLease) retireUnprotectedKernel(
+	ctx context.Context, deps protectedKernelPublicationDeps,
+) error {
+	backing := lease.record
+	logical, err := readProtectedKernelLogical(ctx, lease.logicalFD, lease.ownerUID, backing.ID)
+	if err != nil {
+		return err
+	}
+	if backing.Version != 1 || backing.Kind != protectedBackingKernel || backing.Owner != lease.ownerUID ||
+		backing.Cache != protectedCacheIdentity(lease.cacheIdentity) || logical.Cache != backing.Cache ||
+		logical.Kernel.Current != nil || logical.Kernel.Pending != nil || logical.Kernel.LastGeneration != 0 ||
+		backing.Backing != (protectedBackingIdentity{}) || backing.Directory != (protectedBackingIdentity{}) ||
+		backing.Generation != 0 || backing.KernelDigest != "" ||
+		len(backing.References) != 0 || len(backing.NextReferences) != 0 {
+		return managedVMResourceValidationError("never-protected kernel retirement authority conflicts")
+	}
+	if backing.Phase == "absent" && !logical.Initialized {
 		// There are no historical protected bytes to hash. Only explicit import may leave this state.
-		lease.record.Phase = "kernel-unprotected-removed"
-		if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", lease.record); err != nil {
-			return ProtectedKernelRemoveResult{}, err
+		backing.Phase = "kernel-unprotected-removed"
+		if err := writeProtectedRecord(ctx, lease.metadataFD, "record.json", backing); err != nil {
+			return err
 		}
-	} else if lease.record.Phase != "kernel-unprotected-removed" {
-		if err := lease.Remove(ctx); err != nil {
-			return ProtectedKernelRemoveResult{}, err
-		}
+		lease.record = backing
+	} else if backing.Phase != "kernel-unprotected-removed" {
+		return managedVMResourceValidationError("never-protected kernel retirement phase conflicts")
 	}
-	if lease.record.Phase == "kernel-unprotected-removed" {
-		if err := markProtectedLogicalInitialized(ctx, lease.logicalFD); err != nil {
-			return ProtectedKernelRemoveResult{}, err
-		}
+	if err := deps.syncBackingMetadata(ctx, lease.metadataFD); err != nil {
+		return err
 	}
-	return ProtectedKernelRemoveResult{KernelID: request.KernelID, Removed: true}, nil
+	if logical.Initialized {
+		return deps.syncLogicalAuthority(ctx, lease.logicalFD)
+	}
+	logical.Initialized = true
+	return writeProtectedRecord(ctx, lease.logicalFD, "logical.json", logical)
 }
 
 // CALLER MUST HOLD: the kernel logical-object lock. Capture retains that lock until publication,
@@ -116,7 +180,16 @@ func requireKernelSnapshotReferencesAbsent(
 	cache *managedCacheLease,
 	kernelID string,
 ) (returnErr error) {
-	store, err := openProtectedSnapshotStore(ctx, cache, true)
+	return requireKernelSnapshotReferencesAbsentMode(ctx, cache, kernelID, true)
+}
+
+func requireKernelSnapshotReferencesAbsentMode(
+	ctx context.Context, cache *managedCacheLease, kernelID string, create bool,
+) (returnErr error) {
+	store, err := openProtectedSnapshotStore(ctx, cache, create)
+	if errors.Is(err, errProtectedSnapshotBranchAbsent) {
+		return nil // An unused branch has no retained snapshot lock entries or references.
+	}
 	if err != nil {
 		return err
 	}

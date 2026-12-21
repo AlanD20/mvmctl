@@ -52,12 +52,14 @@ func AdministratorReset(ctx context.Context, operator AdministratorOperator) (re
 		return resetFailure("validate administrator journal",
 			errs.New(errs.CodeHostResetFailed, "no root-owned administrator journal exists"), nil)
 	}
+	if err := recoverAdministratorStages(ctx, dir); err != nil {
+		return resetFailure("recover unpublished administrator state", err, nil)
+	}
 	if journal.ResetState == "complete" {
 		return resetFailure("disable completed reset admission", admission.Disable(ctx), nil)
 	}
-	if (!journal.Initialized && journal.ResetState != "restoring") || journal.Pending || journal.GroupGID == nil {
-		return resetFailure("validate reset journal state",
-			errs.New(errs.CodeHostResetFailed, "complete interrupted initialization before host reset"), nil)
+	if err := validateResetJournal(journal, operator); err != nil {
+		return resetFailure("validate reset journal state", err, nil)
 	}
 	files, err := openResetFiles(ctx, journal)
 	if err != nil {
@@ -125,6 +127,22 @@ func AdministratorReset(ctx context.Context, operator AdministratorOperator) (re
 	return nil
 }
 
+func validateResetJournal(journal *administratorJournal, operator AdministratorOperator) error {
+	if journal.Completed != 6 || journal.Pending || journal.GroupGID == nil {
+		return errors.New("complete interrupted initialization before host reset")
+	}
+	if !journal.Initialized {
+		initial := AdministratorOperator{name: journal.Operator, uid: journal.UID, gid: journal.GID}
+		if journal.MemberExisted && !journal.GroupExisted {
+			return errors.New("initial membership contradicts recorded group creation")
+		}
+		if journal.EnrollmentID == "" || !sameAdministratorOperator(initial, operator) {
+			return errors.New("interrupted initialization requires the original operator and installation identity")
+		}
+	}
+	return nil
+}
+
 func resetFailure(stage string, primary, cleanup error) error {
 	if primary == nil && cleanup == nil {
 		return nil
@@ -185,6 +203,7 @@ func loadResetEnrollments(
 ) ([]*administratorEnrollment, error) {
 	var records []*administratorEnrollment
 	seenInitial := false
+	interrupted := !journal.Initialized && journal.Completed == 6 && !journal.Pending && journal.EnrollmentID != ""
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -203,21 +222,33 @@ func loadResetEnrollments(
 				return nil, errors.New("unexpected administrator state entry")
 			}
 			uid = strings.TrimSuffix(uid, ".json")
-			account, err := user.LookupId(uid)
-			if err != nil {
-				return nil, err
-			}
-			operator := AdministratorOperator{name: account.Username, uid: account.Uid, gid: account.Gid}
-			exactName, err := administratorEnrollmentName(operator)
-			if err != nil || exactName != name {
-				return nil, errors.New("invalid operator enrollment filename")
-			}
-			record, err := loadAdministratorEnrollment(dir, operator)
+			record, err := readAdministratorEnrollment(dir, uid)
 			if err != nil || record == nil {
-				return nil, errors.Join(err, errors.New("operator enrollment disappeared"))
+				return nil, errors.Join(err, errors.New("operator enrollment disappeared or changed"))
+			}
+			if record.EnrollmentID != journal.EnrollmentID {
+				if !record.Reverted {
+					return nil, errors.New("unreverted enrollment belongs to another installation")
+				}
+				continue
+			}
+			if interrupted && record.UID != journal.UID {
+				return nil, errors.New("unexpected additional enrollment during interrupted initialization")
 			}
 			if record.UID == journal.UID {
+				if !record.matchesInitial(journal) || (!record.Completed && !interrupted) {
+					return nil, errors.New("initial operator enrollment contradicts administrator journal")
+				}
 				seenInitial = true
+			}
+			if record.Reverted {
+				if journal.ResetState == "" || journal.ResetStep < 1 {
+					return nil, errors.New("operator enrollment was reverted before membership restoration")
+				}
+				continue
+			}
+			if journal.ResetStep > 1 {
+				return nil, errors.New("operator enrollment is active after membership restoration")
 			}
 			records = append(records, record)
 		}
@@ -226,13 +257,40 @@ func loadResetEnrollments(
 		}
 	}
 	if !seenInitial {
-		return nil, errors.New("initial operator enrollment receipt is missing")
+		if !interrupted || journal.ResetStep > 1 {
+			return nil, errors.New("initial operator enrollment receipt is missing")
+		}
+		// Global step two already committed the initial membership. Verification
+		// can fail before the separate receipt exists. Use only the journal's
+		// original identity and prior membership until rollback seals the receipt.
+		records = append(records, &administratorEnrollment{
+			Version: 1, Operator: journal.Operator, UID: journal.UID, GID: journal.GID,
+			EnrollmentID: journal.EnrollmentID, MemberExisted: journal.MemberExisted, Completed: true,
+		})
+	}
+	for _, record := range records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		account, err := user.LookupId(record.UID)
+		if err != nil {
+			return nil, err
+		}
+		if account.Uid != record.UID || account.Gid != record.GID || account.Username != record.Operator {
+			return nil, errors.New("active enrollment account identity changed")
+		}
 	}
 	slices.SortFunc(records, func(a, b *administratorEnrollment) int { return strings.Compare(a.UID, b.UID) })
 	return records, nil
 }
 
-func resetGroupSnapshot(ctx context.Context) (gid string, members []string, primaries []string, returnErr error) {
+func resetGroupSnapshot(ctx context.Context) (string, []string, []string, error) {
+	return readAdministratorGroupSnapshot(ctx, "")
+}
+
+func readAdministratorGroupSnapshot(
+	ctx context.Context, addMember string,
+) (gid string, members []string, primaries []string, returnErr error) {
 	dir, err := openAdministratorDirectory(ctx, []string{"etc"}, -1)
 	if err != nil {
 		return "", nil, nil, err
@@ -241,6 +299,11 @@ func resetGroupSnapshot(ctx context.Context) (gid string, members []string, prim
 	groups, err := readAdministratorFile(dir, "group", 0644)
 	if err != nil {
 		return "", nil, nil, err
+	}
+	if addMember != "" {
+		if err := checkAdministratorGroupGrowth(len(groups), addMember); err != nil {
+			return "", nil, nil, err
+		}
 	}
 	for _, line := range strings.Split(string(groups), "\n") {
 		if line == "" {
@@ -267,6 +330,12 @@ func resetGroupSnapshot(ctx context.Context) (gid string, members []string, prim
 	}
 	if gid == "" {
 		return "", nil, nil, nil
+	}
+	for _, line := range strings.Split(string(groups), "\n") {
+		fields := strings.SplitN(line, ":", 4)
+		if len(fields) == 4 && fields[0] != infra.MVMUnixGroup && fields[2] == gid {
+			return "", nil, nil, errors.New("operator group ID is shared by an unrelated local group")
+		}
 	}
 	passwd, err := readAdministratorFile(dir, "passwd", 0644)
 	if err != nil {
@@ -301,6 +370,21 @@ func preflightResetGroup(ctx context.Context, journal *administratorJournal, rec
 	if gid != *journal.GroupGID {
 		return errors.New("operator group identity changed after initialization")
 	}
+	if !journal.Initialized {
+		if err := verifyAdministratorGroupLookups(gid); err != nil {
+			return err
+		}
+		initial := AdministratorOperator{name: journal.Operator, uid: journal.UID, gid: journal.GID}
+		member, err := requireAdministratorMembership(initial, journal)
+		if err != nil {
+			return err
+		}
+		local := slices.Contains(members, journal.Operator) || slices.Contains(primaries, journal.Operator)
+		if local != member || (journal.ResetStep == 0 && !member) ||
+			(len(records) == 0 && member != journal.MemberExisted) || (journal.MemberExisted && !member) {
+			return errors.New("initial operator membership contradicts interrupted initialization")
+		}
+	}
 	if journal.GroupExisted {
 		return nil
 	}
@@ -329,20 +413,10 @@ func restoreResetMemberships(
 	records []*administratorEnrollment,
 ) error {
 	for _, record := range records {
-		if record.Reverted {
-			continue
-		}
 		operator := AdministratorOperator{name: record.Operator, uid: record.UID, gid: record.GID}
-		exists, member, err := administratorMembership(operator)
+		member, err := requireAdministratorMembership(operator, journal)
 		if err != nil {
 			return err
-		}
-		if !exists {
-			return errors.New("operator group disappeared before membership restoration")
-		}
-		group, err := user.LookupGroup(infra.MVMUnixGroup)
-		if err != nil || group.Gid != *journal.GroupGID {
-			return errors.Join(err, errors.New("operator group identity changed"))
 		}
 		if member && !record.MemberExisted {
 			if err := runAdministratorCommand(
@@ -351,6 +425,9 @@ func restoreResetMemberships(
 			); err != nil {
 				return err
 			}
+		}
+		if err := sealAdministratorGroup(ctx); err != nil {
+			return err
 		}
 		record.Reverted = true
 		if err := saveAdministratorEnrollment(context.WithoutCancel(ctx), dir, operator, record); err != nil {
@@ -368,11 +445,13 @@ func restoreResetGroup(ctx context.Context, journal *administratorJournal) error
 	if err != nil {
 		return err
 	}
-	if gid == "" {
-		return nil
+	if gid != "" {
+		if gid != *journal.GroupGID || len(members) != 0 || len(primaries) != 0 {
+			return errors.New("created operator group identity or membership changed before removal")
+		}
+		if err := runAdministratorCommand(ctx, []string{"/usr/sbin/groupdel", infra.MVMUnixGroup}); err != nil {
+			return err
+		}
 	}
-	if gid != *journal.GroupGID || len(members) != 0 || len(primaries) != 0 {
-		return errors.New("created operator group identity or membership changed before removal")
-	}
-	return runAdministratorCommand(ctx, []string{"/usr/sbin/groupdel", infra.MVMUnixGroup})
+	return sealAdministratorGroup(ctx)
 }

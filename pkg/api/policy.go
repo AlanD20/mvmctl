@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"strings"
 
 	"mvmctl/internal/service/firewall"
 	"mvmctl/internal/service/jailer"
@@ -141,40 +140,14 @@ func (op *Operation) ExecPolicyRemove(ctx context.Context, input inputs.VMToVMEx
 	if err := input.Validate(); err != nil {
 		return err
 	}
-	policies, err := jailer.ListVMExecPolicies(ctx)
-	if err != nil {
-		return err
-	}
-	resolved := make(map[string]firewall.ExecPolicyIntent, len(input.Identifiers))
-	for _, identifier := range input.Identifiers {
-		var match firewall.ExecPolicyIntent
-		for _, policy := range policies {
-			if !strings.HasPrefix(policy.ID, identifier) {
-				continue
+	return removeRootPolicySelections(ctx, input.Identifiers,
+		func(ctx context.Context, request firewall.PolicyRemovalRequest) (firewall.PolicyRemovalResult, error) {
+			selection, err := jailer.SelectVMExecPolicy(ctx, request)
+			if err == nil && !request.Inspect {
+				op.AuditLog.LogOperation("policy.exec.remove", map[string]any{"id": selection.PolicyID}, "")
 			}
-			if match.ID != "" {
-				return errs.New(errs.CodePolicyAmbiguous, "ambiguous exec policy", errs.WithEntity(identifier))
-			}
-			match = policy
-		}
-		if match.ID == "" {
-			return errs.NotFound(errs.CodePolicyNotFound, "exec policy not found", errs.WithEntity(identifier))
-		}
-		resolved[match.ID] = match
-	}
-	for _, policy := range policies {
-		if _, found := resolved[policy.ID]; !found {
-			continue
-		}
-		err := jailer.RemoveVMExecPolicy(ctx, jailer.VMExecPolicyRemoveRequest{
-			PolicyID: policy.ID, Incarnation: policy.Incarnation,
+			return selection, err
 		})
-		if err != nil {
-			return err
-		}
-		op.AuditLog.LogOperation("policy.exec.remove", map[string]any{"id": policy.ID}, "")
-	}
-	return nil
 }
 
 func (op *Operation) execPolicyResult(

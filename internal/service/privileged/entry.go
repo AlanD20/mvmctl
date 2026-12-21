@@ -124,11 +124,12 @@ func Run(ctx context.Context, args []string) error {
 			observe: trustedRelease.Observe,
 		},
 		floatingIPDelegation: floatingIPDelegationHandlerEffects{
-			grant:       grantFloatingIPDelegationWithWorker,
-			removeOwned: floatingIP.RemoveOwnedFloatingIPDelegation,
-			revoke:      floatingIP.RevokeFloatingIPDelegation,
-			list:        floatingIP.ListFloatingIPDelegations,
-			get:         floatingIP.GetFloatingIPDelegation,
+			grant:          grantFloatingIPDelegation,
+			reconcileGrant: reconcileGuestControlWorkerForGrant,
+			removeOwned:    floatingIP.RemoveOwnedFloatingIPDelegation,
+			revoke:         floatingIP.RevokeFloatingIPDelegation,
+			list:           floatingIP.ListFloatingIPDelegations,
+			get:            floatingIP.GetFloatingIPDelegation,
 		},
 		floatingIPOperator: floatingIPOperatorEffects{
 			associate: associateOperatorFloatingIP,
@@ -136,10 +137,11 @@ func Run(ctx context.Context, args []string) error {
 			release:   releaseOperatorFloatingIP,
 		},
 		floatingIP: floatingIPHandlerEffects{
-			create: floatingIP.CreateFloatingIP,
-			remove: floatingIP.RemoveFloatingIP,
-			list:   floatingIP.ListFloatingIPs,
-			get:    floatingIP.GetFloatingIP,
+			create:            floatingIP.CreateFloatingIP,
+			remove:            floatingIP.RemoveFloatingIP,
+			list:              floatingIP.ListFloatingIPs,
+			get:               floatingIP.GetFloatingIP,
+			policyDestination: floatingIP.GetFloatingIPPolicyDestination,
 		},
 		loopMount: loopMountHandlerEffects{
 			provisionVM:   loopMount.ProvisionVM,
@@ -324,6 +326,10 @@ func dispatch(
 		return dispatchHandled, handleListFloatingIPs(ctx, endpoint, caller, deps.floatingIP, deps.control)
 	case network.FloatingIPGetAction:
 		return dispatchHandled, handleGetFloatingIP(ctx, endpoint, caller, deps.floatingIP, deps.control)
+	case network.FloatingIPPolicyDestinationAction:
+		return dispatchHandled, handleGetFloatingIPPolicyDestination(
+			ctx, endpoint, caller, deps.floatingIP, deps.control,
+		)
 	case network.FloatingIPDelegationRemoveOwnedAction:
 		return dispatchHandled, handleRemoveOwnedFloatingIPDelegation(
 			ctx, endpoint, caller, deps.floatingIPDelegation, deps.control,
@@ -356,6 +362,10 @@ func dispatch(
 		return dispatchHandled, handleApplyExecPolicy(ctx, endpoint, caller, deps.control)
 	case jailer.VMExecPolicyRemoveAction:
 		return dispatchHandled, handleRemoveExecPolicy(ctx, endpoint, caller, deps.control)
+	case jailer.VMExecPolicySelectAction:
+		return dispatchHandled, handleSelectPolicyRemoval(
+			ctx, endpoint, caller, deps.control, request.action, firewall.SelectVMExecPolicy,
+		)
 	case jailer.VMExecPolicyListAction:
 		return dispatchHandled, handleListExecPolicies(ctx, endpoint, caller, deps.control)
 	case jailer.VMLabelInspectAction:
@@ -382,6 +392,8 @@ func dispatch(
 		return dispatchHandled, handleProtectedVolumeRemove(ctx, endpoint, caller, deps.control)
 	case jailer.ProtectedKernelImportAction:
 		return dispatchHandled, handleProtectedKernelImport(ctx, endpoint, caller, deps.control)
+	case jailer.ProtectedKernelObserveAction:
+		return dispatchHandled, handleProtectedKernelObserve(ctx, endpoint, caller, deps.control)
 	case jailer.ProtectedKernelRemoveAction:
 		return dispatchHandled, handleProtectedKernelRemove(ctx, endpoint, caller, deps.control)
 	case jailer.ProtectedCacheCleanAction:
@@ -424,6 +436,10 @@ func dispatch(
 		return dispatchHandled, handleApplyNetworkHostTrafficPolicy(ctx, endpoint, caller, deps.control)
 	case network.NetworkHostTrafficPolicyRemoveAction:
 		return dispatchHandled, handleRemoveNetworkHostTrafficPolicy(ctx, endpoint, caller, deps.control)
+	case network.LabelTrafficPolicyRemoveByIDAction:
+		return dispatchHandled, handleSelectPolicyRemoval(
+			ctx, endpoint, caller, deps.control, request.action, firewall.SelectLabelTrafficPolicy,
+		)
 	case network.LabelTrafficPolicyListAction:
 		return dispatchHandled, handleListLabelTrafficPolicies(ctx, endpoint, caller, deps.control)
 	case network.LabelTrafficPolicyApplyAction, network.LabelTrafficPolicyRemoveAction:

@@ -12,13 +12,25 @@ import (
 )
 
 // FloatingIPInput identifies a resource within a selected or default managed network.
+// Exact IDs carry scope and identity already selected by the caller.
 type FloatingIPInput struct {
-	Network    string `json:"network"`
-	Identifier string `json:"identifier"`
+	ExactNetworkID  ExactResourceID `json:"-" yaml:"-"`
+	ExactResourceID ExactResourceID `json:"-" yaml:"-"`
+	Network         string          `json:"network"`
+	Identifier      string          `json:"identifier"`
 }
 
 // Validate requires a bounded nonempty selector for single-resource operations.
 func (input FloatingIPInput) Validate() error {
+	if err := validateExactFloatingIPNetwork(input.ExactNetworkID, input.Network); err != nil {
+		return err
+	}
+	if input.ExactResourceID != "" {
+		if input.Identifier != "" || !environmentPolicyVMIDPattern.MatchString(string(input.ExactResourceID)) {
+			return errs.New(errs.CodeValidationFailed, "provide either a floating IP selector or a full resource ID")
+		}
+		return nil
+	}
 	if strings.TrimSpace(input.Identifier) != input.Identifier || input.Identifier == "" || len(input.Identifier) > 63 {
 		return errs.New(errs.CodeValidationFailed, "floating IP requires a name, ID, ID prefix or IPv4 address")
 	}
@@ -33,7 +45,7 @@ type FloatingIPCreateInput struct {
 }
 
 func (input FloatingIPCreateInput) Validate() error {
-	if err := validators.EntityName(input.Name, "floating IP", 63); err != nil {
+	if err := validators.FloatingIPName(input.Name); err != nil {
 		return err
 	}
 	if input.IPv4 != "" {

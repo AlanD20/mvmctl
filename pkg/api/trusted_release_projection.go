@@ -15,6 +15,15 @@ func (op *Operation) observeReleaseSlots(
 	slots []jailer.ReleaseSlot,
 ) ([]jailer.TrustedReleaseObservation, error) {
 	request := jailer.TrustedReleaseObserveRequest{Slots: slots}
+	return op.observeTrustedReleases(ctx, request)
+}
+
+func (op *Operation) observeTrustedReleases(
+	ctx context.Context, request jailer.TrustedReleaseObserveRequest,
+) ([]jailer.TrustedReleaseObservation, error) {
+	if op.trustedReleaseClient == nil {
+		return nil, errs.New(errs.CodeInternal, "trusted release client is not configured")
+	}
 	result, err := op.trustedReleaseClient.Observe(ctx, request)
 	if err != nil {
 		return nil, err
@@ -32,31 +41,41 @@ func (op *Operation) reconcileMutatedRelease(
 	setDefault bool,
 ) (pair *model.BinaryPair, matchesPull bool, returnErr error) {
 	returnErr = op.Repos.Binary.WriteReleaseProjection(ctx, func(writer binary.ReleaseProjectionWriter) error {
-		releases, err := op.observeReleaseSlots(ctx, []jailer.ReleaseSlot{slot})
-		if err != nil {
-			return err
-		}
-		manifest := releases[0].Manifest
-		if manifest == nil {
-			return writer.RemoveReleaseProjection(ctx, slot.Architecture, slot.Version)
-		}
-		matchesPull = pull != nil && manifest.ArchiveSHA256 == pull.ArchiveSHA256 &&
-			manifest.Firecracker == pull.Firecracker && manifest.Jailer == pull.Jailer
-		pair = binaryPairFromTrustedRelease(jailer.TrustedReleaseInstallResult{
-			Slot: slot, Firecracker: manifest.Firecracker, Jailer: manifest.Jailer,
-		})
-		if matchesPull {
-			defaultBinary, err := writer.GetDefault(ctx, "firecracker", slot.Architecture)
-			if err != nil {
-				return err
-			}
-			setDefault = setDefault || defaultBinary == nil || defaultBinary.Version == slot.Version
-		}
-		pair.Firecracker.IsDefault = matchesPull && setDefault
-		pair.Jailer.IsDefault = pair.Firecracker.IsDefault
-		return writer.ReplaceReleaseProjection(ctx, slot.Architecture, slot.Version, pair, pair.Firecracker.IsDefault)
+		var err error
+		pair, matchesPull, err = op.writeMutatedReleaseProjection(ctx, writer, slot, pull, setDefault)
+		return err
 	})
 	return pair, matchesPull, returnErr
+}
+
+func (op *Operation) writeMutatedReleaseProjection(
+	ctx context.Context, writer binary.ReleaseProjectionWriter, slot jailer.ReleaseSlot,
+	pull *jailer.TrustedReleaseInstallResult, setDefault bool,
+) (*model.BinaryPair, bool, error) {
+	releases, err := op.observeReleaseSlots(ctx, []jailer.ReleaseSlot{slot})
+	if err != nil {
+		return nil, false, err
+	}
+	manifest := releases[0].Manifest
+	if manifest == nil {
+		return nil, false, writer.RemoveReleaseProjection(ctx, slot.Architecture, slot.Version)
+	}
+	matchesPull := pull != nil && manifest.ArchiveSHA256 == pull.ArchiveSHA256 &&
+		manifest.Firecracker == pull.Firecracker && manifest.Jailer == pull.Jailer
+	pair := binaryPairFromTrustedRelease(jailer.TrustedReleaseInstallResult{
+		Slot: slot, Firecracker: manifest.Firecracker, Jailer: manifest.Jailer,
+	})
+	if matchesPull {
+		defaultBinary, err := writer.GetDefault(ctx, "firecracker", slot.Architecture)
+		if err != nil {
+			return pair, matchesPull, err
+		}
+		setDefault = setDefault || defaultBinary == nil || defaultBinary.Version == slot.Version
+	}
+	pair.Firecracker.IsDefault = matchesPull && setDefault
+	pair.Jailer.IsDefault = pair.Firecracker.IsDefault
+	return pair, matchesPull, writer.ReplaceReleaseProjection(ctx, slot.Architecture, slot.Version, pair,
+		pair.Firecracker.IsDefault)
 }
 
 func supersededReleasePull(slot jailer.ReleaseSlot) *errs.DomainError {

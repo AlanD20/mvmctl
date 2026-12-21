@@ -8,14 +8,14 @@ import (
 
 type Repository interface {
 	// Get returns a kernel by its full 64-char ID, or nil if not found.
-	Get(ctx context.Context, id string) (*model.KernelItem, error)
+	Get(ctx context.Context, id string, includeDeleted ...bool) (*model.KernelItem, error)
 	// FindByPrefix returns all kernels whose ID starts with prefix.
 	FindByPrefix(ctx context.Context, prefix string, includeDeleted ...bool) ([]*model.KernelItem, error)
 	// Count returns total count of all non-deleted kernels.
 	Count(ctx context.Context) (int, error)
 	// ListAll returns all non-deleted kernels ordered by created_at.
 	ListAll(ctx context.Context) ([]*model.KernelItem, error)
-	// Upsert inserts or replaces a kernel record.
+	// Upsert saves a kernel record, preserving the active row’s default selection and reflecting it on kernel.
 	Upsert(ctx context.Context, kernel *model.KernelItem) error
 	// SoftDelete sets deleted_at and is_present=0.
 	SoftDelete(ctx context.Context, id string) error

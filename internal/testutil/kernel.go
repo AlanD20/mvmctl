@@ -27,11 +27,11 @@ func (r *KernelRepo) isNotDeleted(k *model.KernelItem) bool {
 }
 
 // Get returns a kernel by ID. Returns nil if soft-deleted.
-func (r *KernelRepo) Get(_ context.Context, id string) (*model.KernelItem, error) {
+func (r *KernelRepo) Get(_ context.Context, id string, includeDeleted ...bool) (*model.KernelItem, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	k, ok := r.kernels[id]
-	if !ok || !r.isNotDeleted(k) {
+	if !ok || ((len(includeDeleted) == 0 || !includeDeleted[0]) && !r.isNotDeleted(k)) {
 		return nil, nil
 	}
 	return k, nil

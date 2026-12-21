@@ -216,6 +216,7 @@ func (authority *testInstanceJailerAuthority) Release(ctx context.Context) error
 func (uid *testInstanceJailerUID) acquireVM(
 	ctx context.Context,
 	key authorityfs.VMKey,
+	wait bool,
 ) (instanceVMAuthority, error) {
 	uid.mu.Lock()
 	released := uid.released
@@ -236,7 +237,8 @@ func (uid *testInstanceJailerUID) acquireVM(
 		uid.tree.vms[mapKey] = gate
 	}
 	uid.tree.mu.Unlock()
-	if err := uid.tree.waitAcquire(ctx, gate, "vm"); err != nil {
+	acquired, err := uid.tree.acquireGate(ctx, gate, "vm", wait)
+	if err != nil || !acquired {
 		return nil, err
 	}
 	uid.tree.mu.Lock()
@@ -280,29 +282,34 @@ func (tree *testInstanceAuthorityTree) waitAcquire(
 	gate *testInstanceLockGate,
 	description string,
 ) error {
+	_, err := tree.acquireGate(ctx, gate, description, true)
+	return err
+}
+
+func (tree *testInstanceAuthorityTree) acquireGate(
+	ctx context.Context, gate *testInstanceLockGate, description string, wait bool,
+) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return instanceLockContextError(description, err)
+		return false, instanceLockContextError(description, err)
 	}
 	select {
 	case <-gate.token:
-		tree.mu.Lock()
-		tree.acquired = append(tree.acquired, description)
-		tree.mu.Unlock()
-		tree.observeAcquire(ctx, description)
-		return nil
 	default:
+		if !wait {
+			return false, nil
+		}
 		gate.waitOnce.Do(func() { close(gate.waitObserved) })
-	}
-	select {
-	case <-ctx.Done():
-		return instanceLockContextError(description, ctx.Err())
-	case <-gate.token:
+		select {
+		case <-ctx.Done():
+			return false, instanceLockContextError(description, ctx.Err())
+		case <-gate.token:
+		}
 	}
 	tree.mu.Lock()
 	tree.acquired = append(tree.acquired, description)
 	tree.mu.Unlock()
 	tree.observeAcquire(ctx, description)
-	return nil
+	return true, nil
 }
 
 func (tree *testInstanceAuthorityTree) releaseWaitObserved(t *testing.T, slot releaseSlot) <-chan struct{} {
@@ -313,6 +320,15 @@ func (tree *testInstanceAuthorityTree) releaseWaitObserved(t *testing.T, slot re
 	tree.mu.Lock()
 	defer tree.mu.Unlock()
 	gate := tree.releases[key]
+	require.NotNil(t, gate)
+	return gate.waitObserved
+}
+
+func (tree *testInstanceAuthorityTree) vmWaitObserved(t *testing.T, uid uint32, key authorityfs.VMKey) <-chan struct{} {
+	t.Helper()
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
+	gate := tree.vms[testInstanceVMKey{uid: uid, key: key}]
 	require.NotNil(t, gate)
 	return gate.waitObserved
 }
@@ -509,7 +525,7 @@ func TestSystemAuthorityAdaptersRejectAcquireAfterRelease(t *testing.T) {
 	uidAuthority := &systemJailerUID{released: true}
 	vmKey, err := authorityfs.NewVMKey(testVMID)
 	require.NoError(t, err)
-	vm, err := uidAuthority.acquireVM(t.Context(), vmKey)
+	vm, err := uidAuthority.acquireVM(t.Context(), vmKey, true)
 	assert.Nil(t, vm)
 	require.Error(t, err)
 
@@ -570,7 +586,7 @@ func TestTestAuthorityAdapterRejectsUseAfterRelease(t *testing.T) {
 	require.NoError(t, uidValue.Release(t.Context()))
 	vmKey, err := authorityfs.NewVMKey(testVMID)
 	require.NoError(t, err)
-	vm, err := uidValue.acquireVM(t.Context(), vmKey)
+	vm, err := uidValue.acquireVM(t.Context(), vmKey, true)
 	assert.Nil(t, vm)
 	require.Error(t, err)
 

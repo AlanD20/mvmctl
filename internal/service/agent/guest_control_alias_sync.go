@@ -102,8 +102,15 @@ func (aliases *guestControlAliases) syncOperatorAliases(
 	desired := make(map[string]guestcontrolwire.FloatingIPAlias, len(snapshot.Aliases))
 	for _, alias := range snapshot.Aliases {
 		desired[alias.ResourceID] = alias
-		if current, found := aliases.records[alias.ResourceID]; found && alias.Generation < current.Generation {
+		if alias.Generation < aliases.knownGeneration(alias.ResourceID) {
 			return errors.New("operator alias generation regressed")
+		}
+	}
+	for resource, pending := range aliases.unsealed {
+		if _, targeted := desired[resource]; pending.record.Lifetime == guestcontrolwire.Persistent || targeted {
+			if err := aliases.sealPublication(ctx, resource); err != nil {
+				return err
+			}
 		}
 	}
 	// Only a complete snapshot may remove stale persistent receipts. Finite guest leases are independent.
@@ -111,7 +118,7 @@ func (aliases *guestControlAliases) syncOperatorAliases(
 		target, found := desired[id]
 		if current.Lifetime == guestcontrolwire.Persistent &&
 			(!found || current.Generation != target.Generation || current.Address.IP.String() != target.IPv4) {
-			if err := aliases.cleanup(ctx, current); err != nil {
+			if err := aliases.cleanup(ctx, current.Resource); err != nil {
 				return err
 			}
 		}
@@ -120,7 +127,7 @@ func (aliases *guestControlAliases) syncOperatorAliases(
 		current, found := aliases.records[target.ResourceID]
 		if found {
 			if current.Lifetime != guestcontrolwire.Persistent {
-				if err := aliases.cleanup(ctx, current); err != nil {
+				if err := aliases.cleanup(ctx, current.Resource); err != nil {
 					return err
 				}
 			} else {
@@ -132,26 +139,19 @@ func (aliases *guestControlAliases) syncOperatorAliases(
 				if err != nil {
 					return err
 				}
-				if present != nil {
-					next := current
-					next.Installed = true
-					next.Address = *present
-					next.Address.Flags = stableGuestControlAliasFlags(present.Flags)
-					next.Session = session
-					next.Revision++
-					if next.Revision == 0 {
-						return errors.New("operator alias receipt revision exhausted")
-					}
-					if err := aliases.store.put(ctx, next, &current); err != nil {
+				if present == nil && !current.Installed && current.Session == session {
+					present, err = aliases.addPendingAlias(ctx, actual, current)
+					if err != nil {
 						return err
 					}
-					aliases.records[next.Resource] = next
-					if err := aliases.announceOwnedAlias(ctx, next); err != nil {
+				}
+				if present != nil {
+					if err := aliases.finishOperatorAlias(ctx, session, current, *present); err != nil {
 						return err
 					}
 					continue
 				}
-				if err := aliases.cleanup(ctx, current); err != nil {
+				if err := aliases.cleanup(ctx, current.Resource); err != nil {
 					return err
 				}
 			}
@@ -214,32 +214,28 @@ func (aliases *guestControlAliases) installOperatorAlias(
 		Primary:    primary,
 		Address:    desired,
 	}
-	if err := aliases.store.put(ctx, record, nil); err != nil {
-		return err
-	}
-	aliases.records[record.Resource] = record
-	if err := aliases.kernel.add(ctx, desired); err != nil {
+	if err := aliases.publish(ctx, record, nil); err != nil {
 		return err
 	}
 	observed, err := aliases.kernel.snapshot(ctx)
 	if err != nil {
 		return err
 	}
-	actual, err := ownedGuestControlAlias(observed, record)
+	actual, err := aliases.addPendingAlias(ctx, observed, record)
 	if err != nil {
 		return err
 	}
-	if actual == nil {
-		return errors.New("operator alias is absent after insertion")
-	}
-	next := record
-	next.Installed = true
-	next.Address = *actual
-	next.Address.Flags = stableGuestControlAliasFlags(actual.Flags)
-	next.Revision++
-	if err := aliases.store.put(ctx, next, &record); err != nil {
+	return aliases.finishOperatorAlias(ctx, session, record, *actual)
+}
+
+func (aliases *guestControlAliases) finishOperatorAlias(
+	ctx context.Context, session string, current guestControlAliasReceipt, actual guestControlAliasAddress,
+) error {
+	next := current
+	next.Session = session
+	next, err := aliases.publishInstalledAlias(ctx, current, next, actual)
+	if err != nil {
 		return err
 	}
-	aliases.records[next.Resource] = next
 	return aliases.announceOwnedAlias(ctx, next)
 }

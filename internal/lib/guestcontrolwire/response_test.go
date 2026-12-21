@@ -152,6 +152,39 @@ func TestResponseOwnershipTransitions(t *testing.T) {
 	}
 }
 
+func TestInspectResponseReportsExpiredSelfWithoutClaimingLiveOwnership(t *testing.T) {
+	request := responseRequest()
+	request.Operation = guestcontrolwire.Inspect
+	request.Input.ExpectedGeneration = 0
+	body := `{"schema_version":1,"request_id":"09a92b07-065a-4fd9-878a-345b096d53dd",` +
+		`"feature":"floating_ip","operation":"inspect","result":{` +
+		`"lifetime":"","resource_id":"c598985a13454b019f7c4c07c0aaa1ec","ipv4":"10.25.0.100",` +
+		`"generation":8,"ownership":"unassociated","lease_remaining_ms":0,"expired_self":true}}`
+	got, err := guestcontrolwire.DecodeResponse(t.Context(), bytes.NewReader(frame(body)), request)
+	require.NoError(t, err)
+	require.True(t, got.Result.ExpiredSelf)
+	require.Equal(t, guestcontrolwire.Unassociated, got.Result.Ownership)
+	var encoded bytes.Buffer
+	require.NoError(t, guestcontrolwire.EncodeResponse(t.Context(), &encoded, request, got))
+	require.Equal(t, frame(body), encoded.Bytes())
+	for _, changed := range []string{
+		strings.Replace(body, `"expired_self":true`, `"expired_self":null`, 1),
+		strings.Replace(body, `"expired_self":true`, `"expired_self":true,"expired_self":false`, 1),
+		strings.Replace(body, `"ownership":"unassociated",`, ``, 1),
+		strings.NewReplacer(`"lifetime":""`, `"lifetime":"finite"`,
+			`"ownership":"unassociated","lease_remaining_ms":0`, `"ownership":"self","lease_remaining_ms":15000`,
+		).Replace(body),
+	} {
+		_, err := guestcontrolwire.DecodeResponse(t.Context(), bytes.NewReader(frame(changed)), request)
+		require.Error(t, err)
+	}
+	request.Operation = guestcontrolwire.Release
+	request.Input.ExpectedGeneration = 7
+	releaseBody := strings.Replace(body, `"operation":"inspect"`, `"operation":"release"`, 1)
+	_, err = guestcontrolwire.DecodeResponse(t.Context(), bytes.NewReader(frame(releaseBody)), request)
+	require.Error(t, err)
+}
+
 func TestResponseFailuresHaveNoFreeFormHostDetails(t *testing.T) {
 	for _, code := range []guestcontrolwire.FailureCode{
 		guestcontrolwire.FailureInvalid, guestcontrolwire.FailureDenied, guestcontrolwire.FailureConflict,

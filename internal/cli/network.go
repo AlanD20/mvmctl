@@ -186,6 +186,7 @@ func newNetworkRemoveCmd(networkAPI api.NetworkAPI) *cobra.Command {
 				force,
 			)
 			if err != nil {
+				common.RecordMutationError(err)
 				return fmt.Errorf("remove failed: %w", err)
 			}
 
@@ -252,6 +253,9 @@ func newNetworkSyncCmd(networkAPI api.NetworkAPI) *cobra.Command {
 			}
 			results, err := networkAPI.NetworkSync(cmd.Context(), netInput)
 			if err != nil {
+				if !common.RecordMutationError(err) && len(results) > 0 {
+					common.RecordPartialResult(results)
+				}
 				return fmt.Errorf("sync failed: %w", err)
 			}
 

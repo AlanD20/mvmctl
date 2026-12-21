@@ -3,6 +3,7 @@ package inputs
 import (
 	"context"
 	"fmt"
+
 	"mvmctl/internal/core/volume"
 	"mvmctl/internal/lib/disk"
 	"mvmctl/internal/lib/model"
@@ -39,6 +40,18 @@ func (i *VolumeCreateInput) Validate() error {
 	return nil
 }
 
+// ResolveSize parses the requested capacity for raw volume creation or growth.
+func (i VolumeCreateInput) ResolveSize() (int64, error) {
+	sizeBytes, err := disk.ParseExactDiskSize(i.Size)
+	if err != nil {
+		return 0, err
+	}
+	if err := model.ValidateRawVolumeCapacity(uint64(sizeBytes)); err != nil {
+		return 0, err
+	}
+	return sizeBytes, nil
+}
+
 // Resolve resolves the create input to a ResolvedVolumeCreateInput.
 // Parses size, defaults read-only, validates name, and checks
 // for existing volumes with the same name.
@@ -46,12 +59,9 @@ func (i *VolumeCreateInput) Resolve(ctx context.Context, repo volume.Repository)
 	if err := i.Validate(); err != nil {
 		return nil, err
 	}
-	sizeBytes, err := disk.ParseDiskSizeToBytes(i.Size)
+	sizeBytes, err := i.ResolveSize()
 	if err != nil {
-		return nil, errs.New(errs.CodeValidationFailed, fmt.Sprintf("Invalid volume size: %s", err.Error()))
-	}
-	if sizeBytes <= 0 {
-		return nil, errs.New(errs.CodeValidationFailed, "volume size must be greater than zero")
+		return nil, err
 	}
 	isReadOnly := false
 	if i.ReadOnly != nil {

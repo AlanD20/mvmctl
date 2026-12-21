@@ -51,22 +51,20 @@ func (s *FloatingIPStep) Apply(ctx context.Context, state *workflow.SharedState,
 	}
 	output := StateFromMap[FloatingIPState](s.record.Output)
 	if output == nil {
-		selector, err := resourceStepReference(state, s.input.Network, "network")
+		network, err := getPolicyNetwork(ctx, s.op, state, s.input.Network)
 		if err != nil {
 			return err
 		}
-		network, err := s.op.NetworkGet(ctx, inputs.NetworkInput{Identifiers: []string{selector}})
-		if err != nil {
-			return err
-		}
-		if network == nil || (strings.HasPrefix(s.input.Network, "@") && network.ID != selector) {
+		if network == nil {
 			return resourceIdentityMismatch(s.Name())
 		}
 		output = &FloatingIPState{NetworkID: network.ID, Name: s.input.Name, IPv4: s.input.IPv4}
 		if s.input.Existing != "" {
 			item, err := s.op.FloatingIPGet(
 				ctx,
-				inputs.FloatingIPInput{Network: network.ID, Identifier: s.input.Existing},
+				inputs.FloatingIPInput{
+					ExactNetworkID: inputs.ExactResourceID(network.ID), Identifier: s.input.Existing,
+				},
 			)
 			if err != nil {
 				return err
@@ -89,10 +87,7 @@ func (s *FloatingIPStep) Apply(ctx context.Context, state *workflow.SharedState,
 		return resourceIdentityMismatch(s.Name())
 	}
 	if output.Acquired {
-		item, err := s.op.FloatingIPGet(
-			ctx,
-			inputs.FloatingIPInput{Network: output.NetworkID, Identifier: output.ResourceID},
-		)
+		item, err := s.op.FloatingIPGet(ctx, output.exactInput())
 		if err != nil {
 			return err
 		}
@@ -123,6 +118,13 @@ func (s *FloatingIPStep) Apply(ctx context.Context, state *workflow.SharedState,
 	return s.persist(ctx, write)
 }
 
+func (output *FloatingIPState) exactInput() inputs.FloatingIPInput {
+	return inputs.FloatingIPInput{
+		ExactNetworkID:  inputs.ExactResourceID(output.NetworkID),
+		ExactResourceID: inputs.ExactResourceID(output.ResourceID),
+	}
+}
+
 func (output *FloatingIPState) matches(item *model.FloatingIPItem) bool {
 	return item != nil && !item.Retired && item.ID == output.ResourceID && item.NetworkID == output.NetworkID &&
 		item.Name == output.Name && item.IPv4 == output.IPv4
@@ -140,7 +142,7 @@ func (s *FloatingIPStep) Destroy(ctx context.Context, saved model.ResourceState,
 	if output == nil || output.ResourceID == "" || output.NetworkID == "" {
 		return resourceIdentityMismatch(s.Name())
 	}
-	selector := inputs.FloatingIPInput{Network: output.NetworkID, Identifier: output.ResourceID}
+	selector := output.exactInput()
 	item, err := s.op.FloatingIPGet(ctx, selector)
 	if errs.IsNotFound(err) {
 		return s.persist(ctx, write)
@@ -155,10 +157,8 @@ func (s *FloatingIPStep) Destroy(ctx context.Context, saved model.ResourceState,
 		(output.IPv4 != "" && item.IPv4 != output.IPv4) {
 		return resourceIdentityMismatch(s.Name())
 	}
-	if !item.Retired {
-		if _, err := s.op.FloatingIPRemove(ctx, selector); err != nil && !errs.IsNotFound(err) {
-			return err
-		}
+	if _, err := s.op.FloatingIPRemove(ctx, selector); err != nil && !errs.IsNotFound(err) {
+		return err
 	}
 	return s.persist(ctx, write)
 }

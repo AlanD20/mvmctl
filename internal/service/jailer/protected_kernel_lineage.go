@@ -55,9 +55,12 @@ func validateProtectedLogical(record protectedLogicalRecord, owner uint32, kind,
 		if record.Version != 1 || record.Kernel != nil {
 			return managedVMResourceValidationError("mutable logical authority schema differs")
 		}
+		if record.Mutable != nil && (record.Initialized || !validMutablePreparation(kind, *record.Mutable)) {
+			return managedVMResourceValidationError("mutable backing preparation authority is invalid")
+		}
 		return nil
 	}
-	if record.Version != protectedKernelLogicalVersion || record.Kernel == nil {
+	if record.Version != protectedKernelLogicalVersion || record.Kernel == nil || record.Mutable != nil {
 		return managedVMResourceValidationError("kernel logical authority requires fresh schema 2")
 	}
 	lineage := record.Kernel
@@ -180,7 +183,7 @@ func requireProtectedKernelTerminal(ctx context.Context, logicalFD int, index pr
 		if index.Cache != backing.Cache || index.Kernel.Current != nil || index.Kernel.LastGeneration != 0 {
 			return managedVMResourceValidationError("unprotected kernel terminal authority conflicts")
 		}
-		return nil
+		return syncProtectedCacheDirectory(ctx, logicalFD)
 	}
 	var receipt protectedKernelReceipt
 	if err := readProtectedRecord(ctx, logicalFD, protectedKernelReceiptLeaf(backing.Generation), &receipt); err != nil {

@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"mvmctl/internal/lib/rtnetlink"
+
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -20,6 +22,7 @@ type routeNetlink interface {
 	listIPv4Routes(context.Context, int, int) ([]routeIPv4Observation, error)
 	invalidateIPv4Neighbor(context.Context, int, int, netip.Addr) error
 	createBridgeDown(context.Context, int, linkName, string) error
+	createPreparedBridgeDown(context.Context, int, linkName, [6]byte) error
 	createVethPairDown(context.Context, int, int, linkName, string, linkName, string) error
 	addIPv4Address(context.Context, int, int, addressExpectation) error
 	setLinkAlias(context.Context, int, int, string) error
@@ -29,9 +32,15 @@ type routeNetlink interface {
 }
 
 type routeNetlinkConnection interface {
-	Execute(netlink.Message) ([]netlink.Message, error)
+	Execute(context.Context, netlink.Message) ([]netlink.Message, error)
 	SetDeadline(time.Time) error
 	Close() error
+}
+
+type routeNetlinkSocket struct{ *netlink.Conn }
+
+func (socket routeNetlinkSocket) Execute(ctx context.Context, message netlink.Message) ([]netlink.Message, error) {
+	return rtnetlink.Execute(ctx, socket.Conn, message)
 }
 
 type directRouteNetlink struct {
@@ -40,7 +49,11 @@ type directRouteNetlink struct {
 
 func newDirectRouteNetlink() *directRouteNetlink {
 	return &directRouteNetlink{dial: func(family int, config *netlink.Config) (routeNetlinkConnection, error) {
-		return netlink.Dial(family, config)
+		connection, err := netlink.Dial(family, config)
+		if err != nil {
+			return nil, err
+		}
+		return routeNetlinkSocket{connection}, nil
 	}}
 }
 
@@ -114,13 +127,30 @@ func (adapter *directRouteNetlink) createBridgeDown(
 	name linkName,
 	alias string,
 ) error {
+	return adapter.createBridge(ctx, namespaceFD, name, alias, [6]byte{})
+}
+
+func (adapter *directRouteNetlink) createPreparedBridgeDown(
+	ctx context.Context, namespaceFD int, name linkName, address [6]byte,
+) error {
+	return adapter.createBridge(ctx, namespaceFD, name, "", address)
+}
+
+func (adapter *directRouteNetlink) createBridge(
+	ctx context.Context, namespaceFD int, name linkName, alias string, address [6]byte,
+) error {
 	data, err := marshalIfInfoMessage(0, 0, 0)
 	if err != nil {
 		return err
 	}
 	data, err = appendRouteAttributes(data, func(encoder *netlink.AttributeEncoder) error {
 		encoder.String(unix.IFLA_IFNAME, name.String())
-		encoder.String(unix.IFLA_IFALIAS, alias)
+		if alias != "" {
+			encoder.String(unix.IFLA_IFALIAS, alias)
+		}
+		if address != ([6]byte{}) {
+			encoder.Bytes(unix.IFLA_ADDRESS, address[:])
+		}
 		encoder.Nested(unix.IFLA_LINKINFO, func(linkInfo *netlink.AttributeEncoder) error {
 			linkInfo.String(unix.IFLA_INFO_KIND, linkKindBridge)
 			return nil
@@ -298,8 +328,16 @@ func (adapter *directRouteNetlink) execute(
 			return nil, errors.Join(fmt.Errorf("set route-netlink deadline: %w", err), closeErr)
 		}
 	}
-	replies, executeErr := connection.Execute(message)
+	replies, executeErr := connection.Execute(ctx, message)
 	closeConnection()
+	if message.Header.Flags == netlink.Request|netlink.Dump {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, errors.Join(executeErr, ctxErr, closeErr)
+		}
+		if closeErr == nil {
+			return replies, executeErr
+		}
+	}
 	if executeErr != nil {
 		return replies, errors.Join(executeErr, ctx.Err(), closeErr)
 	}

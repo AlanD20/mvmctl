@@ -21,6 +21,38 @@ import (
 	"mvmctl/pkg/errs"
 )
 
+func TestInitStopsWhenHostReadinessIsCancelled(t *testing.T) {
+	originalRunner := system.DefaultRunner
+	runner := &testutil.FakeRunner{}
+	system.DefaultRunner = runner
+	t.Cleanup(func() { system.DefaultRunner = originalRunner })
+
+	for _, mode := range []struct {
+		name           string
+		nonInteractive bool
+	}{{name: "interactive"}, {name: "scripted", nonInteractive: true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			state := initState{
+				nonInteractive: mode.nonInteractive,
+				initAPI: &testutil.MockInitAPI{InitCheckReadinessFunc: func(context.Context) *model.ProbeResult {
+					cancel()
+					return &model.ProbeResult{}
+				}},
+				hostAPI: &testutil.MockHostAPI{
+					HostStatusCheckFunc: func(context.Context) (*results.HostStatusCheck, error) {
+						t.Fatal("canceled preflight reached host status")
+						return nil, nil
+					},
+				},
+			}
+			require.ErrorIs(t, state.handleSudoRequired(ctx, &errs.NeedsInteraction{}), context.Canceled)
+			assert.Empty(t, runner.Calls)
+		})
+	}
+}
+
 func TestInitStatePreservesExplicitBinaryVersionAfterSuccessfulSudo(t *testing.T) {
 	common.BeginOutput(false)
 	t.Cleanup(func() { common.BeginOutput(false) })

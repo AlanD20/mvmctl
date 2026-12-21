@@ -15,7 +15,9 @@ func TestOperationLockSurvivesStateRemoval(t *testing.T) {
 	const workflowID = "lock-held-through-destroy"
 	const unrelatedID = "unrelated-workflow"
 	stateDir := infra.GetWorkflowsStateDirByID(workflowID)
-	require.NoError(t, WriteWorkflowState(stateDir, &model.WorkflowState{WorkflowID: workflowID}))
+	require.NoError(t, WriteWorkflowState(stateDir, &model.WorkflowState{
+		WorkflowID: workflowID, SpecPath: "/tmp/lock-test.yaml", SchemaVersion: "1.0",
+	}))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -23,7 +25,7 @@ func TestOperationLockSurvivesStateRemoval(t *testing.T) {
 	require.NoError(t, err)
 	defer release()
 
-	require.NoError(t, RemoveWorkflowState(workflowID))
+	require.NoError(t, FinalizeEmptyWorkflowState(ctx, stateDir, workflowID, "1.0"))
 
 	// A lock inside the removed state directory would no longer serialize contenders.
 	contenderCtx, stop := context.WithTimeout(ctx, 100*time.Millisecond)

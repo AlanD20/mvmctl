@@ -23,6 +23,7 @@ const (
 )
 
 type conntrackFlow struct {
+	// Selector slices borrow the decoded record. deleteRequest encodes an owned payload.
 	original  []byte
 	zone      []byte
 	id        []byte
@@ -52,7 +53,7 @@ func decodeConntrackFlow(data []byte) (conntrackFlow, error) {
 				return flow, err
 			}
 			if attr.Type&0x3fff == conntrackTupleOriginal {
-				flow.original = bytes.Clone(attr.Data)
+				flow.original = attr.Data
 				copy(flow.addresses[:2], addresses[:])
 			} else {
 				copy(flow.addresses[2:], addresses[:])
@@ -61,12 +62,12 @@ func decodeConntrackFlow(data []byte) (conntrackFlow, error) {
 			if attr.Type != conntrackID || len(attr.Data) != 4 {
 				return flow, invalidKernelObservation("conntrack identity is invalid")
 			}
-			flow.id = bytes.Clone(attr.Data)
+			flow.id = attr.Data
 		case conntrackZone:
 			if attr.Type != conntrackZone || len(attr.Data) != 2 {
 				return flow, invalidKernelObservation("conntrack zone is invalid")
 			}
-			flow.zone = bytes.Clone(attr.Data)
+			flow.zone = attr.Data
 		}
 	}
 	if len(flow.original) == 0 || len(flow.id) != 4 || !flow.addresses[2].Is4() {
@@ -171,7 +172,7 @@ func conntrackAttributes(data []byte) ([]netlink.Attribute, error) {
 			return nil, invalidKernelObservation("conntrack attribute framing is invalid")
 		}
 		seen[kind&0x3fff] = true
-		attrs = append(attrs, netlink.Attribute{Type: kind, Data: bytes.Clone(data[4:n])})
+		attrs = append(attrs, netlink.Attribute{Type: kind, Data: data[4:n]})
 		data = data[aligned:]
 	}
 	return attrs, nil
@@ -212,7 +213,7 @@ func (flow conntrackFlow) deleteRequest() (netlink.Message, error) {
 // transports retain their closed read-only request grammar.
 func (lease *kernelObservationNamespaceLease) newConntrackTransport(
 	ctx context.Context,
-) (*kernelObservationTransport, error) {
+) (*conntrackTransport, error) {
 	if lease == nil || lease.state == nil {
 		return nil, generationAuthorityError("conntrack namespace authority is unavailable", nil, nil)
 	}
@@ -249,5 +250,5 @@ func (lease *kernelObservationNamespaceLease) newConntrackTransport(
 	if err := deadline.SetDeadline(kernelApplicationSocketDeadline(ctx, time.Now())); err != nil {
 		return nil, errors.Join(err, connection.Close())
 	}
-	return newKernelObservationTransport(connection, nil), nil
+	return newConntrackTransport(connection, nil), nil
 }

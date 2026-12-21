@@ -11,7 +11,10 @@ observe() {
   generation=$(jq -er --arg id "$RESOURCE_ID" \
     'select(.resource_id == $id) | .generation | select(type == "number" and . > 0 and floor == .)' <<<"$state") || return 1
   ownership=$(jq -er '.ownership | select(. == "self" or . == "other" or . == "unassociated")' <<<"$state") || return 1
-  lifetime=$(jq -er '.lifetime | select(. == "" or . == "finite" or . == "persistent")' <<<"$state")
+  lifetime=$(jq -er '.lifetime | select(. == "" or . == "finite" or . == "persistent")' <<<"$state") || return 1
+  expired_self=$(jq -er 'if has("expired_self") then .expired_self | booleans | tostring else "false" end' \
+    <<<"$state") || return 1
+  [[ $expired_self == false || ($ownership == unassociated && -z $lifetime) ]]
 }
 
 release_self() {
@@ -32,9 +35,9 @@ step() {
   if healthy; then
     observe || return 0
     # Persistent assignments belong to the operator, including assignments to us.
-    case "$ownership:$lifetime" in
-      unassociated:) control associate --generation "$generation" "$RESOURCE_ID" >/dev/null || true ;;
-      self:finite) control renew --generation "$generation" "$RESOURCE_ID" >/dev/null || true ;;
+    case "$ownership:$lifetime:$expired_self" in
+      unassociated::false) control associate --generation "$generation" "$RESOURCE_ID" >/dev/null || true ;;
+      unassociated::true|self:finite:false) control renew --generation "$generation" "$RESOURCE_ID" >/dev/null || true ;;
       *) : ;; # Never preempt another owner or manage persistent ownership.
     esac
   else

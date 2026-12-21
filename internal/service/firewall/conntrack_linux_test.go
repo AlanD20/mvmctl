@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/mdlayher/netlink"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -206,7 +208,7 @@ func TestConntrackInvalidationPreservesUnrelatedAndVerifiesAbsence(t *testing.T)
 					message)
 				return message
 			}
-			transport := newKernelObservationTransport(connection, recv)
+			transport := newConntrackTransport(connection, recv)
 			require.NoError(t, invalidateConntrackFlows(t.Context(), transport, netip.MustParseAddr("10.0.0.100")))
 			require.Len(t, sent, 3)
 			assert.Equal(t, request.Data, sent[1].Data)
@@ -214,6 +216,70 @@ func TestConntrackInvalidationPreservesUnrelatedAndVerifiesAbsence(t *testing.T)
 			assert.Equal(t, conntrackGet, sent[2].Header.Type)
 		})
 	}
+}
+
+func TestConntrackInvalidationStreamsUnrelatedInventoryBeforeAndAfterDelete(t *testing.T) {
+	address := netip.MustParseAddr("10.0.0.100")
+	original := conntrackWireTuple(t, "10.0.0.2", "198.51.100.1", 6)
+	reply := conntrackWireTuple(t, "198.51.100.1", address.String(), 6)
+	zone, id := []byte{0, 7}, []byte{1, 2, 3, 4}
+	selected := conntrackWireFlow(t, original, reply, zone, id)
+	other := conntrackWireFlow(t,
+		conntrackWireTuple(t, "10.0.0.3", "198.51.100.1", 17),
+		conntrackWireTuple(t, "198.51.100.1", "10.0.0.3", 17), nil, []byte{5, 6, 7, 8})
+	expectedDelete := netlink.Message{
+		Header: netlink.Header{Type: conntrackDelete, Flags: netlink.Request | netlink.Acknowledge},
+		Data: append([]byte{unix.AF_INET, 0, 0, 0}, mustMarshalKernelAttributes(t, []netlink.Attribute{
+			{Type: netlink.Nested | 1, Data: original}, {Type: 18, Data: zone}, {Type: 12, Data: id},
+		})...),
+	}
+	const recordsPerDatagram = 128
+	otherRecord := testKernelTransportMessage(conntrackNew, netlink.Multi|netlink.DumpFiltered, other)
+	unrelatedDatagram := testKernelRecvmsgResult{
+		data: testKernelTransportDatagram(t, slices.Repeat([]netlink.Message{otherRecord}, recordsPerDatagram)...),
+	}
+	// Each full scan exceeds the entire firewall snapshot message limit on unrelated flows alone.
+	unrelated := slices.Repeat(
+		[]testKernelRecvmsgResult{unrelatedDatagram}, maxKernelObservationMessages/recordsPerDatagram+1,
+	)
+	done := testKernelRecvmsgResult{data: testKernelTransportDatagram(t, testKernelTransportDone())}
+	replies := []testKernelRecvmsgResult{{data: testKernelTransportDatagram(t,
+		testKernelTransportMessage(conntrackNew, netlink.Multi, selected))}}
+	replies = append(replies, unrelated...)
+	replies = append(replies, done, testKernelRecvmsgResult{data: testKernelTransportDatagram(t,
+		testKernelTransportErrorReply(testKernelTransportSentRequest(expectedDelete), 0, false))})
+	replies = append(replies, unrelated...)
+	replies = append(replies, done)
+	connection, recv, _ := testKernelTransportConnection(replies)
+	var deletes [][]byte
+	connection.mutateSent = func(message netlink.Message) netlink.Message {
+		if message.Header.Type == conntrackDelete {
+			deletes = append(deletes, bytes.Clone(message.Data))
+		}
+		return message
+	}
+
+	require.NoError(t, invalidateConntrackFlows(t.Context(), newConntrackTransport(connection, recv), address))
+	if diff := cmp.Diff([][]byte{expectedDelete.Data}, deletes); diff != "" {
+		t.Errorf("unexpected conntrack delete selectors (-want +got):\n%s", diff)
+	}
+	assert.Equal(t, 3, connection.sendCalls, "invalidation must enumerate, delete exactly, and verify")
+}
+
+func TestConntrackInvalidationDoesNotDeleteFromInterruptedEnumeration(t *testing.T) {
+	address := netip.MustParseAddr("10.0.0.100")
+	selected := conntrackWireFlow(t,
+		conntrackWireTuple(t, address.String(), "10.0.0.2", 6),
+		conntrackWireTuple(t, "10.0.0.2", address.String(), 6), nil, []byte{1, 2, 3, 4})
+	connection, recv, _ := testKernelTransportConnection([]testKernelRecvmsgResult{
+		{data: testKernelTransportDatagram(t, testKernelTransportMessage(conntrackNew, netlink.Multi, selected))},
+		{data: testKernelTransportDatagram(t, testKernelTransportWithFlags(
+			testKernelTransportDone(), netlink.Multi|netlink.DumpInterrupted))},
+	})
+
+	err := invalidateConntrackFlows(t.Context(), newConntrackTransport(connection, recv), address)
+	require.ErrorContains(t, err, "dump was interrupted")
+	assert.Equal(t, 1, connection.sendCalls, "an incomplete enumeration cannot authorize deletion")
 }
 
 func TestConntrackInvalidationFailsClosedOnPartialOrRacingState(t *testing.T) {
@@ -264,7 +330,7 @@ func TestConntrackInvalidationFailsClosedOnPartialOrRacingState(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			connection, recv, _ := testKernelTransportConnection(append([]testKernelRecvmsgResult{first}, tail...))
 			err := invalidateConntrackFlows(t.Context(),
-				newKernelObservationTransport(connection,
+				newConntrackTransport(connection,
 					recv),
 				netip.MustParseAddr("10.0.0.100"))
 			require.Error(t, err)
@@ -299,7 +365,7 @@ func TestConntrackTransportRejectsForeignFramesAndReadOnlyMutation(t *testing.T)
 	} {
 		t.Run(name, func(t *testing.T) {
 			connection, recv, _ := testKernelTransportConnection([]testKernelRecvmsgResult{result})
-			_, err := conntrackExchange(t.Context(), newKernelObservationTransport(connection, recv), request)
+			err := newConntrackTransport(connection, recv).conntrackExchange(t.Context(), request, discardConntrackFlow)
 			require.Error(t, err)
 		})
 	}
@@ -324,18 +390,16 @@ func TestConntrackCancellationRevokesSocketAndPreservesCleanupError(t *testing.T
 		<-connection.closed
 		return 0, 0, 0, nil, unix.EBADF
 	}
-	transport := newKernelObservationTransport(connection, recv)
+	transport := newConntrackTransport(connection, recv)
 	result := make(chan error, 1)
 	go func() {
-		_,
-			err := conntrackExchange(ctx,
-			transport,
+		err := transport.conntrackExchange(ctx,
 			netlink.Message{Header: netlink.Header{Type: conntrackGet,
 				Flags: netlink.Request | netlink.Dump},
 				Data: []byte{2,
 					0,
 					0,
-					0}})
+					0}}, discardConntrackFlow)
 		result <- err
 	}()
 	<-entered
@@ -375,7 +439,7 @@ func TestConntrackIPv4FamilyFilteredDumpPreservesFlowsAndProvesAbsence(t *testin
 				sent = append(sent, message)
 				return message
 			}
-			transport := newKernelObservationTransport(connection, recv)
+			transport := newConntrackTransport(connection, recv)
 			require.NoError(t, invalidateConntrackFlows(t.Context(), transport, netip.MustParseAddr("10.98.228.100")))
 			require.Len(t, sent, 2, "unrelated captured flow must survive; absence needs a second fresh dump")
 			for _, request := range sent {
@@ -402,7 +466,7 @@ func TestConntrackDumpStillRefusesUnexpectedOrInterruptedFlowFlags(t *testing.T)
 				{data: testKernelTransportDatagram(t,
 					testKernelTransportMessage(conntrackNew, flags, nil), testKernelTransportDone())},
 			})
-			_, err := conntrackExchange(t.Context(), newKernelObservationTransport(connection, recv), request)
+			err := newConntrackTransport(connection, recv).conntrackExchange(t.Context(), request, discardConntrackFlow)
 			require.Error(t, err)
 		})
 	}
@@ -421,8 +485,10 @@ func TestConntrackDumpPreservesKernelErrors(t *testing.T) {
 				{data: testKernelTransportDatagram(t, testKernelTransportErrorReply(
 					testKernelTransportSentRequest(request), -int32(errno), false))},
 			})
-			_, err := conntrackExchange(t.Context(), newKernelObservationTransport(connection, recv), request)
+			err := newConntrackTransport(connection, recv).conntrackExchange(t.Context(), request, discardConntrackFlow)
 			require.ErrorIs(t, err, errno)
 		})
 	}
 }
+
+func discardConntrackFlow(conntrackFlow) error { return nil }

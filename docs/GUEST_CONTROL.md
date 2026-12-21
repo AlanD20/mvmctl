@@ -4,11 +4,10 @@ A floating IP reserves one private IPv4 address in a managed network. A delegate
 for itself, renew its finite lease and release it. Clients keep the same destination when ownership moves.
 The VM's primary address stays separate.
 
-**Development feature:** delegated guest control and persistent host assignments are implemented. Runtime tests
-cover association, transfer, release, packet fencing, expiry, ordinary VM lifecycle changes and environment
-ownership. Agent restart/reconnect, independent VMM exit, actual host-reboot recovery and deliberate
-worker-stall packet fencing also pass. The prescribed Go CI and root lifecycle checks pass. The Kubernetes
-example has not been qualified end to end.
+Candidate-bound runtime tests cover association, transfer, release, packet fencing, expiry, agent reconnect,
+host-reboot recovery, and environment ownership. An independent exit test observed both the VMM and its worker
+exit before cleanup. Whether VMM exit caused the worker to exit remains unproven. The Kubernetes example has
+not been qualified end to end.
 A stored grant alone does not establish a working Guest Control session.
 
 ## Reserve an address
@@ -50,10 +49,11 @@ For current, stable ownership, inspection observes kernel authority. Unassociate
 report `authority_state: unobserved`; this is not a kernel-absence claim. A successful release reports `absent`
 after completing its fencing checks.
 
-Association and transfer complete only after the exact target guest acknowledges its alias. An agent or bounded
-wait failure can occur after kernel ownership commits; it does not promise rollback. Inspect fresh ownership
-before deciding whether to retry. Inspection reports alias synchronization as `unobserved`; it does not contact
-the guest or establish its current readiness.
+Association and transfer complete after the target guest acknowledges its alias in the current authenticated
+session. Kernel ownership can commit before the acknowledgement arrives. Inspect the address after an error.
+If the same VM launch still holds active persistent ownership, repeat the association using the full floating
+IP ID and the original or current generation to finish guest synchronization. Inspection reports alias
+synchronization as `unobserved`. A successful association confirms current guest readiness.
 
 The agent announces newly installed ownership on the local network to refresh peers' cached MAC addresses.
 Announcements do not grant access or replace host fencing. A failed announcement prevents a success
@@ -77,8 +77,8 @@ not claim the address, renew ownership or prove worker readiness.
 
 Each grant binds one resource, method and current VM incarnation under the same operator and network. A guest
 cannot allocate resources, create grants, select another owner or call arbitrary host commands. Restart or restore
-does not transfer a grant to a new incarnation. Use the complete lowercase grant ID from inspection to inspect or
-revoke a delegation; prefixes and names are not accepted for those commands. Revocation fences ownership sustained
+does not transfer a grant to a new incarnation. Use the complete lowercase grant ID from `delegation ls --long` or `delegation ls --json` to inspect or
+revoke a delegation. Revocation fences ownership sustained
 by that exact grant and can finish after its VM stops. Revoking an unrelated grant does not fence an independent
 operator assignment. A current release grant for the owning VM can explicitly release its persistent assignment.
 A revoked ID cannot be reactivated.
@@ -105,6 +105,10 @@ not. Remaining finite time is measured at the host; response delivery does not r
 can claim an unowned address but cannot evict a healthy owner. Renewal retains the generation and requires the
 exact finite owner, incarnation and grant. It cannot convert or extend persistent ownership. Ownership changes
 advance the generation. A paused guest cannot renew.
+
+An unassociated inspection can report `expired_self: true` when an expired finite lease belongs to the calling
+VM's current incarnation. A controller can request renewal for that generation. The host still checks the renewal
+delegation and current ownership. Use a matching host and guest agent for this result.
 
 Inspect before each decision. Renew only while the local service is healthy, and stop renewal when it is not.
 A generation conflict requires another inspection. A timeout or `outcome_unknown` means the effect may have

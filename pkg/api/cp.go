@@ -38,10 +38,17 @@ func (op *Operation) CPCopy(
 		return nil, err
 	}
 	// -- Audit log.
+	sources, dest := strings.Join(input.Sources, ", "), input.Dest
+	if input.ExactSource != nil {
+		sources = fmt.Sprintf("%s:%s", input.ExactSource.VMID, input.ExactSource.Path)
+	}
+	if input.ExactDest != nil {
+		dest = fmt.Sprintf("%s:%s", input.ExactDest.VMID, input.ExactDest.Path)
+	}
 	op.AuditLog.LogOperation("cp.copy", map[string]any{
 		"direction": resolved.Direction,
-		"sources":   strings.Join(input.Sources, ", "),
-		"dest":      input.Dest,
+		"sources":   sources,
+		"dest":      dest,
 		"force":     input.Force,
 	}, "")
 	// Read vsock probe timeout from config.
@@ -183,20 +190,24 @@ func (op *Operation) newVsockClient(
 			slog.Warn("failed to set upgrade lock", "vm", vmName, "error", err)
 		}
 	}
-	client.OnUpgradeCompleted = func(ctx context.Context, newVersion string) {
-		slog.Info("agent upgrade complete", "vm", vmName, "version", newVersion)
-		if err := op.Repos.Vsock.ClearUpgradeLock(ctx, cfg.VmID); err != nil {
+	clearUpgradeLock := func(ctx context.Context) {
+		// The caller may have canceled during the upgrade or reconnect.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := op.Repos.Vsock.ClearUpgradeLock(cleanup, cfg.VmID); err != nil {
 			slog.Warn("failed to clear upgrade lock", "vm", vmName, "error", err)
 		}
+	}
+	client.OnUpgradeCompleted = func(ctx context.Context, newVersion string) {
+		slog.Info("agent upgrade complete", "vm", vmName, "version", newVersion)
+		clearUpgradeLock(ctx)
 		if err := op.Repos.Vsock.UpdateAgentVersion(ctx, cfg.VmID, newVersion); err != nil {
 			slog.Warn("failed to persist agent version", "vm", vmName, "error", err)
 		}
 	}
 	client.OnUpgradeFailed = func(ctx context.Context, err error) {
 		slog.Warn("agent upgrade failed — clearing stale lock", "vm", vmName, "error", err)
-		if clearErr := op.Repos.Vsock.ClearUpgradeLock(ctx, cfg.VmID); clearErr != nil {
-			slog.Warn("failed to clear upgrade lock after failed upgrade", "vm", vmName, "error", clearErr)
-		}
+		clearUpgradeLock(ctx)
 	}
 	client.OnVersionKnown = func(ctx context.Context, version string) {
 		if version != cfg.AgentVersion {

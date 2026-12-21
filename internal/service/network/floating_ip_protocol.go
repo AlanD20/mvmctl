@@ -7,10 +7,11 @@ import (
 )
 
 const (
-	FloatingIPCreateAction = "floating-ip-create"
-	FloatingIPRemoveAction = "floating-ip-remove"
-	FloatingIPListAction   = "floating-ip-list"
-	FloatingIPGetAction    = "floating-ip-get"
+	FloatingIPCreateAction            = "floating-ip-create"
+	FloatingIPRemoveAction            = "floating-ip-remove"
+	FloatingIPListAction              = "floating-ip-list"
+	FloatingIPGetAction               = "floating-ip-get"
+	FloatingIPPolicyDestinationAction = "floating-ip-policy-destination"
 )
 
 // FloatingIPCreateRequest describes a network reservation, never a host interface or filesystem path.
@@ -23,10 +24,10 @@ type FloatingIPCreateRequest struct {
 
 // Validate admits complete immutable identities and optional canonical IPv4 intent.
 func (request FloatingIPCreateRequest) Validate() error {
-	if !vmIDPattern.MatchString(request.ID) || !networkIDPattern.MatchString(request.NetworkID) {
+	if !validators.IsFloatingIPID(request.ID) || !networkIDPattern.MatchString(request.NetworkID) {
 		return networkAuthorityValidationError("floating-IP creation requires complete resource and network identities")
 	}
-	if err := validators.EntityName(request.Name, "floating IP", 63); err != nil {
+	if err := validators.FloatingIPName(request.Name); err != nil {
 		return err
 	}
 	if request.IPv4 != "" {
@@ -47,7 +48,7 @@ type FloatingIPRemoveRequest struct {
 
 // Validate refuses incomplete identities or an unobserved generation.
 func (request FloatingIPRemoveRequest) Validate() error {
-	if !vmIDPattern.MatchString(request.ID) || !networkIDPattern.MatchString(request.NetworkID) ||
+	if !validators.IsFloatingIPID(request.ID) || !networkIDPattern.MatchString(request.NetworkID) ||
 		request.ExpectedGeneration == 0 {
 		return networkAuthorityValidationError(
 			"floating-IP removal requires complete identities and the observed generation",

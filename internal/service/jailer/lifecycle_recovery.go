@@ -21,6 +21,7 @@ func (authority *instanceAuthority) beginLifecycleCleanup(
 	ctx context.Context,
 	caller instanceCaller,
 	vmID string,
+	launch *VMLaunchResult,
 ) (_ *cleanupLease, returnErr error) {
 	if ctx == nil {
 		return nil, instanceStateError(vmID, "lifecycle cleanup context is required")
@@ -36,6 +37,11 @@ func (authority *instanceAuthority) beginLifecycleCleanup(
 			locked.Release(context.WithoutCancel(ctx)),
 		)
 	}()
+	if launch != nil {
+		if err := requireLaunchReceipt(locked.record, *launch); err != nil {
+			return nil, err
+		}
+	}
 	return authority.beginLockedLifecycleCleanup(ctx, caller, locked)
 }
 

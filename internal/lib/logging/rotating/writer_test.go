@@ -326,7 +326,7 @@ func TestRotatingFileWriterRefreshesExternallyReplacedCurrentPath(t *testing.T) 
 
 func TestRotatingFileWriterFailedRotationPreservesHistoryAndAllowsFreshRetry(t *testing.T) {
 	// Rationale: a partial backup shift can overwrite the oldest retained record and make every retry compound the
-	// damage. Each rename and reopen boundary must restore the exact pre-rotation namespace before returning an error.
+	// damage. Reversible failures must restore the original namespace and post-commit failures keep shifted backups.
 	tests := []struct {
 		name       string
 		failRename int
@@ -393,7 +393,14 @@ func TestRotatingFileWriterFailedRotationPreservesHistoryAndAllowsFreshRetry(t *
 			require.Error(t, err)
 			assert.ErrorIs(t, err, injected)
 			require.NoError(t, writer.Close())
-			assertRotationHistory(t, path, originalRotationHistory())
+			want := originalRotationHistory()
+			if test.failReopen {
+				// Current creation follows the committed history shift. Reopen will create the missing empty inode.
+				want = map[string]string{
+					"current": "<absent>", ".1": "current\n", ".2": "backup-one\n", ".3": "backup-two\n",
+				}
+			}
+			assertRotationHistory(t, path, want)
 
 			retry, err := NewRotatingFileWriter(t.Context(), path)
 			require.NoError(t, err)
@@ -411,8 +418,7 @@ func TestRotatingFileWriterFailedRotationPreservesHistoryAndAllowsFreshRetry(t *
 	}
 }
 
-func TestRotatingFileWriterRollbackFailureLeavesDiscoverableFailClosedState(t *testing.T) {
-	// Rationale: if rollback itself fails, its retained stage must prevent a new writer from compounding history loss.
+func TestRotatingFileWriterReopenCompletesInterruptedRollback(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "audit.log")
@@ -442,15 +448,16 @@ func TestRotatingFileWriterRollbackFailureLeavesDiscoverableFailClosedState(t *t
 	require.NoError(t, writer.Close())
 	assertFileContent(t, rotationStagePath(path, 3), []byte("backup-three\n"))
 
-	reopened, reopenErr := NewRotatingFileWriter(t.Context(), path)
-	assert.Nil(t, reopened)
-	require.Error(t, reopenErr)
-	assert.Contains(t, reopenErr.Error(), "unfinished rotation state")
+	reopened := newTestWriter(t, path)
+	assertRotationHistory(t, path, originalRotationHistory())
+	_, err = reopened.WriteContext(t.Context(), []byte("recovered\n"))
+	require.NoError(t, err)
+	assertFileContent(t, path, []byte("current\nrecovered\n"))
 }
 
 func TestRotatingFileWriterEffectfulUnlinkErrorCommitsPrunedRotation(t *testing.T) {
 	// Rationale: unlink can report an injected error after removing the oldest stage. A verified-absent inode means
-	// the rotation committed and a retry must write the empty current file instead of rotating it again.
+	// the rotation committed and a retry must open a new current file instead of rotating it again.
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "audit.log")
@@ -474,7 +481,7 @@ func TestRotatingFileWriterEffectfulUnlinkErrorCommitsPrunedRotation(t *testing.
 	require.Error(t, err)
 	assert.ErrorIs(t, err, injected)
 	assertRotationHistory(t, path, map[string]string{
-		"current": "",
+		"current": "<absent>",
 		".1":      "current\n",
 		".2":      "backup-one\n",
 		".3":      "backup-two\n",
@@ -495,9 +502,8 @@ func TestRotatingFileWriterEffectfulUnlinkErrorCommitsPrunedRotation(t *testing.
 	})
 }
 
-func TestRotatingFileWriterPostUnlinkInspectionFailureLeavesFailClosedEvidence(t *testing.T) {
-	// Rationale: if the oldest inode cannot be observed after unlink, persistent transaction evidence must keep a fresh
-	// writer from interpreting an indeterminate namespace as a safe new rotation starting point.
+func TestRotatingFileWriterPostUnlinkInspectionFailureRecoversCommittedHistory(t *testing.T) {
+	// Rationale: a transient verification failure must leave enough evidence to verify a completed prune.
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "audit.log")
@@ -529,22 +535,17 @@ func TestRotatingFileWriterPostUnlinkInspectionFailureLeavesFailClosedEvidence(t
 	assert.Zero(t, n)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, inspectionFailure)
-	assertRotationHistory(t, path, map[string]string{
-		"current": "current\n",
-		".1":      "backup-one\n",
-		".2":      "backup-two\n",
-		".3":      "<absent>",
-	})
-	assertFileContent(t, path+".rotate-prune", []byte{})
 	require.NoError(t, writer.Close())
 
-	reopened, reopenErr := NewRotatingFileWriter(t.Context(), path)
-	if reopened != nil {
-		t.Cleanup(func() { require.NoError(t, reopened.Close()) })
-	}
-	assert.Nil(t, reopened)
-	require.Error(t, reopenErr)
-	assert.Contains(t, reopenErr.Error(), "unfinished rotation state")
+	reopened := newTestWriter(t, path)
+	_, err = reopened.WriteContext(t.Context(), []byte("recovered\n"))
+	require.NoError(t, err)
+	assertRotationHistory(t, path, map[string]string{
+		"current": "recovered\n",
+		".1":      "current\n",
+		".2":      "backup-one\n",
+		".3":      "backup-two\n",
+	})
 }
 
 func TestRotatingFileWriterDetectsReplacementBeforeBoundRename(t *testing.T) {
@@ -809,14 +810,17 @@ func TestRotatingFileWriterPropagatesFilesystemFailures(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "audit.log")
 		writer := newTestWriter(t, path)
 		realFstat := writer.deps.fstat
-		fstatCalls := 0
 		candidateFD := -1
-		writer.deps.fstat = func(ctx context.Context, fd int, stat *unix.Stat_t) error {
-			fstatCalls++
-			if fstatCalls == 1 {
+		realOpen := writer.deps.open
+		writer.deps.open = func(ctx context.Context, openedPath string, flags int, mode uint32) (int, error) {
+			fd, err := realOpen(ctx, openedPath, flags, mode)
+			if err == nil && openedPath == path {
 				candidateFD = fd
 			}
-			if fstatCalls == 2 {
+			return fd, err
+		}
+		writer.deps.fstat = func(ctx context.Context, fd int, stat *unix.Stat_t) error {
+			if candidateFD >= 0 && fd == writer.fileFD {
 				return injected
 			}
 			return realFstat(ctx, fd, stat)
@@ -946,9 +950,10 @@ func TestRotatingFileWriterPropagatesFilesystemFailures(t *testing.T) {
 		writer, err := NewRotatingFileWriter(t.Context(), path)
 		require.NoError(t, err)
 		writeCalls := 0
-		writer.deps.write = func(context.Context, int, []byte) (int, error) {
+		writePrefix := writer.deps.write
+		writer.deps.write = func(ctx context.Context, fd int, p []byte) (int, error) {
 			writeCalls++
-			return 2, nil
+			return writePrefix(ctx, fd, p[:2])
 		}
 
 		n, err := writer.WriteContext(t.Context(), []byte("record\n"))
@@ -962,6 +967,7 @@ func TestRotatingFileWriterPropagatesFilesystemFailures(t *testing.T) {
 		assert.ErrorIs(t, retryErr, io.ErrShortWrite)
 		assert.Equal(t, 1, writeCalls)
 		assert.ErrorIs(t, writer.Close(), io.ErrShortWrite)
+		assertFileContent(t, path, []byte{})
 	})
 
 }
@@ -1020,8 +1026,11 @@ func TestRotatingFileWriterUnlockFailurePoisonsAndDetachesExactDescriptors(t *te
 	if diff := cmp.Diff([]int{originalFileFD, originalLockFD}, closedFDs); diff != "" {
 		t.Errorf("close retried detached descriptor (-want +got):\n%s", diff)
 	}
-	_, statErr := os.Stat(path + ".lock")
-	assert.NoError(t, statErr)
+	reopened := newTestWriter(t, path)
+	_, err = reopened.WriteContext(t.Context(), []byte("after-reopen\n"))
+	require.NoError(t, err)
+	assertFileContent(t, path, []byte("record\nafter-reopen\n"))
+
 }
 
 func TestRotatingFileWriterUnlockRetriesEINTR(t *testing.T) {

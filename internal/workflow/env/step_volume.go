@@ -48,7 +48,7 @@ func (s *VolumeStep) Apply(ctx context.Context, state *workflow.SharedState, sav
 		if output == nil || output.VolumeID == "" {
 			return resourceIdentityMismatch(s.Name())
 		}
-		item, err := s.op.VolumeGet(ctx, inputs.VolumeInput{Identifiers: []string{output.VolumeID}})
+		item, err := s.op.VolumeGet(ctx, inputs.VolumeInput{ExactID: inputs.ExactResourceID(output.VolumeID)})
 		if err != nil {
 			return err
 		}
@@ -61,11 +61,15 @@ func (s *VolumeStep) Apply(ctx context.Context, state *workflow.SharedState, sav
 	var item *model.VolumeItem
 	var err error
 	if s.input.Existing != "" {
-		selector, refErr := resourceStepReference(state, s.input.Existing, "volume")
+		id, refErr := exactReference(state, s.input.Existing, "volume")
 		if refErr != nil {
 			return refErr
 		}
-		item, err = s.op.VolumeGet(ctx, inputs.VolumeInput{Identifiers: []string{selector}})
+		selection := inputs.VolumeInput{ExactID: id}
+		if id == "" {
+			selection.Identifiers = []string{s.input.Existing}
+		}
+		item, err = s.op.VolumeGet(ctx, selection)
 	} else {
 		item, err = s.op.VolumeCreate(ctx, inputs.VolumeCreateInput{Name: s.input.Name, Size: s.input.Size,
 			ReadOnly: s.input.ReadOnly, Shareable: s.input.Shareable, Writeback: s.input.Writeback})
@@ -95,7 +99,7 @@ func (s *VolumeStep) Destroy(ctx context.Context, saved model.ResourceState,
 	if output == nil || output.VolumeID == "" {
 		return resourceIdentityMismatch(s.Name())
 	}
-	item, err := s.op.VolumeGet(ctx, inputs.VolumeInput{Identifiers: []string{output.VolumeID}})
+	item, err := s.op.VolumeGet(ctx, inputs.VolumeInput{ExactID: inputs.ExactResourceID(output.VolumeID)})
 	if errs.IsNotFound(err) {
 		return s.persist(ctx, write)
 	}
@@ -103,7 +107,7 @@ func (s *VolumeStep) Destroy(ctx context.Context, saved model.ResourceState,
 		return err
 	}
 	if item == nil {
-		return s.persist(ctx, write)
+		return errs.New(errs.CodeInternal, "exact volume lookup returned no result")
 	}
 	if item.ID != output.VolumeID || item.CreatedAt != output.CreatedAt {
 		return resourceIdentityMismatch(s.Name())
@@ -113,8 +117,10 @@ func (s *VolumeStep) Destroy(ctx context.Context, saved model.ResourceState,
 		return nil
 	}
 	// CRITICAL: Never force detach a remaining consumer; protected backing removal remains API-owned.
-	result := s.op.VolumeRemove(ctx, inputs.VolumeInput{Identifiers: []string{output.VolumeID}}, false)
-	if result == nil {
+	result := s.op.VolumeRemove(ctx, inputs.VolumeInput{
+		ExactID: inputs.ExactResourceID(output.VolumeID), ExpectedCreatedAt: &output.CreatedAt,
+	}, false)
+	if result == nil || len(result.Items) != 1 {
 		return errs.New(errs.CodeInternal, "volume removal returned no result")
 	}
 	for _, failure := range result.Errors() {

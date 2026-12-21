@@ -87,6 +87,10 @@ provisioning: logical sizes and sparse files do not establish available storage.
 selects `official:7.0.11`; changing a default does not bind a separately imported producer artifact. Use the
 explicit imported-kernel binding below when that artifact is required.
 
+Set `MVM_QA_BUILDER_MEMORY_MIB` to change the reusable-base builder's guest RAM on a smaller QA host.
+The default is 3072 MiB. This setting leaves the T1 and T2 test and smoke allocations at their usual sizes.
+Use `--image` to build the image without running the provisioning smoke tests.
+
 Tier 3 exists for cases that cannot be qualified reliably under nesting. Those tests run directly on the outer
 host and require a dedicated clean qualification host or disposable outer VM and explicit authorization.
 
@@ -706,6 +710,9 @@ python3 scripts/run-system-tests.py env \
   --qualification-namespace /absolute/path/to/private-qualification-namespace.json \
   --record-evidence /absolute/path/to/empty-execution-task
 ```
+
+Standard Tier 2 provisioning installs the worker-stall observer inside the disposable runner and removes it
+before runner teardown. The named-runner workflow below uses separately admitted authority.
 
 The supported domains are `floating_ip`, `env` and `floating_ip_worker_fault`. The worker-fault domain uses either
 the fixed root-owned observer fixture, installed explicitly by the qualification administrator, or the explicit

@@ -9,8 +9,10 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"mvmctl/internal/lib/model"
+	"mvmctl/pkg/errs"
 )
 
 func TestFloatingIPDelegationAdministrationPersistsImmutableGrantAndExactRetry(t *testing.T) {
@@ -74,6 +76,110 @@ func TestFloatingIPDelegationAdministrationPersistsImmutableGrantAndExactRetry(t
 	old, _, _, _, err := store.read(t.Context(), created.ID)
 	require.NoError(t, err)
 	assert.Equal(t, floatingIPDelegationRevoked, old.State, "regrant cannot revive a retired identity")
+}
+
+func TestFloatingIPDelegationInteractiveRetryReusesOnlyCurrentExactGrant(t *testing.T) {
+	ctx := t.Context()
+	fixture, resources := floatingIPStoreFixture(t)
+	resource, principal, grant := delegationFixture(t)
+	require.NoError(t, resources.persist(ctx, resource, nil))
+	request := FloatingIPDelegationGrantRequest{
+		ID: grant.ID, NetworkID: resource.NetworkID, ResourceID: resource.ID, VMID: principal.vmID,
+		Method: "associate", LeaseDuration: 5 * time.Second, ReuseMatching: true,
+	}
+	// The initial reply is lost. A fresh interactive invocation supplies another candidate ID.
+	_, err := publishFloatingIPDelegation(ctx, fixture.uid, principal, request)
+	require.NoError(t, err)
+	request.ID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	t.Run("durability unconfirmed", func(t *testing.T) {
+		sync := fixture.uid.deps.fsync
+		t.Cleanup(func() { fixture.uid.deps.fsync = sync })
+		fixture.uid.deps.fsync = func(ctx context.Context, fd int) error {
+			if fd == fixture.uid.stateFD {
+				return unix.EIO
+			}
+			return sync(ctx, fd)
+		}
+		_, err := publishFloatingIPDelegation(t.Context(), fixture.uid, principal, request)
+		assert.ErrorIs(t, err, unix.EIO)
+	})
+	receipt, err := publishFloatingIPDelegation(ctx, fixture.uid, principal, request)
+	require.NoError(t, err)
+	want := FloatingIPDelegationResult{
+		ID: grant.ID, NetworkID: resource.NetworkID, ResourceID: resource.ID, VMID: principal.vmID,
+		Method: "associate", LeaseDuration: 5 * time.Second, BootID: principal.bootID,
+		LaunchGeneration: principal.launchGeneration, ExecutionUID: principal.executionUID,
+		Revision: 1, State: "active",
+	}
+	if diff := cmp.Diff(want, receipt); diff != "" {
+		t.Errorf("retried grant receipt (-want +got):\n%s", diff)
+	}
+
+	t.Run("different lease", func(t *testing.T) {
+		changed := request
+		changed.LeaseDuration = 6 * time.Second
+		_, err := publishFloatingIPDelegation(t.Context(), fixture.uid, principal, changed)
+		assert.Error(t, err)
+	})
+	t.Run("different launch", func(t *testing.T) {
+		changed := principal
+		changed.launchGeneration++
+		_, err := publishFloatingIPDelegation(t.Context(), fixture.uid, changed, request)
+		assert.Error(t, err)
+	})
+	t.Run("workflow creation ID", func(t *testing.T) {
+		exact := request
+		exact.ReuseMatching = false
+		_, err := publishFloatingIPDelegation(t.Context(), fixture.uid, principal, exact)
+		assert.Error(t, err)
+	})
+
+	grants, err := openFloatingIPDelegationStore(ctx, fixture.uid, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, grants.release(context.Background())) })
+	records, err := grants.list(ctx)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	if diff := cmp.Diff(want, floatingIPDelegationProjection(records[0])); diff != "" {
+		t.Errorf("stored grant receipt (-want +got):\n%s", diff)
+	}
+}
+
+func TestFloatingIPDelegationGrantResultRetainsCommittedReceiptOnWorkerFailure(t *testing.T) {
+	resource, principal, seed := delegationFixture(t)
+	request := FloatingIPDelegationGrantRequest{
+		ID: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", NetworkID: resource.NetworkID,
+		ResourceID: resource.ID, VMID: principal.vmID, Method: "associate",
+		LeaseDuration: 5 * time.Second, ReuseMatching: true,
+	}
+	want := FloatingIPDelegationResult{
+		ID: seed.ID, NetworkID: resource.NetworkID, ResourceID: resource.ID, VMID: principal.vmID,
+		Method: "associate", LeaseDuration: 5 * time.Second, BootID: principal.bootID,
+		LaunchGeneration: principal.launchGeneration, ExecutionUID: principal.executionUID,
+		Revision: 1, State: "active",
+	}
+	outcome := FloatingIPDelegationGrantOutcome{
+		FloatingIPDelegationResult: want, WorkerReconciliationFailed: true,
+	}
+	got, err := floatingIPDelegationGrantResult(request, outcome)
+	domain := errs.AsDomainError(err)
+	require.NotNil(t, domain)
+	assert.Equal(t, errs.CodeNetworkError, domain.Code)
+	assert.Equal(t, true, domain.Details["root_committed"])
+	assert.Equal(t, true, domain.Details["worker_reconciliation_failed"])
+	assert.Equal(t, seed.ID, domain.Details["id"])
+	assert.Equal(t, uint64(1), domain.Details["revision"])
+	assert.Equal(t, resource.NetworkID, domain.Details["network_id"])
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("committed grant receipt (-want +got):\n%s", diff)
+	}
+
+	request.ReuseMatching = false
+	got, err = floatingIPDelegationGrantResult(request, outcome)
+	domain = errs.AsDomainError(err)
+	require.NotNil(t, domain)
+	assert.ErrorContains(t, domain.Err, "delegation grant acknowledgement differs")
+	assert.Empty(t, got)
 }
 
 func TestFloatingIPDelegationAdministrationPagesAndRefusesReboundReplies(t *testing.T) {

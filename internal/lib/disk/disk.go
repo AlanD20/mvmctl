@@ -3,6 +3,7 @@ package disk
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"regexp"
 	"sort"
 	"strconv"
@@ -96,40 +97,61 @@ func ParseDiskSizeToBytes(s string) (int64, error) {
 
 // ParseDiskSize parses a disk size string into bytes.
 func ParseDiskSize(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	upper := strings.ToUpper(s)
-	match := sizePattern.FindStringSubmatch(upper)
-	if match == nil {
-		return 0, errs.New(errs.CodeValidationFailed, fmt.Sprintf(
-			"Invalid disk size format: '%s'. Expected format: <number><unit> where unit is B, K, KB, M, MB, G, GB, T, TB",
-			upper,
-		))
+	numberStr, multiplier, err := parseDiskSizeParts(s)
+	if err != nil {
+		return 0, err
 	}
-
-	numberStr, unit := match[1], match[2]
-	if unit == "" {
-		unit = "B" // Default to bytes if no unit
-	}
-
 	number, err := strconv.ParseFloat(numberStr, 64)
 	if err != nil {
 		return 0, errs.New(errs.CodeValidationFailed, fmt.Sprintf("Invalid number in disk size: '%s'", numberStr))
 	}
+	bytesCount := int64(number * float64(multiplier))
+	if bytesCount < 0 {
+		return 0, errs.New(errs.CodeValidationFailed, fmt.Sprintf(
+			"Disk size cannot be negative: %s", strings.ToUpper(strings.TrimSpace(s)),
+		))
+	}
+	return bytesCount, nil
+}
 
+// ParseExactDiskSize parses a disk size that denotes a whole, representable byte count.
+func ParseExactDiskSize(s string) (int64, error) {
+	numberStr, multiplier, err := parseDiskSizeParts(s)
+	if err != nil {
+		return 0, err
+	}
+	number, ok := new(big.Rat).SetString(numberStr)
+	if !ok {
+		return 0, errs.New(errs.CodeValidationFailed, fmt.Sprintf("Invalid number in disk size: '%s'", numberStr))
+	}
+	number.Mul(number, big.NewRat(multiplier, 1))
+	if !number.IsInt() || !number.Num().IsInt64() {
+		return 0, errs.New(errs.CodeValidationFailed, "disk size must be a whole, representable number of bytes")
+	}
+	return number.Num().Int64(), nil
+}
+
+func parseDiskSizeParts(s string) (string, int64, error) {
+	upper := strings.ToUpper(strings.TrimSpace(s))
+	match := sizePattern.FindStringSubmatch(upper)
+	if match == nil {
+		return "", 0, errs.New(errs.CodeValidationFailed, fmt.Sprintf(
+			"Invalid disk size format: '%s'. Expected format: <number><unit> where unit is B, K, KB, M, MB, G, GB, T, TB",
+			upper,
+		))
+	}
+	number, unit := match[1], match[2]
+	if unit == "" {
+		unit = "B"
+	}
 	multiplier, ok := sizeMultipliers[unit]
 	if !ok {
-		return 0, errs.New(
+		return "", 0, errs.New(
 			errs.CodeValidationFailed,
 			fmt.Sprintf("Unknown size unit: '%s'. Valid: B, K, KB, M, MB, G, GB, T, TB", unit),
 		)
 	}
-
-	bytesCount := int64(number * float64(multiplier))
-	if bytesCount < 0 {
-		return 0, errs.New(errs.CodeValidationFailed, fmt.Sprintf("Disk size cannot be negative: %s", upper))
-	}
-
-	return bytesCount, nil
+	return number, multiplier, nil
 }
 
 func FormatSectorsHumanReadable(sizeSectors int64, sectorSize int64) string {

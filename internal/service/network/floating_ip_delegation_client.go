@@ -4,32 +4,52 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 
 	"mvmctl/internal/lib/privilegedwire"
 	"mvmctl/internal/lib/system"
+	"mvmctl/pkg/errs"
 )
 
-// GrantFloatingIPDelegation requests stored permission; it does not claim a ready worker or installed address.
+// GrantFloatingIPDelegation returns stored permission even if worker reconciliation fails.
 func (client *FloatingIPClient) GrantFloatingIPDelegation(
 	ctx context.Context, request FloatingIPDelegationGrantRequest,
 ) (FloatingIPDelegationResult, error) {
 	if err := request.Validate(); err != nil {
 		return FloatingIPDelegationResult{}, err
 	}
-	result, err := exchangeFloatingIPDelegation[FloatingIPDelegationGrantRequest, FloatingIPDelegationResult](
+	outcome, err := exchangeFloatingIPDelegation[FloatingIPDelegationGrantRequest, FloatingIPDelegationGrantOutcome](
 		ctx, client, FloatingIPDelegationGrantAction, request)
 	if err != nil {
-		return result, err
+		return FloatingIPDelegationResult{}, err
 	}
+	return floatingIPDelegationGrantResult(request, outcome)
+}
+
+func floatingIPDelegationGrantResult(
+	request FloatingIPDelegationGrantRequest, outcome FloatingIPDelegationGrantOutcome,
+) (FloatingIPDelegationResult, error) {
+	result := outcome.FloatingIPDelegationResult
 	if err := validateFloatingIPDelegationResult(result, request.NetworkID); err != nil {
 		return FloatingIPDelegationResult{}, floatingIPResponseError(true, true, err)
 	}
-	if result.ID != request.ID || result.ResourceID != request.ResourceID || result.VMID != request.VMID ||
-		result.Method != request.Method ||
+	if (!request.ReuseMatching && result.ID != request.ID) ||
+		result.ResourceID != request.ResourceID || result.VMID != request.VMID || result.Method != request.Method ||
 		result.LeaseDuration != request.LeaseDuration || result.State != "active" ||
 		(request.Expected != nil && !request.Expected.Matches(result.BootID, result.LaunchGeneration, result.ExecutionUID)) {
 		return FloatingIPDelegationResult{}, floatingIPResponseError(true, true,
 			networkAuthorityValidationError("delegation grant acknowledgement differs"))
+	}
+	if outcome.WorkerReconciliationFailed {
+		message := fmt.Sprintf(
+			"Floating IP grant %s revision %d committed. Guest Control worker reconciliation failed. "+
+				"Retry the same grant to reconcile the worker.",
+			result.ID, result.Revision)
+		return result, errs.New(errs.CodeNetworkError, message, errs.WithEntity(result.ID), errs.WithDetails(
+			map[string]any{
+				"root_committed": true, "worker_reconciliation_failed": true,
+				"id": result.ID, "revision": result.Revision, "network_id": result.NetworkID,
+			}))
 	}
 	return result, nil
 }
@@ -119,7 +139,7 @@ func validateFloatingIPDelegationPage(page FloatingIPDelegationPage, request Flo
 func exchangeFloatingIPDelegation[
 	Request FloatingIPDelegationRemoveOwnedRequest | FloatingIPDelegationGrantRequest |
 		FloatingIPDelegationListRequest | FloatingIPDelegationGetRequest | FloatingIPDelegationRevokeRequest,
-	Result FloatingIPDelegationResult | FloatingIPDelegationPage,
+	Result FloatingIPDelegationResult | FloatingIPDelegationGrantOutcome | FloatingIPDelegationPage,
 ](ctx context.Context, client *FloatingIPClient, action string, request Request) (Result, error) {
 	var zero Result
 	if ctx == nil || client == nil {

@@ -22,32 +22,72 @@ func RuntimePath(ownerUID int, vmID, leaf string) string {
 
 // Spawn executes only the typed root lifecycle. The normal process never inherits
 // root descriptors, installs mounts, or treats a PID projection as signaling authority.
-func (s *FirecrackerSpawner) Spawn(ctx context.Context) (returnErr error) {
-	request, err := s.lifecycleRequest()
+func (s *FirecrackerSpawner) Spawn(
+	ctx context.Context, volumes []*model.VolumeItem,
+) (jailersvc.VMLaunchResult, error) {
+	return s.spawn(ctx, volumes)
+}
+
+// LaunchMayHaveDispatched reports whether the most recent spawn could have reached root.
+func (s *FirecrackerSpawner) LaunchMayHaveDispatched() bool {
+	return s.launchDispatched
+}
+
+// Relaunch boots retained VM backing and exact configured raw volume selections.
+func (s *FirecrackerSpawner) Relaunch(
+	ctx context.Context,
+	volumes []*model.VolumeItem,
+) (jailersvc.VMLaunchResult, error) {
+	if !s.config.ColdBoot {
+		return jailersvc.VMLaunchResult{}, errs.New(
+			errs.CodeFirecrackerSpawnError,
+			"cold launch configuration is required",
+		)
+	}
+	return s.spawn(ctx, volumes)
+}
+
+func (s *FirecrackerSpawner) spawn(
+	ctx context.Context,
+	configuredVolumes []*model.VolumeItem,
+) (receipt jailersvc.VMLaunchResult, returnErr error) {
+	s.launchDispatched = false
+	request, err := s.lifecycleRequest(configuredVolumes)
 	if err != nil {
-		return err
+		return jailersvc.VMLaunchResult{}, err
 	}
 	client := jailersvc.NewVMLifecycleClient()
-	result, err := client.Launch(ctx, request)
+	receipt, err = client.Launch(ctx, request)
+	s.launchDispatched = receipt.LaunchGeneration != 0 || !jailersvc.VMLaunchUndispatched(err)
 	if err != nil {
-		return err
+		return receipt, err
 	}
-	s.PID = &result.PID
-	start := int64(result.StartTimeTicks)
+	pid := receipt.PID
+	s.PID = &pid
+	start := int64(receipt.StartTimeTicks)
 	s.ProcessStartTime = &start
 	defer func() {
 		if returnErr != nil {
-			_, abortErr := client.Abort(context.WithoutCancel(ctx), jailersvc.VMCleanupRequest{VMID: s.vmID()})
+			_, abortErr := client.Abort(context.WithoutCancel(ctx), receipt)
 			returnErr = errors.Join(returnErr, abortErr)
 		}
 	}()
-	if _, err := jailersvc.NewVMAPIBrokerClient().WaitReady(ctx, jailersvc.VMAPIRequest{VMID: s.vmID()}); err != nil {
-		return errs.WrapMsg(errs.CodeFirecrackerSpawnError, "committed Firecracker API did not become ready", err)
+	if _, err := jailersvc.NewVMAPIBrokerClient().WaitReady(ctx, receipt); err != nil {
+		return receipt, jailersvc.WithLaunchFailureReceipt(
+			errs.WrapMsg(
+				errs.CodeFirecrackerSpawnError,
+				"committed Firecracker API did not become ready",
+				err,
+			),
+			receipt,
+		)
 	}
-	return nil
+	return receipt, nil
 }
 
-func (s *FirecrackerSpawner) lifecycleRequest() (jailersvc.VMLaunchRequest, error) {
+func (s *FirecrackerSpawner) lifecycleRequest(
+	configuredVolumes []*model.VolumeItem,
+) (jailersvc.VMLaunchRequest, error) {
 	if s.config.SnapshotMode || s.config.SnapshotDir != "" {
 		return jailersvc.VMLaunchRequest{}, errs.New(
 			errs.CodeFirecrackerSpawnError,
@@ -58,14 +98,18 @@ func (s *FirecrackerSpawner) lifecycleRequest() (jailersvc.VMLaunchRequest, erro
 	if err != nil {
 		return jailersvc.VMLaunchRequest{}, err
 	}
-	rootfs, err := os.Stat(s.config.RootfsPath)
-	if err != nil {
-		return jailersvc.VMLaunchRequest{}, err
+	var rootfsBytes uint64
+	if !s.config.ColdBoot {
+		rootfs, err := os.Stat(s.config.RootfsPath)
+		if err != nil {
+			return jailersvc.VMLaunchRequest{}, err
+		}
+		if rootfs.Size() <= 0 {
+			return jailersvc.VMLaunchRequest{}, fmt.Errorf("managed rootfs is empty")
+		}
+		rootfsBytes = uint64(rootfs.Size())
 	}
-	if rootfs.Size() <= 0 {
-		return jailersvc.VMLaunchRequest{}, fmt.Errorf("managed rootfs is empty")
-	}
-	volumes, err := s.lifecycleVolumes()
+	volumes, err := s.lifecycleVolumes(configuredVolumes)
 	if err != nil {
 		return jailersvc.VMLaunchRequest{}, err
 	}
@@ -74,9 +118,8 @@ func (s *FirecrackerSpawner) lifecycleRequest() (jailersvc.VMLaunchRequest, erro
 		VMID:          s.vmID(),
 		CacheRoot:     s.config.CacheRoot,
 		KernelID:      s.config.KernelID,
-		RootfsBytes: uint64(
-			rootfs.Size(),
-		),
+		RootfsBytes:   rootfsBytes,
+		ColdBoot:      s.config.ColdBoot,
 		Release: jailersvc.ReleaseSlot{
 			Version:      s.config.BinaryVersion,
 			Architecture: s.config.ReleaseArchitecture,
@@ -112,9 +155,17 @@ func (s *FirecrackerSpawner) lifecycleRequest() (jailersvc.VMLaunchRequest, erro
 	return request, request.Validate()
 }
 
-func (s *FirecrackerSpawner) lifecycleVolumes() ([]jailersvc.VMLaunchVolume, error) {
+func (s *FirecrackerSpawner) lifecycleVolumes(
+	configuredVolumes []*model.VolumeItem,
+) ([]jailersvc.VMLaunchVolume, error) {
+	if len(configuredVolumes) != len(s.config.ExtraDrives) {
+		return nil, errs.New(
+			errs.CodeFirecrackerSpawnError,
+			"configured launch volumes differ from the drive selection",
+		)
+	}
 	volumes := make([]jailersvc.VMLaunchVolume, 0, len(s.config.ExtraDrives))
-	for _, drive := range s.config.ExtraDrives {
+	for index, drive := range s.config.ExtraDrives {
 		if len(drive.DriveID) != 64 || strings.ToLower(drive.DriveID) != drive.DriveID {
 			return nil, errs.New(errs.CodeFirecrackerSpawnError, "volume launch requires a canonical volume ID")
 		}
@@ -134,16 +185,13 @@ func (s *FirecrackerSpawner) lifecycleVolumes() ([]jailersvc.VMLaunchVolume, err
 			drive.Partuuid != nil || drive.IOEngine != "Sync" || drive.RateLimiter != nil || drive.Socket != nil {
 			return nil, errs.New(errs.CodeFirecrackerSpawnError, "volume launch requires a canonical raw data drive")
 		}
-		// Caller metadata supplies expected-size intent only. Root pins the canonical file
-		// independently and requires exact length, ownership, and resource identity at handoff.
-		info, err := os.Lstat(canonical)
-		if err != nil {
-			return nil, errs.WrapMsg(errs.CodeFirecrackerSpawnError, "inspect canonical raw launch volume", err)
+		volume := configuredVolumes[index]
+		if volume == nil || volume.ID != selection.ID || volume.Format != selection.Format ||
+			volume.SizeBytes <= 0 || volume.IsReadOnly != selection.ReadOnly || volume.CacheType != selection.CacheType {
+			return nil, errs.New(errs.CodeFirecrackerSpawnError, "configured launch volume selection is invalid")
 		}
-		if !info.Mode().IsRegular() || info.Size() <= 0 {
-			return nil, errs.New(errs.CodeFirecrackerSpawnError, "volume launch requires a nonempty regular raw file")
-		}
-		selection.ExpectedBytes = uint64(info.Size())
+		selection.ExpectedBytes = uint64(volume.SizeBytes)
+		selection.Shareable = volume.IsReadOnly && volume.IsShareable
 		if err := selection.Validate(); err != nil {
 			return nil, err
 		}

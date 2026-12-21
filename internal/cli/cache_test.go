@@ -1,14 +1,18 @@
 package cli_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/cli"
+	"mvmctl/internal/cli/common"
 	"mvmctl/internal/infra/event"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/testutil"
@@ -113,6 +117,94 @@ func TestNewCacheInitCmd(t *testing.T) {
 // --- Cache prune ---
 // Rationale: Cache prune removes stale cache resources. A broken prune command
 // can leave orphaned resources consuming disk space, or fail to free space.
+
+func TestCachePruneResourceStructuredOutcomes(t *testing.T) {
+	failure := errs.New(errs.CodeDatabaseError, "could not update the local projection",
+		errs.WithClass(errs.ClassInternal), errs.WithEntity("second-id"),
+		errs.WithDetails(map[string]any{"phase": "projection"}))
+	for _, tc := range []struct {
+		resource string
+		removed  []string
+		outcomes []results.MutationOutcome
+		status   string
+		wantData string
+	}{
+		{
+			resource: "image", status: "partial",
+			outcomes: []results.MutationOutcome{
+				{ID: "second-id", Effect: results.MutationAcknowledged, Err: failure},
+			},
+			wantData: `{"items":[{"id":"second-id","effect":"acknowledged","error":%s}]}`,
+		},
+		{
+			resource: "binary", status: "error",
+			outcomes: []results.MutationOutcome{
+				{ID: "first-id", Effect: results.MutationAbsent},
+				{ID: "second-id", Effect: results.MutationUnknown, Err: failure},
+			},
+			wantData: `{"items":[{"id":"first-id","effect":"already_absent","error":null},
+				{"id":"second-id","effect":"unknown","error":%s}]}`,
+		},
+		{
+			resource: "kernel", status: "partial", removed: []string{"first-id"},
+			outcomes: []results.MutationOutcome{
+				{ID: "first-id", Effect: results.MutationAcknowledged},
+				{ID: "second-id", Effect: results.MutationUnknown, Err: failure},
+			},
+			wantData: `{"items":[{"id":"first-id","effect":"acknowledged","error":null},
+				{"id":"second-id","effect":"unknown","error":%s}]}`,
+		},
+		{
+			resource: "network", status: "success", removed: []string{"network-name"},
+			wantData: `["network-name"]`,
+		},
+	} {
+		t.Run(tc.resource, func(t *testing.T) {
+			common.BeginOutput(true)
+			t.Cleanup(func() { common.BeginOutput(false) })
+			prune := func(context.Context, bool, bool) ([]string, error) {
+				if tc.outcomes == nil {
+					return tc.removed, nil
+				}
+				return tc.removed, &results.MutationBatchError{Outcomes: tc.outcomes, Cause: failure}
+			}
+			cmd := cli.NewCacheCmd(&testutil.MockCacheAPI{
+				CachePruneImagesFunc: prune, CachePruneBinariesFunc: prune,
+				CachePruneKernelsFunc: prune, CachePruneNetworksFunc: prune,
+			})
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetArgs([]string{"prune", tc.resource, "--force"})
+			var output bytes.Buffer
+			err := common.FinishOutput(&output, cmd.ExecuteContext(t.Context()))
+			wantData := tc.wantData
+			var wantError *common.OutputError
+			if tc.outcomes == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, failure)
+				wantError = &common.OutputError{
+					Code: errs.CodeDatabaseError, Class: errs.ClassInternal,
+					Message: "could not update the local projection", Op: failure.Op,
+					Entity: "second-id", Details: map[string]any{"phase": "projection"},
+				}
+				encoded, err := json.Marshal(wantError)
+				require.NoError(t, err)
+				wantData = fmt.Sprintf(wantData, encoded)
+			}
+			var envelope struct {
+				SchemaVersion int                 `json:"schema_version"`
+				Status        string              `json:"status"`
+				Data          json.RawMessage     `json:"data"`
+				Error         *common.OutputError `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(output.Bytes(), &envelope))
+			assert.Equal(t, 1, envelope.SchemaVersion)
+			assert.Equal(t, tc.status, envelope.Status)
+			assert.JSONEq(t, wantData, string(envelope.Data))
+			assert.Equal(t, wantError, envelope.Error)
+		})
+	}
+}
 
 func TestNewCachePruneCmd(t *testing.T) {
 	tests := []struct {

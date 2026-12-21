@@ -59,16 +59,21 @@ func (s *SSHStep) Apply(
 	stepProgress := func(e event.Progress) { e.Phase = s.Name(); onProgress(e) }
 	input := s.input
 	var err error
-	input.Identifier, err = resolveResourceReference(state, input.Identifier)
+	input.ExactVMID, err = exactReference(state, input.Identifier, "vm")
 	if err != nil {
 		return err
 	}
+	if input.ExactVMID != "" {
+		input.Identifier = ""
+	}
 	if input.Key != nil {
-		key, err := resolveResourceReference(state, *input.Key)
+		input.ExactKeyID, err = exactReference(state, *input.Key, "key")
 		if err != nil {
 			return err
 		}
-		input.Key = &key
+		if input.ExactKeyID != "" {
+			input.Key = nil
+		}
 	}
 	if err := s.op.SSHConnect(ctx, input, stepProgress); err != nil {
 		return err

@@ -14,6 +14,9 @@ func recoverFloatingIPOwnership(
 		return record, networkAuthorityValidationError("retired floating IP cannot recover ownership")
 	}
 	if record.Phase == floatingIPUnassociated {
+		if err := store.seal(ctx, record); err != nil {
+			return record, err
+		}
 		if err := tx.firewall.FenceFloatingIP(ctx, floatingIPFirewallBinding(record, floatingIPOwner{})); err != nil {
 			return record, err
 		}
@@ -38,7 +41,7 @@ func cleanupFloatingIPVM(
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.release(context.WithoutCancel(ctx))) }()
 	if store != nil {
-		records, err := store.list(ctx)
+		records, err := store.listRecoveringStages(ctx)
 		if err != nil {
 			return err
 		}
@@ -71,7 +74,7 @@ func retireFloatingIPVMDelegations(
 	if store == nil {
 		return nil
 	}
-	grants, err := store.list(ctx)
+	grants, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return err
 	}
@@ -143,7 +146,7 @@ func retireFloatingIPResourceDelegations(
 	if store == nil {
 		return nil
 	}
-	grants, err := store.list(ctx)
+	grants, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return err
 	}
@@ -168,7 +171,7 @@ func requireRetiredFloatingIPDelegations(ctx context.Context, owner *networkStor
 		return networkAuthorityCorruptError("reset delegation inventory disappeared", nil)
 	}
 	defer func() { returnErr = errors.Join(returnErr, store.release(context.WithoutCancel(ctx))) }()
-	grants, err := store.list(ctx)
+	grants, err := store.listRecoveringStages(ctx)
 	if err != nil {
 		return err
 	}

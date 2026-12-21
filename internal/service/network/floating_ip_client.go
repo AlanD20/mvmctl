@@ -98,6 +98,42 @@ func (client *FloatingIPClient) GetFloatingIP(
 	return result, nil
 }
 
+func (client *FloatingIPClient) GetFloatingIPPolicyDestination(
+	ctx context.Context, request FloatingIPPolicyDestinationRequest,
+) (FloatingIPResult, error) {
+	if err := request.Validate(); err != nil {
+		return FloatingIPResult{}, err
+	}
+	result, err := exchangeFloatingIP[FloatingIPPolicyDestinationRequest, FloatingIPResult](
+		ctx, client, FloatingIPPolicyDestinationAction, request,
+	)
+	if err != nil {
+		return FloatingIPResult{}, err
+	}
+	if err := result.validate(result.NetworkID); err != nil {
+		return FloatingIPResult{}, floatingIPResponseError(true, false, err)
+	}
+	if err := result.validatePolicyDestination(request); err != nil {
+		return FloatingIPResult{}, floatingIPResponseError(true, false, err)
+	}
+	return result, nil
+}
+
+func (result FloatingIPResult) validatePolicyDestination(request FloatingIPPolicyDestinationRequest) error {
+	if result.ID != request.ID || result.Retired {
+		return networkAuthorityValidationError(
+			"floating-IP policy destination acknowledgement differs from its request",
+		)
+	}
+	switch floatingIPPhase(result.Phase) {
+	case floatingIPUnassociated, floatingIPOwned, floatingIPFencing, floatingIPFenced,
+		floatingIPGranting, floatingIPRenewing:
+		return nil
+	default:
+		return networkAuthorityValidationError("floating-IP policy destination has an unknown phase")
+	}
+}
+
 func (result FloatingIPResult) validate(networkID string) error {
 	address, err := netip.ParseAddr(result.IPv4)
 	if result.NetworkID != networkID || !networkIDPattern.MatchString(result.NetworkID) ||
@@ -160,7 +196,9 @@ func (page FloatingIPPage) validate(request FloatingIPListRequest) error {
 }
 
 func exchangeFloatingIP[
-	Request FloatingIPCreateRequest | FloatingIPRemoveRequest | FloatingIPListRequest | FloatingIPGetRequest | FloatingIPAssociateRequest | FloatingIPTransferRequest | FloatingIPReleaseRequest,
+	Request FloatingIPCreateRequest | FloatingIPRemoveRequest | FloatingIPListRequest | FloatingIPGetRequest |
+		FloatingIPAssociateRequest | FloatingIPTransferRequest | FloatingIPReleaseRequest |
+		FloatingIPPolicyDestinationRequest,
 	Result FloatingIPResult | FloatingIPPage,
 ](ctx context.Context, client *FloatingIPClient, action string, request Request) (Result, error) {
 	var zero Result

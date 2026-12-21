@@ -87,7 +87,7 @@ floating_ip_grant:
 		_ context.Context, input inputs.FloatingIPDelegationInput,
 	) (*model.FloatingIPDelegationItem, error) {
 		grant, ok := grants[input.ID]
-		if !ok || grant.NetworkID != input.Network {
+		if !ok || grant.NetworkID != string(input.ExactNetworkID) {
 			return nil, errs.NotFound(errs.CodeNetworkNotFound, "grant absent")
 		}
 		return &grant, nil

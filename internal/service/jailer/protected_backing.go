@@ -60,6 +60,11 @@ type protectedBackingReference struct {
 	Writable     bool   `json:"writable"`
 }
 
+type protectedVolumeAccess struct {
+	ReadOnly  bool `json:"read_only"`
+	Shareable bool `json:"shareable"`
+}
+
 type protectedBackingRecord struct {
 	Version         uint32                        `json:"version"`
 	Kind            string                        `json:"kind"`
@@ -74,7 +79,9 @@ type protectedBackingRecord struct {
 	Phase           string                        `json:"phase"`
 	GrowBytes       uint64                        `json:"grow_bytes,omitempty"`
 	References      []protectedBackingReference   `json:"references"`
+	VolumeAccess    *protectedVolumeAccess        `json:"volume_access,omitempty"`
 	NextReferences  []protectedBackingReference   `json:"next_references,omitempty"`
+	SnapshotDrive   *protectedSnapshotDrive       `json:"snapshot_drive,omitempty"`
 	SnapshotSource  bool                          `json:"snapshot_source"`
 	KernelDigest    string                        `json:"kernel_digest,omitempty"`
 	Generation      uint64                        `json:"generation,omitempty"`
@@ -105,11 +112,11 @@ type protectedBackingLease struct {
 func (cache *managedCacheLease) protectVMRootfs(
 	ctx context.Context, vmID vmResourceID, expectedBytes uint64,
 ) (*protectedBackingLease, error) {
-	if !isCanonicalManagedResourceID(string(vmID), 32) || expectedBytes < managedVMRootfsMinBytes ||
-		expectedBytes > managedVMRootfsMaxBytes {
+	if expectedBytes != 0 && (expectedBytes < managedVMRootfsMinBytes || expectedBytes > managedVMRootfsMaxBytes) {
 		return nil, managedVMResourceValidationError("protected rootfs selection is invalid")
 	}
-	return protectBacking(ctx, cache, protectedBackingRootfs, string(vmID), expectedBytes, true)
+	// Cold launch selects an existing logical disk and admits its extent from the retained pin.
+	return protectBacking(ctx, cache, protectedBackingRootfs, string(vmID), expectedBytes, expectedBytes != 0)
 }
 
 func (cache *managedCacheLease) protectVMVolume(
@@ -131,8 +138,9 @@ func (cache *managedCacheLease) protectVMKernel(
 func (cache *managedCacheLease) protectVMCloudInit(
 	ctx context.Context,
 	vmID vmResourceID,
+	coldBoot bool,
 ) (*protectedBackingLease, error) {
-	return protectBacking(ctx, cache, protectedBackingCloudInit, string(vmID), 0, true)
+	return protectBacking(ctx, cache, protectedBackingCloudInit, string(vmID), 0, !coldBoot)
 }
 
 func protectedKindIDLength(kind string) int {
@@ -241,6 +249,23 @@ func (lease *protectedBackingLease) Release(ctx context.Context) error {
 func reopenProtectedBacking(
 	ctx context.Context,
 	binding protectedBackingBinding,
+) (*protectedBackingLease, error) {
+	return reopenLifecycleProtectedBacking(ctx, binding, false)
+}
+
+// reopenStoppedSnapshotBacking may admit a larger extent of the same protected
+// disk. Only a snapshot source whose lifecycle is cleaned may use this path.
+func reopenStoppedSnapshotBacking(
+	ctx context.Context,
+	binding protectedBackingBinding,
+) (*protectedBackingLease, error) {
+	return reopenLifecycleProtectedBacking(ctx, binding, true)
+}
+
+func reopenLifecycleProtectedBacking(
+	ctx context.Context,
+	binding protectedBackingBinding,
+	stoppedSnapshot bool,
 ) (_ *protectedBackingLease, returnErr error) {
 	if binding.ownerUID == 0 || binding.bytes == 0 || binding.bytes > math.MaxInt64 {
 		return nil, managedVMResourceValidationError("protected backing binding is incomplete")
@@ -273,11 +298,20 @@ func reopenProtectedBacking(
 	if protectedCacheIdentity(cache.identity) != anchor.Cache {
 		return nil, managedVMResourceValidationError("protected backing cache identity changed")
 	}
-	lease, err := protectBacking(ctx, cache, binding.kind, binding.logicalID, binding.bytes, false)
+	expectedBytes := binding.bytes
+	if stoppedSnapshot && binding.isGrowableDisk() {
+		expectedBytes = 0
+	}
+	lease, err := protectBacking(ctx, cache, binding.kind, binding.logicalID, expectedBytes, false)
 	if err != nil {
 		return nil, err
 	}
-	if err := lease.requireBinding(binding); err != nil {
+	if stoppedSnapshot {
+		err = lease.requireStoppedSnapshotBinding(ctx, binding)
+	} else {
+		err = lease.requireBinding(binding)
+	}
+	if err != nil {
 		return nil, errors.Join(
 			err,
 			lease.Release(context.WithoutCancel(ctx)),
@@ -293,6 +327,35 @@ func (lease *protectedBackingLease) requireBinding(binding protectedBackingBindi
 		return managedVMResourceValidationError(
 			"protected backing inode or generation differs from lifecycle authority",
 		)
+	}
+	return nil
+}
+
+func (binding protectedBackingBinding) isGrowableDisk() bool {
+	return binding.kind == protectedBackingRootfs || binding.kind == protectedBackingVolume
+}
+
+func (lease *protectedBackingLease) requireStoppedSnapshotBinding(
+	ctx context.Context, archived protectedBackingBinding,
+) error {
+	if err := lease.RequireStoppedCapture(ctx); err != nil {
+		return err
+	}
+	current, err := lease.Binding(ctx)
+	if err != nil {
+		return err
+	}
+	if current.ownerUID != archived.ownerUID || current.kind != archived.kind ||
+		current.logicalID != archived.logicalID || current.generation != archived.generation ||
+		protectedCacheIdentity(current.cacheIdentity) != protectedCacheIdentity(archived.cacheIdentity) ||
+		current.identity.deviceMajor != archived.identity.deviceMajor ||
+		current.identity.deviceMinor != archived.identity.deviceMinor ||
+		current.identity.inode != archived.identity.inode {
+		return managedVMResourceValidationError("stopped snapshot backing differs from archived disk identity")
+	}
+	if current.identity.size != current.bytes || current.bytes < archived.bytes ||
+		(current.bytes != archived.bytes && !archived.isGrowableDisk()) {
+		return managedVMResourceValidationError("stopped snapshot backing extent differs from admitted growth")
 	}
 	return nil
 }

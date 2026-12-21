@@ -352,3 +352,70 @@ func TestKeyRemoveAndImportOverwritePreserveChangedPublicCopy(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedPairReplacementAndFingerprintReimport(t *testing.T) {
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen is unavailable")
+	}
+	ctx := t.Context()
+	base := t.TempDir()
+	t.Setenv(infra.EnvKey("CONFIG_DIR"), base)
+	keysDir := filepath.Join(base, "keys")
+	op := newKeyRemovalOperation(t, keysDir)
+	repo := key.NewRepository(testutil.NewInMemoryDB(t))
+	op.Repos.Key = repo
+	op.Services.Key = key.NewService(repo, keysDir)
+
+	created, err := op.KeyCreate(ctx, inputs.KeyCreateInput{Name: "original", SetDefault: true})
+	require.NoError(t, err)
+	require.NotNil(t, created.PrivateKeyPath)
+	publicBytes, err := os.ReadFile(created.PublicKeyPath)
+	require.NoError(t, err)
+	duplicate := filepath.Join(t.TempDir(), "duplicate.pub")
+	require.NoError(t, os.WriteFile(duplicate, publicBytes, 0644))
+
+	reimport, err := op.KeyImport(ctx, inputs.KeyImportInput{Name: "alternate", PubKeyPath: duplicate})
+	require.NoError(t, err)
+	assert.Equal(t, created.ID, reimport.ID)
+	assert.Equal(t, created.Name, reimport.Name)
+	assert.Equal(t, created.ManagedKeyIdentity, reimport.ManagedKeyIdentity)
+	assert.NoFileExists(t, filepath.Join(keysDir, "alternate.pub"))
+
+	importedBytes := []byte("ssh-ed25519 ZGVm caller-source\n")
+	source := filepath.Join(t.TempDir(), "imported.pub")
+	require.NoError(t, os.WriteFile(source, importedBytes, 0644))
+	input := inputs.KeyImportInput{Name: created.Name, PubKeyPath: source, Overwrite: true}
+	require.NoError(t, op.Repos.VM.Upsert(ctx, &model.VMItem{
+		ID: "dependent-id", Name: "dependent", SSHKeys: []string{created.ID},
+	}))
+	_, err = op.KeyImport(ctx, input)
+	require.ErrorContains(t, err, "dependent")
+	original, err := repo.GetByName(ctx, created.Name)
+	require.NoError(t, err)
+	require.NotNil(t, original)
+	assert.Equal(t, created.ID, original.ID)
+	require.NoError(t, op.Repos.VM.Delete(ctx, "dependent-id"))
+
+	replacement, err := op.KeyImport(ctx, input)
+	require.NoError(t, err)
+	assert.NotEqual(t, created.ID, replacement.ID)
+	assert.Equal(t, created.Name, replacement.Name)
+	assert.True(t, replacement.IsDefault)
+	assert.Nil(t, replacement.PrivateKeyPath)
+	assert.NoFileExists(t, *created.PrivateKeyPath)
+	cached, err := os.ReadFile(replacement.PublicKeyPath)
+	require.NoError(t, err)
+	assert.Equal(t, importedBytes, cached)
+
+	result := op.KeyRemove(ctx, inputs.KeyInput{Identifiers: []string{replacement.Name}}, false)
+	require.False(t, result.HasErrors(), "%+v", result.Errors())
+	assert.NoFileExists(t, replacement.PublicKeyPath)
+	cacheEntries, err := os.ReadDir(keysDir)
+	require.NoError(t, err)
+	assert.Empty(t, cacheEntries)
+	for path, want := range map[string][]byte{source: importedBytes, duplicate: publicBytes} {
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+}

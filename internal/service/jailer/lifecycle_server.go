@@ -8,6 +8,7 @@ import (
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/service/firewall"
 	"mvmctl/internal/service/network"
+	"mvmctl/pkg/errs"
 )
 
 // VMLifecycleServer owns the fixed schema-3 lifecycle transaction. Caller identity
@@ -38,7 +39,7 @@ func (server *VMLifecycleServer) launch(
 	caller instanceCaller,
 	request VMLaunchRequest,
 	restore *preparedSnapshotRestore,
-) (_ VMLaunchResult, returnErr error) {
+) (result VMLaunchResult, returnErr error) {
 	spawnAttempted := false
 	defer func() {
 		if restore != nil && returnErr != nil && !spawnAttempted {
@@ -124,7 +125,10 @@ func (server *VMLifecycleServer) launch(
 			}
 			returnErr = appendInstanceOperationError(returnErr, message, cause)
 		}
-		appendCleanup("release unconsumed console source", releaseUnconsumedConsoleSource(cleanupCtx, consoleSource))
+		appendCleanup(
+			"release unconsumed console source",
+			releaseUnconsumedConsoleSource(cleanupCtx, request.VMID, consoleSource),
+		)
 		if console != nil {
 			appendCleanup("close parent console session", console.Release(cleanupCtx))
 		}
@@ -133,6 +137,12 @@ func (server *VMLifecycleServer) launch(
 		}
 		unregisteredReaped := false
 		if !committed {
+			// Capture the failed generation before its lease is consumed by cleanup.
+			if active != nil {
+				result = launchReceipt(active.state.record)
+			} else if launching != nil {
+				result = launchReceipt(launching.state.record)
+			}
 			var cleanup *cleanupLease
 			var cleanupErr error
 			if active != nil {
@@ -142,10 +152,12 @@ func (server *VMLifecycleServer) launch(
 			}
 			appendCleanup("enter failed launch cleanup", cleanupErr)
 			if cleanup != nil && cleanupErr == nil {
+				// Pending cleanup leaves the exact generation in cleaning. The short-lived root
+				// receiver drops its operation-local descriptors on exit so another call can recover it.
 				appendCleanup("clean failed launch", finishLifecycleCleanup(cleanupCtx, cleanup, false))
 			}
 			if launching == nil && active == nil && processes != nil {
-				reapErr := processes.terminateAndReap(cleanupCtx)
+				reapErr := processes.reapFailedLaunch(cleanupCtx)
 				appendCleanup("terminate unregistered launch child", reapErr)
 				unregisteredReaped = reapErr == nil
 			}
@@ -172,7 +184,9 @@ func (server *VMLifecycleServer) launch(
 		}
 	}
 	intent := launchIntent{
+		coldBoot:         request.ColdBoot,
 		coldLabels:       len(request.InitialLabels) != 0,
+		captureTopology:  true,
 		vmID:             request.VMID,
 		networkPlacement: request.NetworkPlacement,
 		hostBootID:       bootID,
@@ -197,7 +211,15 @@ func (server *VMLifecycleServer) launch(
 	if err != nil {
 		return VMLaunchResult{}, err
 	}
+	if restore != nil {
+		if err := restore.publishReference(ctx, cache, launching.state.record); err != nil {
+			return VMLaunchResult{}, err
+		}
+	}
 	if err := launching.prepareJailDestination(ctx, realJailDestinationDeps()); err != nil {
+		return VMLaunchResult{}, err
+	}
+	if err := launching.reserveJailTree(ctx); err != nil {
 		return VMLaunchResult{}, err
 	}
 	if err := launching.prepareManagedVMCgroup(ctx, request.CgroupLimits); err != nil {
@@ -263,9 +285,20 @@ func (server *VMLifecycleServer) launch(
 	}
 	resourceIntent := request.launchIntent(vmFirecrackerTapIdentity{name: topology.TAPName})
 	resourceIntent.deviceProfile = deviceProfile
-	spec, err := newVMLaunchResourceSpec(request.VMID, request.KernelID, request.RootfsBytes, resourceIntent)
-	if err != nil {
-		return VMLaunchResult{}, err
+	var spec vmLaunchResourceSpec
+	if request.ColdBoot {
+		spec = vmLaunchResourceSpec{
+			vmID: vmResourceID(request.VMID), kernelID: kernelResourceID(request.KernelID),
+			firecracker: cloneVMFirecrackerLaunchIntent(resourceIntent),
+		}
+		if err := validateVMFirecrackerLaunchIntent(spec.firecracker); err != nil {
+			return VMLaunchResult{}, err
+		}
+	} else {
+		spec, err = newVMLaunchResourceSpec(request.VMID, request.KernelID, request.RootfsBytes, resourceIntent)
+		if err != nil {
+			return VMLaunchResult{}, err
+		}
 	}
 	var resources *vmLaunchResourceLease
 	if restore != nil {
@@ -273,11 +306,19 @@ func (server *VMLifecycleServer) launch(
 		resources, err = prepareRestoredVMLaunchResources(ctx, cache, spec, launching.state.record, restore)
 	} else {
 		var backings *isolatedLaunchBackings
-		backings, err = prepareIsolatedLaunchBackings(ctx, cache, spec, launching.state.record)
+		backings, err = prepareIsolatedLaunchBackings(ctx, cache, spec, launching.state.record,
+			request.ColdBoot)
 		if err != nil {
 			return VMLaunchResult{}, err
 		}
 		defer func() { returnErr = errors.Join(returnErr, backings.Release(context.WithoutCancel(ctx))) }()
+		if request.ColdBoot {
+			binding, err := backings.rootfs.Binding(ctx)
+			if err != nil {
+				return VMLaunchResult{}, err
+			}
+			spec.expectedRootfsBytes = binding.bytes
+		}
 		resources, err = cache.pinIsolatedVMLaunchResources(ctx, spec, backings)
 	}
 	if err != nil {
@@ -313,6 +354,9 @@ func (server *VMLifecycleServer) launch(
 	if err := errors.Join(sendErr, target.Release(context.WithoutCancel(ctx))); err != nil {
 		return VMLaunchResult{}, err
 	}
+	if err := launching.commitChildJailTree(ctx, session); err != nil {
+		return VMLaunchResult{}, err
+	}
 	if err := launching.awaitCopiedLaunchExecutable(ctx); err != nil {
 		return VMLaunchResult{}, err
 	}
@@ -325,34 +369,42 @@ func (server *VMLifecycleServer) launch(
 	if err != nil {
 		return VMLaunchResult{}, err
 	}
+	result = launchReceipt(active.state.record)
+	var restoreErr error
 	if restore != nil {
-		if err := restore.loadIntoActive(ctx, active, topology); err != nil {
+		receipt, err := encodeSnapshotRestoreReceipt(ctx, restore.result(result))
+		if err != nil {
 			return VMLaunchResult{}, err
 		}
+		loadErr := restore.loadIntoActive(ctx, active, topology)
+		if !restore.completed {
+			return VMLaunchResult{}, loadErr
+		}
+		restoreErr = errors.Join(loadErr, active.recordSnapshotRestoreReceipt(context.WithoutCancel(ctx), receipt))
 	}
-	record := active.state.record
-	result := VMLaunchResult{
-		VMID:             record.vmID,
-		LaunchGeneration: record.launchGeneration,
-		PID:              record.launch.process.pid,
-		StartTimeTicks:   record.launch.process.startTimeTicks,
-	}
-	// A detach attempt never falls back to destructive rollback: close-only partial
-	// completion is recovered from the durable active identity on the next operation.
+	// Once the guest has started, a receipt write or detach failure needs
+	// reconciliation of this exact generation. It cannot undo the boot.
 	committed = true
-	if err := active.detachCommittedLaunch(ctx); err != nil {
-		return result, err
+	if restoreErr == nil && restore != nil && restore.metadata.Mode == "disks" {
+		restoreErr = removeSnapshotReference(ctx, active.state.record, true)
 	}
-	return result, nil
+	detachErr := active.detachCommittedLaunch(ctx)
+	if restoreErr != nil {
+		return result, errors.Join(restoreErr, detachErr)
+	}
+	return result, detachErr
 }
 
-// Abort uses the same owner-bound recovered cleanup transaction as Stop.
+// Abort cleans only the admitted generation, even if another launch has since become current.
 func (server *VMLifecycleServer) Abort(
 	ctx context.Context,
 	ownerUID, ownerGID uint32,
-	request VMCleanupRequest,
+	request VMLaunchResult,
 ) (VMCleanupResult, error) {
-	return server.Cleanup(ctx, ownerUID, ownerGID, request)
+	if err := request.validateVM(request.VMID); err != nil {
+		return VMCleanupResult{}, err
+	}
+	return server.cleanup(ctx, instanceCaller{uid: ownerUID, gid: ownerGID}, request.VMID, &request)
 }
 
 // Cleanup is idempotent for an existing cleaned authority record and never signals a numeric PID.
@@ -364,11 +416,13 @@ func (server *VMLifecycleServer) Cleanup(
 	if err := request.Validate(); err != nil {
 		return VMCleanupResult{}, err
 	}
-	cleanup, err := server.instances.beginLifecycleCleanup(
-		ctx,
-		instanceCaller{uid: ownerUID, gid: ownerGID},
-		request.VMID,
-	)
+	return server.cleanup(ctx, instanceCaller{uid: ownerUID, gid: ownerGID}, request.VMID, nil)
+}
+
+func (server *VMLifecycleServer) cleanup(
+	ctx context.Context, caller instanceCaller, vmID string, launch *VMLaunchResult,
+) (VMCleanupResult, error) {
+	cleanup, err := server.instances.beginLifecycleCleanup(ctx, caller, vmID, launch)
 	if err != nil {
 		return VMCleanupResult{}, err
 	}
@@ -377,7 +431,7 @@ func (server *VMLifecycleServer) Cleanup(
 			return VMCleanupResult{}, err
 		}
 	}
-	return VMCleanupResult{VMID: request.VMID, Cleaned: true}, nil
+	return VMCleanupResult{VMID: vmID, Cleaned: true}, nil
 }
 
 func finishLifecycleCleanup(ctx context.Context, cleanup *cleanupLease, recoverTopology bool) error {
@@ -411,17 +465,42 @@ func (server *VMLifecycleServer) Remove(
 		return VMCleanupResult{}, instanceStateError(request.VMID, "VM removal context is required")
 	}
 	caller := instanceCaller{uid: ownerUID, gid: ownerGID}
-	locked, err := server.instances.lockOwnedInstance(ctx, caller, request.VMID)
+	var missingErr error
+	if request.Launch != nil {
+		missingErr = missingInstanceError(request.VMID)
+	}
+	locked, err := server.instances.lockOwnedInstanceMode(ctx, caller, request.VMID, true, missingErr)
 	if err != nil {
 		return VMCleanupResult{}, err
 	}
 	defer func() {
-		returnErr = appendInstanceOperationError(
+		closeErr := locked.Release(context.WithoutCancel(ctx))
+		if domain := errs.AsDomainError(
 			returnErr,
-			"release final VM authority",
-			locked.Release(context.WithoutCancel(ctx)),
-		)
+		); domain != nil && domain.Code == errs.CodeVMPruneActive &&
+			closeErr != nil {
+			returnErr = errs.WrapMsg(errs.CodeVMCgroupCleanupFailed, "failed to release VM prune authority", closeErr)
+			return
+		}
+		returnErr = appendInstanceOperationError(returnErr, "release final VM authority", closeErr)
 	}()
+	if locked.indexLock != nil {
+		readDeps := managedVMCgroupReadDepsFrom(server.instances.cgroupDeps)
+		if err := locked.retireUnregisteredVMExecution(ctx, caller, request.VMID, readDeps); err != nil {
+			return VMCleanupResult{}, err
+		}
+		return VMCleanupResult{VMID: request.VMID, Cleaned: true}, nil
+	}
+	if request.Launch != nil {
+		if err := requireLaunchReceipt(locked.record, *request.Launch); err != nil {
+			return VMCleanupResult{}, err
+		}
+	}
+	if request.InactiveOnly {
+		if err := requireInactiveVMForRemoval(ctx, locked.record); err != nil {
+			return VMCleanupResult{}, err
+		}
+	}
 	generation := locked.record.launchGeneration
 	if err := locked.beginRetirement(ctx, caller); err != nil {
 		return VMCleanupResult{}, err
@@ -455,6 +534,32 @@ func (server *VMLifecycleServer) Remove(
 		return VMCleanupResult{}, err
 	}
 	return result, nil
+}
+
+// The caller holds the VM lock from observation through publication of retirement intent.
+func requireInactiveVMForRemoval(ctx context.Context, record instanceRecord) error {
+	if record.retirement != instanceRetirementNone || record.lifecycle == instanceLifecycleCleaned {
+		return nil
+	}
+	identity := realProcessIdentityVerifierDeps()
+	boot, err := identity.readBootID(ctx)
+	if err != nil || !hostBootIDPattern.MatchString(boot) {
+		return runtimeStatusUnavailableError(record.vmID, "cannot read host boot identity for VM prune", err)
+	}
+	if record.launch.hostBootID != boot {
+		return nil
+	}
+	if record.lifecycle == instanceLifecycleActive {
+		status, err := observeRuntimeActive(ctx, record, realProcessRecoveryDeps(), identity)
+		if err != nil {
+			return err
+		}
+		if status == runtimeStatusCrashed {
+			return nil
+		}
+	}
+	return errs.New(errs.CodeVMPruneActive, "VM runtime is active or transitioning",
+		errs.WithClass(errs.ClassConflict), errs.WithEntity(record.vmID))
 }
 
 func (locked *lockedInstance) beginRetirement(ctx context.Context, caller instanceCaller) error {
@@ -495,7 +600,20 @@ func finishVMRetirement(ctx context.Context, locked *lockedInstance, caller inst
 		)
 	}()
 	if locked.record.networkPlacement == model.VMNetworkPlacementManaged {
-		if err := network.ForgetVMEndpoint(ctx, hold, locked.record.launchGeneration); err != nil {
+		if err := network.ForgetVMEndpoint(
+			ctx, hold, locked.record.launchGeneration, locked.record.topologyCheckpoint,
+		); err != nil {
+			return err
+		}
+	} else if locked.record.topologyCheckpoint != nil {
+		observed, err := network.ObserveVMTopology(ctx, hold, locked.record.networkPlacement)
+		if err != nil {
+			return err
+		}
+		if observed != *locked.record.topologyCheckpoint {
+			return instanceStateError(locked.record.vmID, "final VM removal requires its cleaned topology checkpoint")
+		}
+		if err := network.VerifyUnusedVMTopology(ctx, hold); err != nil {
 			return err
 		}
 	}

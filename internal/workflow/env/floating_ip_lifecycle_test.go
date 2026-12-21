@@ -39,7 +39,8 @@ func TestFloatingIPWorkflowCleanupRevokesDependentsBeforeReservation(t *testing.
 				mu.Lock()
 				defer mu.Unlock()
 				require.NotNil(t, reservation)
-				assert.Equal(t, reservation.ID, input.Identifier)
+				assert.Equal(t, inputs.ExactResourceID(reservation.ID), input.ExactResourceID)
+				assert.Equal(t, inputs.ExactResourceID(reservation.NetworkID), input.ExactNetworkID)
 				copy := *reservation
 				return &copy, nil
 			}
@@ -93,7 +94,8 @@ func TestFloatingIPWorkflowCleanupRevokesDependentsBeforeReservation(t *testing.
 				defer mu.Unlock()
 				assert.False(t, grantActive, "revoke the guest grant before retiring its reservation")
 				assert.False(t, policyActive, "remove destination access before retiring its reservation")
-				assert.Equal(t, reservation.ID, input.Identifier)
+				assert.Equal(t, inputs.ExactResourceID(reservation.ID), input.ExactResourceID)
+				assert.Equal(t, inputs.ExactResourceID(reservation.NetworkID), input.ExactNetworkID)
 				retired = true
 				result := *reservation
 				result.Retired = true

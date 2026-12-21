@@ -28,7 +28,7 @@ type GuestfsBackend struct {
 	cloudInitDir string
 	dnsServer    string
 	ops          []string
-	customOps    []provcontent.Operation // queued via ApplyOps
+	agentFiles   []provcontent.FileOp
 }
 
 // NewGuestfsBackend creates a new GuestfsBackend.
@@ -102,8 +102,7 @@ func (b *GuestfsBackend) FixFstab(ctx context.Context) error {
 
 // InjectAgent builds and queues the vsock guest agent files into the rootfs.
 func (b *GuestfsBackend) InjectAgent(_ context.Context, agentBinary []byte, port int, token string) error {
-	ops := provcontent.Builder{}.BuildAgentOps(agentBinary, port, token)
-	b.customOps = append(b.customOps, ops...)
+	b.agentFiles = pc.BuildAgentOps(agentBinary, port, token)
 	return nil
 }
 
@@ -136,7 +135,7 @@ func (b *GuestfsBackend) Run(ctx context.Context) error {
 		DisableCloudInit:  false,
 		Shrink:            false,
 		Deblob:            false,
-		CustomOps:         b.customOps,
+		agentFiles:        b.agentFiles,
 		GuestControlAgent: b.guestControl,
 	}
 

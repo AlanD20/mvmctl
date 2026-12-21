@@ -54,6 +54,8 @@ func (session *launchConsoleSession) prepare(ctx context.Context, lease *launchL
 	if logFD < 0 {
 		return instanceStateError(state.record.vmID, "console log descriptor is missing")
 	}
+	ctx, cancel := context.WithTimeout(ctx, launchChildSetupBudget)
+	defer cancel()
 	if !relay.sent {
 		plan := launchConsolePlan{Schema: 1, VMID: relay.vmID, UID: relay.caller.uid, GID: relay.caller.gid}
 		packet, err := json.Marshal(plan)
@@ -108,6 +110,8 @@ func (session *launchConsoleSession) waitReady(ctx context.Context) error {
 	if state.ready {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, launchChildSetupBudget)
+	defer cancel()
 	ack := []byte{0}
 	if err := readBlockedLaunchGateFull(ctx, state.fd, ack); err != nil {
 		return processAuthorityError(state.vmID, "await console listener readiness", err)

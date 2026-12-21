@@ -47,8 +47,11 @@ func TestRun_AdministratorHelpNeverReachesBootstrapOrNormalInitialization(t *tes
 		{"host", "install-system", "--help"},
 		{"host", "install-system", "-h"},
 		{"help", "host", "install-system"},
+		{"--json", "help", "host", "init"},
 		{"help", "host", "init"},
 		{"help", "host", "reset"},
+		{"--help", "host", "init"},
+		{"host", "--help", "reset"},
 	} {
 		exit := run(t.Context(), args, entrypoints{
 			systemInstall: func(context.Context, []string) error { t.Fatal("help invoked installer"); return nil },
@@ -95,13 +98,33 @@ func TestHostAdministratorKeepsTypedOptionsAndOutput(t *testing.T) {
 	assert.Contains(t, envelope.Error.Message, "unexpected host administrator arguments")
 }
 
+func TestRun_AdministratorActionComesBeforeOperatorValue(t *testing.T) {
+	calls := 0
+	exit := run(t.Context(), []string{"host", "init", "--operator", "install-system"}, entrypoints{
+		hostAdministrator: func(_ context.Context, action, operator string, force bool) (*app.HostAdministratorResult, error) {
+			calls++
+			assert.Equal(t, "init", action)
+			assert.Equal(t, "install-system", operator)
+			assert.False(t, force)
+			return nil, nil
+		},
+		systemInstall: func(context.Context, []string) error { t.Fatal("operator value invoked installer"); return nil },
+		normal:        func() int { t.Fatal("administrator command entered ordinary initialization"); return 1 },
+	})
+	assert.Zero(t, exit)
+	assert.Equal(t, 1, calls)
+}
+
 func TestRun_MalformedAdministratorInvocationsStayBeforeOrdinaryInitialization(t *testing.T) {
 	for _, args := range [][]string{
 		{"host", "init", "--force"},
+		{"--debug", "host", "init"},
 		{"host", "reset"},
 		{"host", "init", "--operator", "--json"},
 		{"host", "init", "--operator", "alice", "--operator", "bob"},
 		{"host", "--", "init"},
+		{"host", "init", "--"},
+		{"help", "host", "--", "init"},
 		{"host", "reset", "--force", "unexpected"},
 		{"host", "init", "--help", "unexpected"},
 	} {

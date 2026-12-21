@@ -581,35 +581,39 @@ func rootfsReadOnlyMountOptions(filesystem Filesystem) string {
 }
 
 func readRootfsOSRelease(ctx context.Context, deps rootfsImageInspectDeps, rootFD int) (string, error) {
+	var rejectedLeaf error
 	for _, leaf := range rootfsInspectOSReleaseLeaves {
-		content, unavailable, err := readRootfsInspectRegularLeaf(ctx, deps, rootFD, leaf)
-		if err != nil {
-			return "", err
-		}
-		if unavailable {
+		fd, openErr := deps.openAt2(ctx, rootFD, leaf, &unix.OpenHow{
+			Flags: rootfsInspectFileOpenFlags, Resolve: rootfsInspectLeafResolveFlags,
+		})
+		switch {
+		case openErr == nil:
+			content, err := readRootfsInspectRegularLeaf(ctx, deps, fd)
+			if err != nil {
+				return "", err
+			}
+			return parseRootfsOSRelease(content)
+		case errors.Is(openErr, unix.ENOENT):
 			continue
+		case errors.Is(openErr, unix.ELOOP), errors.Is(openErr, unix.EXDEV), errors.Is(openErr, unix.ENOTDIR):
+			// A distribution may symlink /etc/os-release to the fixed fallback. Keep the
+			// traversal rules for both leaves and reject uncertain metadata if fallback fails.
+			rejectedLeaf = openErr
+		default:
+			return "", rootfsAtomicError("open fixed OS release leaf", openErr)
 		}
-		return parseRootfsOSRelease(content)
 	}
-	return "", rootfsAtomicError("image contains no admissible OS release file", nil)
+	if rejectedLeaf != nil {
+		return "", rootfsAtomicError("image contains no admissible OS release file", rejectedLeaf)
+	}
+	return "", nil
 }
 
 func readRootfsInspectRegularLeaf(
 	ctx context.Context,
 	deps rootfsImageInspectDeps,
-	rootFD int,
-	leaf string,
-) (_ []byte, unavailable bool, returnErr error) {
-	fd, err := deps.openAt2(ctx, rootFD, leaf, &unix.OpenHow{
-		Flags: rootfsInspectFileOpenFlags, Resolve: rootfsInspectLeafResolveFlags,
-	})
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EXDEV) ||
-			errors.Is(err, unix.ENOTDIR) {
-			return nil, true, nil
-		}
-		return nil, false, rootfsAtomicError("open fixed OS release leaf", err)
-	}
+	fd int,
+) (_ []byte, returnErr error) {
 	defer func() {
 		returnErr = appendRootfsInspectCleanupError(
 			returnErr,
@@ -619,44 +623,44 @@ func readRootfsInspectRegularLeaf(
 	}()
 	var before unix.Stat_t
 	if err := deps.fstat(ctx, fd, &before); err != nil {
-		return nil, false, rootfsAtomicError("inspect fixed OS release leaf", err)
+		return nil, rootfsAtomicError("inspect fixed OS release leaf", err)
 	}
 	if before.Mode&unix.S_IFMT != unix.S_IFREG || before.Nlink == 0 || before.Size < 0 ||
 		before.Size > maxRootfsOSReleaseBytes {
-		return nil, false, rootfsAtomicError("fixed OS release leaf is not a bounded regular file", nil)
+		return nil, rootfsAtomicError("fixed OS release leaf is not a bounded regular file", nil)
 	}
 	buffer := make([]byte, maxRootfsOSReleaseBytes+1)
 	readBytes := 0
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, false, rootfsAtomicError("read fixed OS release leaf", err)
+			return nil, rootfsAtomicError("read fixed OS release leaf", err)
 		}
 		count, readErr := deps.read(ctx, fd, buffer[readBytes:])
 		if count < 0 || count > len(buffer)-readBytes {
-			return nil, false, rootfsAtomicError("read fixed OS release leaf made invalid progress", nil)
+			return nil, rootfsAtomicError("read fixed OS release leaf made invalid progress", nil)
 		}
 		readBytes += count
 		if readBytes > maxRootfsOSReleaseBytes {
-			return nil, false, rootfsAtomicError("fixed OS release leaf exceeds the supported byte bound", nil)
+			return nil, rootfsAtomicError("fixed OS release leaf exceeds the supported byte bound", nil)
 		}
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {
-				return nil, false, rootfsAtomicError("read fixed OS release leaf", readErr)
+				return nil, rootfsAtomicError("read fixed OS release leaf", readErr)
 			}
 			break
 		}
 		if count == 0 {
-			return nil, false, rootfsAtomicError("read fixed OS release leaf made no progress", nil)
+			return nil, rootfsAtomicError("read fixed OS release leaf made no progress", nil)
 		}
 	}
 	var after unix.Stat_t
 	if err := deps.fstat(ctx, fd, &after); err != nil {
-		return nil, false, rootfsAtomicError("reinspect fixed OS release leaf", err)
+		return nil, rootfsAtomicError("reinspect fixed OS release leaf", err)
 	}
 	if inspectRootfsFileIdentity(before) != inspectRootfsFileIdentity(after) || int64(readBytes) != before.Size {
-		return nil, false, rootfsAtomicError("fixed OS release leaf changed while reading", nil)
+		return nil, rootfsAtomicError("fixed OS release leaf changed while reading", nil)
 	}
-	return append([]byte(nil), buffer[:readBytes]...), false, nil
+	return append([]byte(nil), buffer[:readBytes]...), nil
 }
 
 func inspectRootfsFileIdentity(stat unix.Stat_t) rootfsInspectFileIdentity {

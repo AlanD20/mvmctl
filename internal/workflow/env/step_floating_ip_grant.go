@@ -121,43 +121,29 @@ func (s *FloatingIPGrantStep) Apply(ctx context.Context, state *workflow.SharedS
 }
 
 func (s *FloatingIPGrantStep) prepare(ctx context.Context, state *workflow.SharedState) (*FloatingIPGrantState, error) {
-	resource, err := resourceStepReference(state, s.input.Resource, "floating_ip")
+	networkItem, err := getPolicyNetwork(ctx, s.op, state, s.input.Network)
 	if err != nil {
 		return nil, err
 	}
-	network, err := resourceStepReference(state, s.input.Network, "network")
-	if err != nil {
-		return nil, err
-	}
-	networkItem, err := s.op.NetworkGet(ctx, inputs.NetworkInput{Identifiers: []string{network}})
-	if err != nil {
-		return nil, err
-	}
-	if networkItem == nil || (strings.HasPrefix(s.input.Network, "@") && networkItem.ID != network) {
+	if networkItem == nil {
 		return nil, resourceIdentityMismatch(s.Name())
 	}
-	item, err := s.op.FloatingIPGet(ctx, inputs.FloatingIPInput{Network: networkItem.ID, Identifier: resource})
+	item, err := getPolicyFloatingIP(ctx, s.op, state, networkItem.ID, s.input.Resource)
 	if err != nil {
 		return nil, err
 	}
-	if item == nil || item.Retired || item.NetworkID != networkItem.ID ||
-		(strings.HasPrefix(s.input.Resource, "@") && item.ID != resource) {
+	if item == nil || item.Retired {
 		return nil, resourceIdentityMismatch(s.Name())
 	}
 
 	output := &FloatingIPGrantState{}
 	seen := make(map[string]bool, len(s.input.VMs))
 	for _, selector := range s.input.VMs {
-		vm, err := resourceStepReference(state, selector, "vm")
+		vmItem, err := getPolicyVM(ctx, s.op, state, selector)
 		if err != nil {
 			return nil, err
 		}
-		vmItem, err := s.op.VMGet(ctx, inputs.VMInput{Identifiers: []string{vm}})
-		if err != nil {
-			return nil, err
-		}
-		if vmItem == nil || string(vmItem.NetworkID) != networkItem.ID ||
-			(strings.HasPrefix(selector, "@") && vmItem.ID != vm) {
+		if vmItem == nil || string(vmItem.NetworkID) != networkItem.ID {
 			return nil, resourceIdentityMismatch(s.Name())
 		}
 		if seen[vmItem.ID] {
@@ -249,7 +235,9 @@ func (s *FloatingIPGrantStep) revokeGrant(ctx context.Context, output *floatingI
 		// A committed grant may have lost its response. Recover its exact root identity without requiring a live VM.
 		item, err := s.op.FloatingIPDelegationGet(
 			ctx,
-			inputs.FloatingIPDelegationInput{Network: output.NetworkID, ID: output.GrantID},
+			inputs.FloatingIPDelegationInput{
+				ExactNetworkID: inputs.ExactResourceID(output.NetworkID), ID: output.GrantID,
+			},
 		)
 		if errs.IsNotFound(err) {
 			return nil

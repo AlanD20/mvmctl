@@ -185,6 +185,7 @@ These 11 cases do not qualify Guest Control, packet ownership, automatic failove
 | `floating-ip rm --force` | ⚡ Shallow | `network/test_floating_ip.py` | removal and reuse cases | Confirmation refusal, checked generation advance, new identity on reuse |
 | Forced network cleanup with floating resources | ⚡ Shallow | `network/test_floating_ip.py` | `test_network_removal_refuses_reservation_and_force_retires_it` | Normal removal refuses; forced cleanup retires children before parent removal |
 | Primary VM address coexistence | ⚡ Shallow | `network/test_floating_ip_lifecycle.py` | automatic primary and stopped-primary cases | L2 actual VMM launch/stop and allocator/status readback; packet/failover behavior remains unqualified |
+| Guest Control finite lease expiry and renewal | ✅ Deep | `network/test_floating_ip_lease_lifecycle.py` | `test_pause_expiry_does_not_resume_or_renew_implicitly` | The expired owner can identify and renew its lease. A peer sees an unassociated address, and traffic resumes only after renewal. |
 
 ## `mvm network`
 
@@ -404,12 +405,12 @@ These 11 cases do not qualify Guest Control, packet ownership, automatic failove
 | Volume rm with running VM | ⚡ Shallow | `volume/test_volume.py` | `TestVolumeRunningVMDependency` | L1 |
 | Volume rm --force with running VM | ⚡ Shallow | `volume/test_volume.py` | `TestVolumeRunningVMDependency` | L2 — refusal while running; stop required before checked force removal. |
 | Volume resize with running VM | 🟡 Partial | `volume/test_volume.py` | `TestVolumeRunningVMDependency::test_grow_attached_volume_requires_stopped_vm` | Current installed-candidate L2 passed running-VM refusal and successful stopped-but-attached data-volume growth without detach, with checked cleanup and preserved baseline. This does not qualify live resize or root-filesystem growth. |
-| Volume hotplug (attach to running) | 🟡 Partial | `volume/test_volume_hotplug.py` | `TestVolumeHotplug` | Current direct named-runner cases passed initial guest discovery and format/mount/write/read through vsock. Live reattachment failed and remains unqualified; no host-direct Tier 3 claim. |
-| Volume hotunplug (detach from running) | 🟡 Partial | `volume/test_volume_hotplug.py` | `TestVolumeHotplug` | Current direct named-runner live unplug case passed guest device disappearance and attachment-state checks. Subsequent live reattachment failed; no full-module or host-direct Tier 3 claim. |
+| Volume hotplug (attach to running) | 🟡 Partial | `volume/test_volume_hotplug.py` | `TestVolumeHotplug` | Current direct named-runner cases passed initial guest discovery and format/mount/write/read through vsock. Same-volume live reattachment passed in a focused Firecracker 1.17.0 run. Full module and host-direct Tier 3 coverage remain pending. |
+| Volume hotunplug (detach from running) | 🟡 Partial | `volume/test_volume_hotplug.py` | `TestVolumeHotplug` | Current direct named-runner live unplug case passed guest device disappearance and attachment-state checks. Same-volume live reattachment passed in a focused Firecracker 1.17.0 run. Full module and host-direct Tier 3 coverage remain pending. |
 | Volume attach/detach lifecycle (stop→detach→reattach→start) | ✅ Deep | `volume/test_volume.py` | `TestVolumeAttachDetach` | L3: full lifecycle including attach-to-stopped-then-start (Bug #7), detach-reattach-verify |
 | Volume attach/detach nonexistent | ⚡ Shallow | `volume/test_volume.py` | `TestVolumeNegativeFailure` | L2: attach/detach nonexistent volume to running VM, verify clear error, no state corruption |
 | Volume cold-attach (stopped VM) | ✅ Deep | `volume/test_volume_hotplug.py` | `TestVolumeHotplugVersionGate` | Current direct named-runner cold attach and detach cases passed with exact owned cleanup. The installed release was Firecracker 1.16.2; this does not prove all other versions. |
-| Volume hotplug destructive (force-remove, double-attach) | ✅ Deep | `volume/test_volume_hotplug.py` | `TestVolumeHotplugDestructive` | Current force-removal and duplicate-attach cases passed. Running force-removal preserves backing/attachment until stopped; duplicate attach retains one guest device and one VM volume reference. Live reattachment remains separately failed. |
+| Volume hotplug destructive (force-remove, double-attach) | ✅ Deep | `volume/test_volume_hotplug.py` | `TestVolumeHotplugDestructive` | Current force-removal and duplicate-attach cases passed. Running force-removal preserves backing/attachment until stopped; duplicate attach retains one guest device and one VM volume reference. |
 
 ---
 
@@ -456,13 +457,12 @@ These 11 cases do not qualify Guest Control, packet ownership, automatic failove
 | `image pull --force` | 🟡 Partial | `images/test_images.py` | `TestImagePullAdvanced::test_pull_cached_image_with_force_redownloads` | Installed a3d7 L2: mirrored replacement, sole-default transfer and old-backing retirement passed for `[force]`; three option variants remain unqualified. |
 | `image pull --default` | ⚡ Shallow | `images/test_images.py` | `TestImagePullAdvanced::test_pull_cached_image_with_default_sets_default` | Current installed f909: cached pull keeps the exact prepared Alpine as the sole default; checked restoration. |
 | `image pull --skip-optimization` | ⏭️ Skip | `images/test_images.py` | `TestImagePullSkipOptimization` | L1 — often skips |
-| `image pull --type override` | ⚡ Shallow | `images/test_images.py` | `TestImagePull::test_image_pull[type-override]` | Current installed f909: type override resolves an unrelated selector to the exact cached Alpine record. |
 | `image pull --version` | ⚡ Shallow | `images/test_images.py` | `TestImagePull::test_image_pull[version]` | Current installed f909: explicit version resolves the exact cached Alpine record. |
 | `image pull nonexistent` | ⚡ Shallow | `images/test_images.py` | `TestImagePullAdvanced` | L1 — no skip |
 | `image pull --disable-detector` | ⏭️ Skip | `images/test_images.py` | `TestImageAdvancedFlags` | L1 — often skips |
 | `image pull` arch auto-detection | ⏭️ Skip | `images/test_images.py` | `TestImagePullArchFlag` | Network-dependent. L1: success message. No `--arch` flag — arch is auto-detected by Go CLI. |
 | `image pull --no-cache` | ⏭️ Skip | `images/test_images.py` | `TestImagePullNoCache` | Network-dependent. L1: success message |
-| `image pull --type <type>` (explicit) | ⚡ Shallow | `images/test_images.py` | `TestImagePull::test_image_pull[type-override]` | Same current cached type-override case above; not a separate node or remote acquisition proof. |
+| `image pull --type <type>` (explicit) | ⚡ Shallow | `images/test_images.py` | `TestImagePull::test_image_pull[type-flag]` | Flag-only selection returns the exact cached Alpine record. |
 | `image ls` | ⚡ Shallow | `images/test_images.py` | `TestImageList` | Installed rc.7 human table: headers plus the seeded Alpine ID and name. |
 | `image ls --json` | ⚡ Shallow | `images/test_images.py` | `TestImageList` | Installed rc.7 schema-1 array and seeded Alpine identity/presence. |
 | `image ls --remote --no-cache` | 🔴 Missing | — | — | The former local `--no-cache` test asserted only exit 0; this flag affects remote resolution only. |

@@ -107,6 +107,9 @@ func validateKernelApplicationTarget(target compiledGeneration) error {
 	if err != nil {
 		return err
 	}
+	if err := validateKernelObservationCapacity(target); err != nil {
+		return err
+	}
 	return validateKernelApplicationDefaultDeny(target, rules)
 }
 

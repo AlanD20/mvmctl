@@ -29,8 +29,13 @@ func openExecutionIdentityStore(ctx context.Context, create bool) (result *execu
 
 func openExecutionIdentityStoreWithPolicy(
 	ctx context.Context, policy instanceAuthorityPolicy, create bool,
+) (*executionIdentityStore, error) {
+	return openExecutionIdentityStoreWithDeps(ctx, realInstanceAuthorityDeps(), policy, create)
+}
+
+func openExecutionIdentityStoreWithDeps(
+	ctx context.Context, deps instanceAuthorityDeps, policy instanceAuthorityPolicy, create bool,
 ) (result *executionIdentityStore, returnErr error) {
-	deps := realInstanceAuthorityDeps()
 	store := &executionIdentityStore{deps: deps, policy: policy, directory: -1, lock: -1}
 	defer func() {
 		if result == nil {
@@ -64,6 +69,8 @@ func openExecutionIdentityStoreWithPolicy(
 		parent = fd
 	}
 	store.directory = parent
+	// Include /var/lib, which owns the first directory entry this store can create.
+	directories := store.retained[2:]
 	flags := unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	lock, err := -1, error(nil)
 	created := false
@@ -82,10 +89,8 @@ func openExecutionIdentityStoreWithPolicy(
 		if err := errors.Join(
 			unix.Fchown(lock, int(policy.expectedUID), int(policy.expectedGID)),
 			unix.Fchmod(lock, 0600),
-			unix.Fsync(lock),
-			unix.Fsync(parent),
 		); err != nil {
-			return nil, instanceAtomicError("persist execution identity allocator lock", err)
+			return nil, instanceAtomicError("set execution identity allocator lock metadata", err)
 		}
 	}
 	if err := inspectExecutionIdentityRecordFD(ctx, lock, policy); err != nil {
@@ -98,7 +103,7 @@ func openExecutionIdentityStoreWithPolicy(
 		err := unix.Flock(lock, unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			store.lock = lock
-			return store, nil
+			break
 		}
 		if !errors.Is(err, unix.EINTR) && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) {
 			return nil, instanceAtomicError("acquire execution identity allocator lock", err)
@@ -111,6 +116,24 @@ func openExecutionIdentityStoreWithPolicy(
 		case <-timer.C:
 		}
 	}
+	if err := store.recoverStages(ctx); err != nil {
+		return nil, err
+	}
+	// Record writers sync inode contents before rename. Seal the visible bindings and their
+	// parents while holding the allocator lock, before any caller reads or uses that inventory.
+	// This also finishes an earlier stage cleanup whose directory sync failed.
+	if err := deps.fsync(ctx, lock); err != nil {
+		return nil, instanceAtomicError("sync execution identity allocator lock", err)
+	}
+	for index := len(directories) - 1; index >= 0; index-- {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := deps.fsync(ctx, directories[index]); err != nil {
+			return nil, instanceAtomicError("seal execution identity allocator directory", err)
+		}
+	}
+	return store, nil
 }
 
 func (store *executionIdentityStore) close(ctx context.Context) error {
@@ -237,7 +260,7 @@ func (store *executionIdentityStore) write(
 	if err := writeAllInstanceRecord(ctx, deps, fd, raw); err != nil {
 		return instanceAtomicError("write execution identity reservation", err)
 	}
-	if err := unix.Fsync(fd); err != nil {
+	if err := deps.fsync(ctx, fd); err != nil {
 		return instanceAtomicError("sync execution identity reservation", err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -251,7 +274,7 @@ func (store *executionIdentityStore) write(
 		return instanceAtomicError("publish execution identity reservation", err)
 	}
 	name = ""
-	if err := unix.Fsync(store.directory); err != nil {
+	if err := deps.fsync(ctx, store.directory); err != nil {
 		return annotateInstanceRecordReplacement(instanceAtomicError("sync execution reservation directory", err), true)
 	}
 	return nil

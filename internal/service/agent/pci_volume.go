@@ -137,7 +137,7 @@ func discoverPCIVolumes(ctx context.Context, fs pciVolumeFS) ([]pciVolumeDisk, e
 			return nil, err
 		}
 		count, err := strconv.ParseUint(sectors, 10, 64)
-		if err != nil || count == 0 || count > (1<<63-1)/512 {
+		if err != nil || count == 0 || count > (1<<63-1)/model.RawVolumeSectorBytes {
 			return nil, pciVolumeError("virtio capacity is invalid", err)
 		}
 		dev, err := readPCIVolumeLeaf(ctx, filepath.Join(path, "dev"))
@@ -161,7 +161,7 @@ func discoverPCIVolumes(ctx context.Context, fs pciVolumeFS) ([]pciVolumeDisk, e
 				path:   path,
 				pci:    pci,
 				serial: serial,
-				bytes:  count * 512,
+				bytes:  count * model.RawVolumeSectorBytes,
 				device: unix.Mkdev(uint32(major), uint32(minor)),
 			},
 		)

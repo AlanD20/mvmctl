@@ -162,7 +162,7 @@ func TestBlockedLaunchProcessesTerminateWaitReapAndVerifyBeforeRelease(t *testin
 	require.NoError(t, processes.Release(t.Context()))
 
 	assert.Equal(t, []string{
-		"signal:101", "reap:101", "signal:100", "reap:100",
+		"signal:101", "signal:100", "reap:101", "reap:100",
 		"receiver", "relay:101", "firecracker:100",
 	}, fixture.eventsSnapshot())
 }
@@ -170,7 +170,7 @@ func TestBlockedLaunchProcessesTerminateWaitReapAndVerifyBeforeRelease(t *testin
 func TestBlockedLaunchProcessWaitFailureRetainsPIDFDAuthorityForRetry(t *testing.T) {
 	t.Parallel()
 
-	fixture := newBlockedProcessFixture(false)
+	fixture := newBlockedProcessFixture(true)
 	processes, err := fixture.admit(t.Context())
 	require.NoError(t, err)
 	waitErr := context.DeadlineExceeded
@@ -191,7 +191,7 @@ func TestBlockedLaunchProcessWaitFailureRetainsPIDFDAuthorityForRetry(t *testing
 	domain := errs.AsDomainError(first)
 	require.NotNil(t, domain)
 	assert.Equal(t, errs.ClassRetryable, domain.Class)
-	assert.Equal(t, []string{"signal:100", "reap:100"}, fixture.eventsSnapshot())
+	assert.Equal(t, []string{"signal:101", "signal:100", "reap:101"}, fixture.eventsSnapshot())
 
 	require.NoError(t, processes.terminateAndReap(t.Context()))
 	require.NoError(t, processes.Release(t.Context()))

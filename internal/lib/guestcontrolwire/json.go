@@ -12,7 +12,7 @@ import (
 
 // closedObject checks exact field spelling and presence before decoding into Go structs.
 // encoding/json alone accepts duplicate fields, case aliases and null scalar values.
-func closedObject(raw []byte, allowed []string) (map[string]json.RawMessage, error) {
+func closedObject(raw []byte, required []string, optional ...string) (map[string]json.RawMessage, error) {
 	if !utf8.Valid(raw) {
 		return nil, invalid("Guest Control JSON must use valid UTF-8")
 	}
@@ -21,14 +21,14 @@ func closedObject(raw []byte, allowed []string) (map[string]json.RawMessage, err
 	if err != nil || token != json.Delim('{') {
 		return nil, invalid("Guest Control fields must be a JSON object")
 	}
-	fields := make(map[string]json.RawMessage, len(allowed))
+	fields := make(map[string]json.RawMessage, len(required)+len(optional))
 	for decoder.More() {
 		token, err := decoder.Token()
 		if err != nil {
 			return nil, errs.WrapMsg(errs.CodeValidationFailed, "read Guest Control field", err)
 		}
 		field, ok := token.(string)
-		if !ok || !slices.Contains(allowed, field) {
+		if !ok || !slices.Contains(required, field) && !slices.Contains(optional, field) {
 			return nil, invalid("unknown Guest Control field")
 		}
 		if _, duplicate := fields[field]; duplicate {
@@ -49,8 +49,10 @@ func closedObject(raw []byte, allowed []string) (map[string]json.RawMessage, err
 	if _, err := decoder.Token(); err != io.EOF {
 		return nil, invalid("Guest Control object contains trailing JSON")
 	}
-	if len(fields) != len(allowed) {
-		return nil, invalid("Guest Control object is missing a required field")
+	for _, field := range required {
+		if _, present := fields[field]; !present {
+			return nil, invalid("Guest Control object is missing a required field")
+		}
 	}
 	return fields, nil
 }

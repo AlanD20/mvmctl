@@ -17,7 +17,7 @@ func newReadyCommand(ctx context.Context, command, targetUser string) (*exec.Cmd
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// waitReadyCommand owns cancellation and reaping; no asynchronous CommandContext
+	// waitCommandGroup owns cancellation and reaping; no asynchronous CommandContext
 	// watcher may reap or abandon the leader before process-group cleanup.
 	commandContext := context.WithoutCancel(ctx)
 	var process *exec.Cmd
@@ -47,9 +47,9 @@ func newReadyCommand(ctx context.Context, command, targetUser string) (*exec.Cmd
 	return process, nil
 }
 
-// waitReadyCommand retains the session leader until every completion path has killed its group.
+// waitCommandGroup kills the group on cancellation. Readiness also requires cleanup on normal exit.
 // No other waiter may reap this child. WNOWAIT leaves its PID reserved even after early exit.
-func waitReadyCommand(ctx context.Context, command *exec.Cmd) (waitErr, cleanupErr error) {
+func waitCommandGroup(ctx context.Context, command *exec.Cmd, ready bool) (waitErr, cleanupErr error) {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -66,7 +66,11 @@ func waitReadyCommand(ctx context.Context, command *exec.Cmd) (waitErr, cleanupE
 				killErr = nil
 			}
 			return command.Wait(), errs.WrapMsg(errs.CodeProcessError,
-				"cannot retain readiness process group for cleanup", errors.Join(err, killErr))
+				"cannot retain process group for cleanup", errors.Join(err, killErr))
+		}
+		if info.Signo != 0 && !ready && ctx.Err() == nil {
+			// Ordinary commands may intentionally leave detached services running.
+			return command.Wait(), nil
 		}
 		if info.Signo != 0 || ctx.Err() != nil {
 			break
@@ -84,7 +88,7 @@ func waitReadyCommand(ctx context.Context, command *exec.Cmd) (waitErr, cleanupE
 		if errors.Is(killErr, os.ErrProcessDone) {
 			killErr = nil
 		}
-		cleanupErr = errs.WrapMsg(errs.CodeProcessError, "kill readiness process group", errors.Join(err, killErr))
+		cleanupErr = errs.WrapMsg(errs.CodeProcessError, "kill process group", errors.Join(err, killErr))
 	}
 	return command.Wait(), cleanupErr
 }

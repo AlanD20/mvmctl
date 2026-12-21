@@ -83,6 +83,9 @@ func TestFloatingIPDelegationDispatchBindsOwnerAndRequiresEOFBeforeEffects(t *te
 						assert.Equal(t, uint32(1000), gid)
 						return result, nil
 					},
+					reconcileGrant: func(_ context.Context, _, _ uint32, _ network.FloatingIPDelegationResult) error {
+						return nil
+					},
 					get: func(_ context.Context, uid uint32,
 						r network.FloatingIPDelegationGetRequest) (network.FloatingIPDelegationResult, error) {
 						check(uid, r)
@@ -117,5 +120,68 @@ func TestFloatingIPDelegationDispatchBindsOwnerAndRequiresEOFBeforeEffects(t *te
 				assert.True(t, called)
 			})
 		}
+	}
+}
+
+func TestFloatingIPDelegationDispatchAcknowledgesCommittedGrantOnWorkerFailure(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	networkID := strings.Repeat("b", 64)
+	resourceID := strings.Repeat("c", 32)
+	vmID := strings.Repeat("d", 32)
+	action := network.FloatingIPDelegationGrantAction
+	grant := network.FloatingIPDelegationResult{
+		ID: id, NetworkID: networkID, ResourceID: resourceID, VMID: vmID,
+		BootID: "11111111-1111-4111-8111-111111111111", ExecutionUID: 2000, LaunchGeneration: 3,
+		Method: "inspect", Revision: 1, State: "active",
+	}
+	for _, workerFails := range []bool{true, false} {
+		name := "same committed grant after worker recovery"
+		if workerFails {
+			name = "committed grant after worker failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			endpoint := newReceiverEndpoint()
+			runtime := testRuntimeDeps(0, map[string]string{"SUDO_UID": "1000", "SUDO_GID": "1000"})
+			runtime.control = trustedReleaseControlDeps(t, endpoint)
+			runtime.floatingIPDelegation.grant = func(
+				context.Context, uint32, uint32, network.FloatingIPDelegationGrantRequest,
+			) (network.FloatingIPDelegationResult, error) {
+				return grant, nil
+			}
+			reconciliations := 0
+			runtime.floatingIPDelegation.reconcileGrant = func(
+				_ context.Context, uid, gid uint32, got network.FloatingIPDelegationResult,
+			) error {
+				reconciliations++
+				assert.Equal(t, uint32(1000), uid)
+				assert.Equal(t, uint32(1000), gid)
+				if diff := cmp.Diff(grant, got); diff != "" {
+					t.Errorf("reconciled grant (-want +got):\n%s", diff)
+				}
+				if workerFails {
+					return context.DeadlineExceeded
+				}
+				return nil
+			}
+			request := network.FloatingIPDelegationGrantRequest{
+				ID: strings.Repeat("e", 32), NetworkID: networkID, ResourceID: resourceID, VMID: vmID,
+				Method: "inspect", ReuseMatching: true,
+			}
+			endpoint.input = *bytes.NewReader(encodeTrustedReleaseRequest(t, action, request, nil))
+			require.NoError(t, run(ctx, []string{Marker, action}, endpoint, runtime))
+			response, err := privilegedwire.DecodeResponse[network.FloatingIPDelegationGrantOutcome](
+				ctx, bytes.NewReader(endpoint.output.Bytes()), action,
+			)
+			require.NoError(t, err)
+			require.Nil(t, response.OperationError())
+			want := network.FloatingIPDelegationGrantOutcome{
+				FloatingIPDelegationResult: grant, WorkerReconciliationFailed: workerFails,
+			}
+			if diff := cmp.Diff(want, response.Result()); diff != "" {
+				t.Errorf("grant acknowledgement (-want +got):\n%s", diff)
+			}
+			assert.Equal(t, 1, reconciliations)
+		})
 	}
 }

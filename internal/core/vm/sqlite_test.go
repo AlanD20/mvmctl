@@ -4,16 +4,64 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"os"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"mvmctl/internal/core/key"
 	"mvmctl/internal/core/vm"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/testutil"
+	"mvmctl/pkg/errs"
 )
+
+func TestLaunchRegistrationAndKeyRetirementShareTheWriter(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	vms := vm.NewRepository(database)
+	keys := key.NewRepository(database)
+	const fingerprint = "SHA256:selected"
+	selected := &model.SSHKeyItem{
+		ID: fingerprint, Fingerprint: fingerprint, Name: "operator",
+		PublicKeyPath: "/keys/operator.pub", IsPresent: true,
+	}
+	item := &model.VMItem{
+		ID: "selected-vm", Name: "selected-vm", NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID: "image", KernelID: "kernel", BinaryID: "binary", Status: model.VMStatusRunning,
+		SSHKeys: []string{fingerprint},
+	}
+	require.NoError(t, keys.Upsert(ctx, selected))
+	require.NoError(t, keys.Retire(ctx, selected, nil))
+	replacement := *selected
+	replacement.ID, replacement.Fingerprint = "SHA256:replacement", "SHA256:replacement"
+	require.NoError(t, keys.Upsert(ctx, &replacement))
+	err = vms.CreateLaunched(ctx, item, acceptLaunchProjection)
+	require.Error(t, err)
+	assert.Equal(t, errs.CodeVMSSHKeyNotFound, errs.AsDomainError(err).Code)
+	got, err := vms.Get(ctx, item.ID)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	require.NoError(t, keys.Retire(ctx, &replacement, nil))
+	require.NoError(t, keys.Upsert(ctx, selected))
+	require.NoError(t, vms.CreateLaunched(ctx, item, acceptLaunchProjection))
+	removedFiles := false
+	err = keys.Retire(ctx, selected, func(context.Context) error {
+		removedFiles = true
+		return nil
+	})
+	require.ErrorContains(t, err, "key is used by VM(s): selected-vm")
+	assert.False(t, removedFiles, "a late VM reference must protect managed files")
+	current, err := keys.Get(ctx, fingerprint)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+}
 
 func TestRepository_PersistsJailerBinaryID(t *testing.T) {
 	ctx := context.Background()
@@ -21,6 +69,10 @@ func TestRepository_PersistsJailerBinaryID(t *testing.T) {
 	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
 	require.NoError(t, err)
 	repo := vm.NewRepository(database)
+	limits, err := model.NewVMCgroupLimits(2, 512, model.VMCgroupPolicy{
+		VMMHeadroomMiB: 128, CPUWeight: 100, PIDsMax: 256, SwapMaxBytes: 0,
+	})
+	require.NoError(t, err)
 	item := &model.VMItem{
 		ID: "0123456789abcdef0123456789abcdef", Name: "persisted-jailer", Status: model.VMStatusStopped,
 		IPv4: "10.0.0.2", MAC: "02:00:00:00:00:02", NetworkPlacement: model.VMNetworkPlacementManaged,
@@ -28,10 +80,8 @@ func TestRepository_PersistsJailerBinaryID(t *testing.T) {
 		ImageID: "image-id", KernelID: "kernel-id", BinaryID: "firecracker-id", JailerBinaryID: "jailer-id",
 		ConfigPath: "/tmp/config.json", CloudInitMode: "off",
 		VCPUCount: 2, MemSizeMiB: 512, DiskSizeMiB: 1024, RootfsPath: "/tmp/rootfs", RootfsSuffix: ".ext4",
-		CgroupLimits: model.NewVMCgroupLimits(2, 512, model.VMCgroupPolicy{
-			VMMHeadroomMiB: 128, CPUWeight: 100, PIDsMax: 256, SwapMaxBytes: 0,
-		}),
-		CreatedAt: "2026-08-09T00:00:00Z", UpdatedAt: "2026-08-09T00:00:00Z",
+		CgroupLimits: limits,
+		CreatedAt:    "2026-08-09T00:00:00Z", UpdatedAt: "2026-08-09T00:00:00Z",
 	}
 
 	require.NoError(t, repo.Upsert(ctx, item))
@@ -47,9 +97,10 @@ func TestRepository_PersistsJailerBinaryID(t *testing.T) {
 	require.NoError(t, json.Unmarshal(serialized, &publicVM))
 	assert.NotContains(t, publicVM, "api_socket_path")
 
-	item.CgroupLimits = model.NewVMCgroupLimits(4, 1024, model.VMCgroupPolicy{
-		VMMHeadroomMiB: 64, CPUWeight: 500, PIDsMax: 512, SwapMaxBytes: 4096,
+	item.CgroupLimits, err = model.NewVMCgroupLimits(4, 1024, model.VMCgroupPolicy{
+		VMMHeadroomMiB: 64, CPUWeight: 500, PIDsMax: 512, SwapMaxBytes: int64(os.Getpagesize()),
 	})
+	require.NoError(t, err)
 	require.NoError(t, repo.Upsert(ctx, item))
 	updated, err := repo.Get(ctx, item.ID)
 	require.NoError(t, err)
@@ -266,7 +317,7 @@ func TestRepositoryRecordLaunchPreservesCurrentVolumesAndCannotRecreateVM(t *tes
 	staleLaunch := *item
 	staleLaunch.VolumeIDs = []string{"removed"}
 	staleLaunch.Status, staleLaunch.PID = model.VMStatusRunning, 1234
-	require.NoError(t, repo.RecordLaunch(ctx, &staleLaunch))
+	require.NoError(t, repo.RecordLaunch(ctx, &staleLaunch, acceptLaunchProjection))
 	current, err := repo.Get(ctx, item.ID)
 	require.NoError(t, err)
 	require.NotNil(t, current)
@@ -275,8 +326,40 @@ func TestRepositoryRecordLaunchPreservesCurrentVolumesAndCannotRecreateVM(t *tes
 	assert.Equal(t, 1234, current.PID)
 
 	require.NoError(t, repo.Delete(ctx, item.ID))
-	require.Error(t, repo.RecordLaunch(ctx, &staleLaunch))
+	require.Error(t, repo.RecordLaunch(ctx, &staleLaunch, acceptLaunchProjection))
 	current, err = repo.Get(ctx, item.ID)
 	require.NoError(t, err)
 	assert.Nil(t, current)
+}
+
+func acceptLaunchProjection(context.Context) error { return nil }
+
+func TestDelayedLaunchProjectionPreservesReplacement(t *testing.T) {
+	ctx := t.Context()
+	database := testutil.NewInMemoryDB(t)
+	_, err := database.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+	require.NoError(t, err)
+	repo := vm.NewRepository(database)
+	firstStart := int64(11)
+	first := &model.VMItem{ID: "vm", Name: "vm", NetworkPlacement: model.VMNetworkPlacementNetworkless,
+		ImageID: "image", KernelID: "kernel", BinaryID: "binary", PID: 1234,
+		ProcessStartTime: &firstStart, Status: model.VMStatusRunning}
+	require.NoError(t, repo.CreateLaunched(ctx, first, acceptLaunchProjection))
+	require.NoError(t, repo.UpdateStatus(ctx, first.ID, model.VMStatusStopped))
+
+	replacementStart := int64(22)
+	replacement := *first
+	replacement.PID, replacement.ProcessStartTime = 2345, &replacementStart
+	require.NoError(t, repo.RecordLaunch(ctx, &replacement, acceptLaunchProjection))
+	staleReceipt := errors.New("the launch receipt has been replaced at root")
+	require.ErrorIs(t, repo.RecordLaunch(ctx, first, func(ctx context.Context) error {
+		return staleReceipt
+	}), staleReceipt)
+
+	current, err := repo.Get(ctx, replacement.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, replacement.Status, current.Status)
+	assert.Equal(t, replacement.PID, current.PID)
+	assert.Equal(t, replacement.ProcessStartTime, current.ProcessStartTime)
 }

@@ -123,6 +123,13 @@ CREATE TABLE networks (
 );
 CREATE INDEX idx_networks_name ON networks(name);
 
+-- NETWORK RETIREMENT: An empty attempt ID is the permanent terminal fence.
+CREATE TABLE managed_network_retirements (
+    network_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    PRIMARY KEY (network_id, attempt_id)
+) WITHOUT ROWID;
+
 -- NETWORK_LEASES: IP allocation tracking
 -- JSON mappings: vm_name -> vm_id (stores ID hash), ip -> ipv4
 -- expires_at is NULL by default: leases are valid for VM's entire lifecycle
@@ -147,6 +154,7 @@ CREATE TABLE vm_instances (
     status TEXT NOT NULL,
     pid INTEGER NOT NULL,
     process_start_time INTEGER NULL,
+    runtime_revision TEXT NOT NULL DEFAULT (hex(randomblob(16))),
     network_placement TEXT NOT NULL DEFAULT 'managed' CHECK(network_placement IN ('managed', 'networkless')),
     ipv4 TEXT NOT NULL CHECK(
         (network_placement = 'managed' AND ipv4 GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*') OR
@@ -201,6 +209,12 @@ CREATE TABLE vm_instances (
 CREATE INDEX idx_vm_instances_name ON vm_instances(name);
 CREATE INDEX idx_vm_instances_status ON vm_instances(status);
 CREATE INDEX idx_vm_instances_jailer_binary ON vm_instances(jailer_binary_id);
+
+-- Even a same-status lifecycle write invalidates an earlier root observation.
+CREATE TRIGGER advance_vm_runtime_revision AFTER UPDATE OF status, pid, process_start_time ON vm_instances
+BEGIN
+    UPDATE vm_instances SET runtime_revision = hex(randomblob(16)) WHERE id = NEW.id;
+END;
 
 -- A removed VM releases only the data volumes it still owns.
 CREATE TRIGGER release_removed_vm_volumes AFTER DELETE ON vm_instances
@@ -349,6 +363,50 @@ CREATE INDEX idx_snapshots_name ON snapshots(name);
 CREATE INDEX idx_snapshots_kernel ON snapshots(kernel_id);
 CREATE INDEX idx_snapshots_network ON snapshots(network_id);
 CREATE INDEX idx_snapshots_binary ON snapshots(binary_id);
+
+-- A prune claim survives interruption while the filesystem and broker retire the image.
+CREATE TABLE image_prune_claims (
+    image_id TEXT PRIMARY KEY NOT NULL REFERENCES images(id) ON DELETE RESTRICT
+);
+
+CREATE TRIGGER protect_pruning_image BEFORE UPDATE OF
+    id, type, version, name, distro, arch, path, fs_type, fs_uuid, compressed_size,
+    original_size, compression_ratio, compressed_format, minimum_rootfs_size_mib,
+    pulled_at, is_imported, created_at, deleted_at ON images
+WHEN EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
+CREATE TRIGGER prevent_pruning_default BEFORE UPDATE OF is_default ON images
+WHEN NEW.is_default AND EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
+CREATE TRIGGER prevent_vm_instances_insert_pruning_image BEFORE INSERT ON vm_instances
+WHEN EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = NEW.image_id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
+CREATE TRIGGER prevent_vm_instances_update_pruning_image BEFORE UPDATE OF image_id ON vm_instances
+WHEN EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = NEW.image_id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
+CREATE TRIGGER prevent_snapshots_insert_pruning_image BEFORE INSERT ON snapshots
+WHEN EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = NEW.image_id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
+
+CREATE TRIGGER prevent_snapshots_update_pruning_image BEFORE UPDATE OF image_id ON snapshots
+WHEN EXISTS (SELECT 1 FROM image_prune_claims WHERE image_id = NEW.image_id)
+BEGIN
+    SELECT RAISE(ABORT, 'image retirement in progress');
+END;
 
 CREATE TABLE network_traffic_policies (
     id TEXT PRIMARY KEY CHECK(length(id) = 64 AND id NOT GLOB '*[^0-9a-f]*'),

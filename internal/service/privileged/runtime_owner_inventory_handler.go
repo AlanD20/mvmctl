@@ -31,6 +31,9 @@ func handleRuntimeOwnerInventory(
 	if err := requireRequestEOF(ctx, reader); err != nil {
 		return deliverOperationError(ctx, endpoint, jailer.RuntimeOwnerInventoryAction, err, deps)
 	}
+	if err := request.Body.Validate(); err != nil {
+		return deliverOperationError(ctx, endpoint, jailer.RuntimeOwnerInventoryAction, err, deps)
+	}
 	if observe == nil {
 		return deliverOperationError(ctx, endpoint, jailer.RuntimeOwnerInventoryAction,
 			errs.New(errs.CodeInternal, "runtime owner inventory handler is not active"), deps)
@@ -39,7 +42,7 @@ func handleRuntimeOwnerInventory(
 	if err != nil {
 		return deliverOperationError(ctx, endpoint, jailer.RuntimeOwnerInventoryAction, err, deps)
 	}
-	if err := result.Validate(); err != nil {
+	if err := result.Validate(request.Body); err != nil {
 		return deliverOperationError(ctx, endpoint, jailer.RuntimeOwnerInventoryAction, err, deps)
 	}
 	return deliverOperationSuccess(ctx, endpoint, jailer.RuntimeOwnerInventoryAction, result, deps)

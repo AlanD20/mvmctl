@@ -23,6 +23,12 @@ type generationCompiler struct {
 }
 
 func compileGeneration(intent generationIntent) (compiledGeneration, error) {
+	return compileGenerationProjection(intent, true)
+}
+
+// A historical boot identity may predate the current admission checks. Only prior-boot
+// retirement uses it, after proving both current tables absent. The projection is never applied.
+func compileGenerationProjection(intent generationIntent, requireReadback bool) (compiledGeneration, error) {
 	if err := validateIntent(intent); err != nil {
 		return compiledGeneration{}, err
 	}
@@ -49,6 +55,11 @@ func compileGeneration(intent generationIntent) (compiledGeneration, error) {
 	}
 	if err := compiler.compileINet(intent); err != nil {
 		return compiledGeneration{}, err
+	}
+	if requireReadback {
+		if err := validateKernelObservationCapacity(*compiler.generation); err != nil {
+			return compiledGeneration{}, err
+		}
 	}
 	if err := validateIngressGuardInvariant(intent, *compiler.generation); err != nil {
 		return compiledGeneration{}, err

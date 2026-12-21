@@ -78,6 +78,7 @@ type networkStoreRoot struct {
 
 type networkStoreUID struct {
 	mu         sync.Mutex
+	root       *networkStoreRoot
 	deps       networkStoreDeps
 	policy     networkStorePolicy
 	uid        uint32
@@ -96,6 +97,15 @@ func openNetworkStoreRoot(
 	ctx context.Context,
 	deps networkStoreDeps,
 	policy networkStorePolicy,
+) (*networkStoreRoot, error) {
+	return openNetworkStoreRootMode(ctx, deps, policy, true)
+}
+
+func openNetworkStoreRootMode(
+	ctx context.Context,
+	deps networkStoreDeps,
+	policy networkStorePolicy,
+	create bool,
 ) (_ *networkStoreRoot, returnErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, networkAuthorityEffectError("open network authority root", err)
@@ -125,7 +135,7 @@ func openNetworkStoreRoot(
 	for index, name := range components {
 		// NOTE: Guest completion markers share mvmctl; only the network authority subtree is private.
 		directoryClass := networkStorePathDirectoryClass(index)
-		fd, openErr := openNetworkStoreDirectoryClass(ctx, deps, parentFD, name, directoryClass, policy)
+		fd, openErr := openNetworkStoreDirectoryClassMode(ctx, deps, parentFD, name, directoryClass, policy, create)
 		if openErr != nil {
 			return nil, openErr
 		}
@@ -187,6 +197,18 @@ func openNetworkStoreDirectoryClass(
 	directoryClass networkStoreDirectoryClass,
 	policy networkStorePolicy,
 ) (int, error) {
+	return openNetworkStoreDirectoryClassMode(ctx, deps, parentFD, name, directoryClass, policy, true)
+}
+
+func openNetworkStoreDirectoryClassMode(
+	ctx context.Context,
+	deps networkStoreDeps,
+	parentFD int,
+	name string,
+	directoryClass networkStoreDirectoryClass,
+	policy networkStorePolicy,
+	create bool,
+) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return -1, networkAuthorityEffectError("open network authority directory "+name, err)
 	}
@@ -200,7 +222,7 @@ func openNetworkStoreDirectoryClass(
 		}
 		return fd, nil
 	}
-	if directoryClass == networkStoreAncestorDirectory || !errors.Is(err, unix.ENOENT) {
+	if !create || directoryClass == networkStoreAncestorDirectory || !errors.Is(err, unix.ENOENT) {
 		return -1, networkAuthorityEffectError("open network authority directory "+name, err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -298,13 +320,13 @@ func (root *networkStoreRoot) openUID(ctx context.Context, uid uint32, create bo
 		); err != nil {
 			return nil, closeRejectedNetworkStoreFD(ctx, root.deps, fd, err)
 		}
-		return &networkStoreUID{deps: root.deps, policy: root.policy, uid: uid, stateFD: fd}, nil
+		return &networkStoreUID{root: root, deps: root.deps, policy: root.policy, uid: uid, stateFD: fd}, nil
 	}
 	fd, err := openNetworkStoreDirectory(ctx, root.deps, root.stateFD, name, true, root.policy)
 	if err != nil {
 		return nil, err
 	}
-	return &networkStoreUID{deps: root.deps, policy: root.policy, uid: uid, stateFD: fd}, nil
+	return &networkStoreUID{root: root, deps: root.deps, policy: root.policy, uid: uid, stateFD: fd}, nil
 }
 
 func (root *networkStoreRoot) Release(ctx context.Context) error {

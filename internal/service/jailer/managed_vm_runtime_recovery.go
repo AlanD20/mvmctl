@@ -12,7 +12,7 @@ type managedVMRuntimeRecovery struct {
 	policy managedVMRuntimePolicy
 }
 
-// reopenManagedVMRuntime pins an existing per-VM runtime directory without creating or repairing any component.
+// reopenManagedVMRuntime discards any unpublished preparation and pins an exact existing VM runtime.
 // A nil lease with no error means the root-controlled path is absent and therefore already clean.
 func reopenManagedVMRuntime(
 	ctx context.Context,
@@ -99,43 +99,11 @@ func reopenManagedVMRuntime(
 	}
 	retained = append(retained, uidFD)
 
-	how := unix.OpenHow{
-		Flags:   uint64(managedVMRuntimeDirectoryFlags),
-		Resolve: uint64(managedVMRuntimeResolveManaged),
+	lease, err := reopenManagedVMRuntimeLeaf(ctx, deps, policy, caller, vmID, retained)
+	if lease != nil {
+		retained = nil
 	}
-	vmFD, err := deps.openAt2(ctx, uidFD, vmID, &how)
-	if errors.Is(err, unix.ENOENT) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, instanceAtomicError("open existing managed VM runtime directory", err)
-	}
-	retained = append(retained, vmFD)
-	identity, err := inspectManagedVMRuntimeDirectory(
-		ctx,
-		deps,
-		vmFD,
-		"reopened VM runtime",
-		caller.uid,
-		caller.gid,
-		managedVMRuntimeVMMode,
-		true,
-	)
-	if err != nil {
-		return nil, err
-	}
-	lease := &managedVMRuntimeLease{state: &managedVMRuntimeLeaseState{
-		deps:           deps,
-		caller:         caller,
-		vmID:           vmID,
-		uidDirectoryFD: uidFD,
-		vmDirectoryFD:  vmFD,
-		identity:       identity,
-		retained:       retained,
-		leafCreated:    true,
-	}}
-	retained = nil
-	return lease, nil
+	return lease, err
 }
 
 func openOptionalManagedVMRuntimeParent(

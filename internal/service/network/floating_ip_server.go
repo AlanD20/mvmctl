@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 
+	"mvmctl/internal/service/firewall"
 	"mvmctl/pkg/errs"
 )
 
@@ -80,14 +81,7 @@ func (server *FloatingIPServer) CreateFloatingIP(
 		if _, err := selectFloatingIPv4(tx.record.configuration.l3, existing.IPv4, reserved); err != nil {
 			return FloatingIPResult{}, err
 		}
-		if existing.Phase == floatingIPUnassociated {
-			if err := tx.firewall.FenceFloatingIP(ctx, floatingIPFirewallBinding(*existing, floatingIPOwner{})); err != nil {
-				return FloatingIPResult{}, err
-			}
-		} else if existing.Phase != floatingIPOwned {
-			return FloatingIPResult{}, networkAuthorityCorruptError("floating-IP creation retry requires root recovery", nil)
-		}
-		return existing.result(), nil
+		return tx.finishFloatingIPCreation(ctx, store, *existing)
 	}
 	address, err := selectFloatingIPv4(tx.record.configuration.l3, request.IPv4, reserved)
 	if err != nil {
@@ -100,8 +94,25 @@ func (server *FloatingIPServer) CreateFloatingIP(
 	if err := store.persist(ctx, record, nil); err != nil {
 		return FloatingIPResult{}, err
 	}
-	if err := tx.firewall.FenceFloatingIP(ctx, floatingIPFirewallBinding(record, floatingIPOwner{})); err != nil {
+	return tx.finishFloatingIPCreation(ctx, store, record)
+}
+
+func (tx *managedNetworkTransaction) finishFloatingIPCreation(
+	ctx context.Context, store *floatingIPStore, record floatingIPRecord,
+) (FloatingIPResult, error) {
+	if record.Phase != floatingIPUnassociated && record.Phase != floatingIPOwned {
+		return FloatingIPResult{}, networkAuthorityCorruptError(
+			"floating-IP creation retry requires root recovery",
+			nil,
+		)
+	}
+	if err := store.seal(ctx, record); err != nil {
 		return FloatingIPResult{}, err
+	}
+	if record.Phase == floatingIPUnassociated {
+		if err := tx.firewall.FenceFloatingIP(ctx, floatingIPFirewallBinding(record, floatingIPOwner{})); err != nil {
+			return FloatingIPResult{}, err
+		}
 	}
 	return record.result(), nil
 }
@@ -150,9 +161,8 @@ func retireFloatingIP(
 			(request.ExpectedGeneration == ^uint64(0) || request.ExpectedGeneration+1 != record.Generation) {
 			return FloatingIPResult{}, networkAuthorityValidationError("floating-IP removal generation is stale")
 		}
-		// The prior rename may be visible even when its directory sync failed.
-		if err := store.owner.deps.fsync(ctx, store.owner.stateFD); err != nil {
-			return FloatingIPResult{}, networkAuthorityEffectError("sync floating-IP retirement", err)
+		if err := store.seal(ctx, record); err != nil {
+			return FloatingIPResult{}, err
 		}
 		return record.result(), nil
 	}
@@ -165,8 +175,14 @@ func retireFloatingIP(
 	if err != nil {
 		return FloatingIPResult{}, err
 	}
-	if err := admitFloatingIPRetirement(ctx, tx); err != nil {
+	if err := admitFloatingIPRetirement(ctx, tx, record); err != nil {
 		return FloatingIPResult{}, err
+	}
+	if tx.priorBoot != nil {
+		binding := floatingIPFirewallBinding(record, floatingIPOwner{})
+		if err := tx.firewall.RetireUnassociatedFloatingIPAfterReboot(ctx, binding); err != nil {
+			return FloatingIPResult{}, err
+		}
 	}
 	if err := retireAdmittedFloatingIP(ctx, tx, store, record, next); err != nil {
 		return FloatingIPResult{}, err
@@ -191,15 +207,28 @@ func retireAdmittedFloatingIP(
 	return store.persist(ctx, next, &record)
 }
 
-func admitFloatingIPRetirement(ctx context.Context, tx *managedNetworkTransaction) error {
+func admitFloatingIPRetirement(ctx context.Context, tx *managedNetworkTransaction, record floatingIPRecord) error {
 	if tx.retirement != nil {
 		return pendingManagedNetworkRetirement(tx.key.networkID)
 	}
 	if tx.found && tx.priorBoot != nil && !tx.removed && !tx.cancelled {
-		// The per-record retirement guard permits only stable unassociated reservations.
-		// The retained index/network locks suffice for logical retirement after reboot. Recreating
-		// a bridge or firewall solely to remove this reservation would obstruct clean teardown.
-		return nil
+		// Inspect the dormant journal before admitting any rebind. Retirement needs no bridge.
+		if err := tx.requireAbsentBridge(ctx); err != nil {
+			return err
+		}
+		_, host, err := tx.host.descriptor()
+		if err != nil {
+			return err
+		}
+		boot, err := readCurrentBootID(ctx)
+		if err != nil {
+			return err
+		}
+		tx.firewall, err = firewall.BeginHistoricalNetworkRemoval(ctx, tx.mutation, firewall.PolicyBinding{
+			OwnerUID: record.OwnerUID, NetworkID: record.NetworkID, BootID: boot,
+			HostNamespace: firewall.NamespaceIdentity{Device: host.device, Inode: host.inode},
+		}, true)
+		return err
 	}
 	return admitFloatingIPNetwork(ctx, tx)
 }
@@ -213,6 +242,12 @@ func admitFloatingIPNetwork(ctx context.Context, tx *managedNetworkTransaction) 
 	}
 	if tx.priorBoot != nil {
 		return staleNetworkAuthorityError(tx.key.networkID)
+	}
+	if tx.preparation != nil {
+		return networkAuthorityCorruptError(
+			"managed bridge preparation requires completion before floating-IP effects",
+			nil,
+		)
 	}
 	if _, err := tx.inspectBridge(ctx, false); err != nil {
 		return err

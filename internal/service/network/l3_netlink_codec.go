@@ -16,6 +16,7 @@ const routeL3MessageMax = 64 * 1024
 type routeAddressObservation struct {
 	ifIndex int
 	prefix  netip.Prefix
+	peer    netip.Addr
 	scope   uint8
 	flags   uint32
 }
@@ -36,6 +37,17 @@ type routeIPv4Observation struct {
 }
 
 func decodeRouteAddressMessage(message netlink.Message) (routeAddressObservation, error) {
+	observation, err := decodeRouteAddressObservation(message)
+	if err != nil {
+		return routeAddressObservation{}, err
+	}
+	if observation.peer.IsValid() {
+		return routeAddressObservation{}, errors.New("route-address local and address authorities differ")
+	}
+	return observation, nil
+}
+
+func decodeRouteAddressObservation(message netlink.Message) (routeAddressObservation, error) {
 	if message.Header.Type != netlink.HeaderType(unix.RTM_NEWADDR) {
 		return routeAddressObservation{}, fmt.Errorf(
 			"unexpected route-address message type %d",
@@ -95,7 +107,7 @@ func decodeRouteAddressMessage(message netlink.Message) (routeAddressObservation
 		return routeAddressObservation{}, errors.New("route-address message lacks local or address authority")
 	}
 	if local != peer {
-		return routeAddressObservation{}, errors.New("route-address local and address authorities differ")
+		observation.peer = peer
 	}
 	observation.prefix = netip.PrefixFrom(local, prefixLength)
 	return observation, nil

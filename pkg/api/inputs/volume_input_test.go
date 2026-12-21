@@ -55,17 +55,34 @@ func TestVolumeInputResolveRaw(t *testing.T) {
 	}
 }
 
-func TestVolumeCreateInputRejectsNonpositiveSize(t *testing.T) {
-	for name, size := range map[string]string{
-		"zero":                    "0M",
-		"fraction_truncated_to_0": "0.1B",
+func TestVolumeCreateInputRequiresWholeSectors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		size string
+		want int64
+	}{
+		"zero":                          {size: "0M"},
+		"sub_byte":                      {size: "0.1B"},
+		"sub_sector":                    {size: "511B"},
+		"unaligned":                     {size: "513B"},
+		"fraction_above_sector":         {size: "512.5B"},
+		"large_unaligned":               {size: "9007199254740993B"},
+		"outside_signed_file_extent":    {size: "9223372036854775808B"},
+		"one_sector":                    {size: "512B", want: 512},
+		"fractional_unit_three_sectors": {size: "1.5KB", want: 1536},
+		"largest_whole_sector":          {size: "9223372036854775296B", want: 9223372036854775296},
 	} {
 		t.Run(name, func(t *testing.T) {
-			input := inputs.VolumeCreateInput{Name: "nonpositive", Size: size}
+			input := inputs.VolumeCreateInput{Name: "test-volume", Size: tc.size}
 			resolved, err := input.Resolve(t.Context(), testutil.NewVolumeRepo())
-			require.Error(t, err)
-			assert.Equal(t, errs.CodeValidationFailed, errs.AsDomainError(err).Code)
-			assert.Nil(t, resolved)
+			if tc.want == 0 {
+				require.Error(t, err)
+				assert.Equal(t, errs.CodeValidationFailed, errs.AsDomainError(err).Code)
+				assert.Nil(t, resolved)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, resolved)
+			assert.Equal(t, tc.want, resolved.SizeBytes)
 		})
 	}
 }

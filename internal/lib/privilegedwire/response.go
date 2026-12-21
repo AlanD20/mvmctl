@@ -11,6 +11,9 @@ import (
 
 const responsePrefixBytes = len(responseMagic) + 4
 
+// MaxResponseFrameBytes is the largest response including the framing prefix.
+const MaxResponseFrameBytes = responsePrefixBytes + maxJSONFrameBytes
+
 const (
 	responseStatusSuccess = "success"
 	responseStatusError   = "error"
@@ -100,11 +103,14 @@ func EncodeError(ctx context.Context, writer io.Writer, action string, operation
 		return errs.WrapMsg(errs.CodeInternal, "encode privileged error response", err)
 	}
 	if len(body) > maxJSONFrameBytes {
-		envelope.Error = fallbackDomainError()
+		fitErrorDetails(envelope.Error.Details, len(body)-maxJSONFrameBytes)
 		body, err = json.Marshal(envelope)
 		if err != nil {
-			return errs.WrapMsg(errs.CodeInternal, "encode fallback privileged error response", err)
+			return errs.WrapMsg(errs.CodeInternal, "encode bounded privileged error response", err)
 		}
+	}
+	if len(body) > maxJSONFrameBytes {
+		return errs.New(errs.CodeInternal, "privileged error response exceeds 65536 bytes")
 	}
 
 	prefix := make([]byte, responsePrefixBytes)

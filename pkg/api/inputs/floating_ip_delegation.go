@@ -52,11 +52,15 @@ func (input FloatingIPDelegationGrantInput) LeaseDuration() (time.Duration, erro
 
 // FloatingIPDelegationInput identifies one immutable root grant within a selected network.
 type FloatingIPDelegationInput struct {
-	Network string `json:"network"`
-	ID      string `json:"id"`
+	ExactNetworkID ExactResourceID `json:"-" yaml:"-"`
+	Network        string          `json:"network"`
+	ID             string          `json:"id"`
 }
 
 func (input FloatingIPDelegationInput) Validate() error {
+	if err := validateExactFloatingIPNetwork(input.ExactNetworkID, input.Network); err != nil {
+		return err
+	}
 	decoded, err := hex.DecodeString(input.ID)
 	if err != nil || len(decoded) != 16 || strings.ToLower(input.ID) != input.ID {
 		return errs.New(errs.CodeValidationFailed, "delegation requires a complete lowercase grant ID")

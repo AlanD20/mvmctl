@@ -2,18 +2,20 @@ package api
 
 import (
 	"context"
-	"mvmctl/internal/service/firewall"
-	"mvmctl/internal/service/jailer"
 	"os"
 	"time"
 
 	"mvmctl/internal/lib/crypto"
 	"mvmctl/internal/lib/model"
+	"mvmctl/internal/service/firewall"
+	"mvmctl/internal/service/jailer"
 	"mvmctl/pkg/api/inputs"
 	"mvmctl/pkg/api/results"
+	"mvmctl/pkg/errs"
 )
 
 // EnvironmentPolicyAPI provides atomic receipt-based ownership for workflow policy steps.
+// Concrete endpoints must be full resource IDs selected by the workflow.
 type EnvironmentPolicyAPI interface {
 	LabelTrafficPolicyEnsure(context.Context, inputs.LabelTrafficPolicyCreateInput,
 		inputs.EnvironmentPolicyOwnershipInput) (*results.EnvironmentPolicyReceipt, error)
@@ -108,6 +110,11 @@ func (op *Operation) NetworkToVMTrafficPolicyEnsure(
 	}
 	request := networkTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyNetworkTrafficPolicy(ctx, request)
 	if err != nil {
 		return nil, err
@@ -140,6 +147,11 @@ func (op *Operation) NetworkToVMTrafficPolicyRemoveOwned(
 	}
 	request := networkTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := op.trafficPolicyClient.RemoveNetworkTrafficPolicy(ctx, request); err != nil {
 		return err
 	}
@@ -159,19 +171,19 @@ func (op *Operation) environmentNetworkToVMIntent(
 	ctx context.Context,
 	input inputs.NetworkToVMTrafficPolicyCreateInput,
 ) (*model.NetworkToVMTrafficAllowIntent, error) {
-	source, err := input.ResolveSourceNetwork(ctx, op.Repos.Network)
+	protocol, start, end, err := input.ResolvedTraffic()
 	if err != nil {
 		return nil, err
 	}
-	destination, err := input.ResolveDestinationVM(ctx, op.Repos.VM)
+	source, err := op.trafficPolicyNetwork(ctx, input.SourceNetwork)
+	if err != nil {
+		return nil, err
+	}
+	destination, err := op.trafficPolicyVM(ctx, input.DestinationVM)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := op.trafficPolicyNetwork(ctx, string(destination.NetworkID)); err != nil {
-		return nil, err
-	}
-	protocol, start, end, err := input.ResolvedTraffic()
-	if err != nil {
 		return nil, err
 	}
 	timestamp := time.Now().UTC().Format(time.RFC3339)
@@ -203,6 +215,11 @@ func (op *Operation) VMToVMTrafficPolicyEnsure(
 	}
 	request := vmTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	root, err := op.trafficPolicyClient.ApplyVMTrafficPolicy(ctx, request)
 	if err != nil {
 		return nil, err
@@ -235,6 +252,11 @@ func (op *Operation) VMToVMTrafficPolicyRemoveOwned(
 	}
 	request := vmTrafficPolicyRequest(intent)
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
+	unlock, err := op.lockTrafficPolicyProjection(ctx, intent.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, err := op.trafficPolicyClient.RemoveVMTrafficPolicy(ctx, request); err != nil {
 		return err
 	}
@@ -254,7 +276,18 @@ func (op *Operation) environmentVMToVMIntent(
 	ctx context.Context,
 	input inputs.VMToVMTrafficPolicyCreateInput,
 ) (*model.VMToVMTrafficAllowIntent, error) {
-	source, destination, err := input.ResolveVMs(ctx, op.Repos.VM)
+	protocol, start, end, err := input.ResolvedTraffic()
+	if err != nil {
+		return nil, err
+	}
+	if input.SourceVM == input.DestinationVM {
+		return nil, errs.New(errs.CodePolicyEndpointInvalid, "source and destination VM must differ")
+	}
+	source, err := op.trafficPolicyVM(ctx, input.SourceVM)
+	if err != nil {
+		return nil, err
+	}
+	destination, err := op.trafficPolicyVM(ctx, input.DestinationVM)
 	if err != nil {
 		return nil, err
 	}
@@ -262,10 +295,6 @@ func (op *Operation) environmentVMToVMIntent(
 		return nil, err
 	}
 	if _, err := op.trafficPolicyNetwork(ctx, string(destination.NetworkID)); err != nil {
-		return nil, err
-	}
-	protocol, start, end, err := input.ResolvedTraffic()
-	if err != nil {
 		return nil, err
 	}
 	timestamp := time.Now().UTC().Format(time.RFC3339)
@@ -291,9 +320,18 @@ func (op *Operation) ExecPolicyEnsure(
 	if err := ownership.Validate(); err != nil {
 		return nil, err
 	}
-	request, err := op.resolveExecPolicy(ctx, input)
+	request, err := op.environmentExecPolicyRequest(input)
 	if err != nil {
 		return nil, err
+	}
+	for _, endpoint := range []firewall.VMPolicyEndpoint{request.Source, request.Destination} {
+		if endpoint.VMID == "" {
+			continue
+		}
+		selection := inputs.VMInput{ExactID: inputs.ExactResourceID(endpoint.VMID)}
+		if _, err := selection.ResolveOne(ctx, op.Repos.VM); err != nil {
+			return nil, err
+		}
 	}
 	request.ClaimID, request.Incarnation = ownership.ClaimID, ownership.Incarnation
 	result, err := jailer.ApplyVMExecPolicy(ctx, request)
@@ -315,14 +353,11 @@ func (op *Operation) ExecPolicyRemoveOwned(
 	if err := ownership.Validate(); err != nil {
 		return err
 	}
-	if err := input.ValidateOwnedRemoval(); err != nil {
+	request, err := op.environmentExecPolicyRequest(input)
+	if err != nil {
 		return err
 	}
-	id, err := firewall.VMExecPolicyID(uint32(os.Getuid()),
-		firewall.VMPolicyEndpoint{VMID: input.SourceVM, Labels: input.SourceLabels},
-		firewall.VMPolicyEndpoint{VMID: input.DestinationVM, Labels: input.DestinationLabels},
-		input.TargetUser,
-	)
+	id, err := firewall.VMExecPolicyID(uint32(os.Getuid()), request.Source, request.Destination, request.TargetUser)
 	if err != nil {
 		return err
 	}
@@ -333,4 +368,17 @@ func (op *Operation) ExecPolicyRemoveOwned(
 	}
 	op.AuditLog.LogOperation("policy.exec.environment.remove", map[string]any{"id": id}, "")
 	return nil
+}
+
+func (op *Operation) environmentExecPolicyRequest(
+	input inputs.VMToVMExecPolicyCreateInput,
+) (jailer.VMExecPolicyApplyRequest, error) {
+	if err := input.ValidateOwnedRemoval(); err != nil {
+		return jailer.VMExecPolicyApplyRequest{}, err
+	}
+	return jailer.VMExecPolicyApplyRequest{
+		CacheRoot: op.CacheDir, TargetUser: input.TargetUser,
+		Source:      firewall.VMPolicyEndpoint{VMID: input.SourceVM, Labels: input.SourceLabels},
+		Destination: firewall.VMPolicyEndpoint{VMID: input.DestinationVM, Labels: input.DestinationLabels},
+	}, nil
 }

@@ -32,6 +32,7 @@ type managedVMRuntimeDeps struct {
 	open     func(context.Context, string, int, uint32) (int, error)
 	openAt2  func(context.Context, int, string, *unix.OpenHow) (int, error)
 	mkdirAt  func(context.Context, int, string, uint32) error
+	renameAt func(context.Context, int, string, int, string) error
 	fstat    func(context.Context, int, *unix.Stat_t) error
 	fchown   func(context.Context, int, int, int) error
 	fchmod   func(context.Context, int, uint32) error
@@ -64,6 +65,7 @@ type managedVMRuntimeLeaseState struct {
 	vmDirectoryFD     int
 	identity          managedVMRuntimeIdentity
 	retained          []int
+	preparation       *managedVMRuntimePolicy
 	leafCreated       bool
 	parentSyncPending bool
 	removed           bool
@@ -157,54 +159,11 @@ func createManagedVMRuntime(
 	}
 	retained = append(retained, uidFD)
 
-	if err := ctx.Err(); err != nil {
-		return nil, instanceAtomicError("create managed VM runtime directory", err)
+	lease, err := publishManagedVMRuntimeLeaf(ctx, deps, policy, caller, vmID, retained)
+	if lease != nil {
+		retained = nil
 	}
-	if err := deps.mkdirAt(ctx, uidFD, vmID, managedVMRuntimeVMMode); err != nil {
-		if errors.Is(err, unix.EEXIST) {
-			return nil, instanceStateError(vmID, "managed VM runtime directory already exists")
-		}
-		return nil, instanceAtomicError("create managed VM runtime directory", err)
-	}
-	how := unix.OpenHow{
-		Flags:   uint64(managedVMRuntimeDirectoryFlags),
-		Resolve: uint64(managedVMRuntimeResolveManaged),
-	}
-	vmFD, err := deps.openAt2(ctx, uidFD, vmID, &how)
-	if err != nil {
-		var primary error = instanceAtomicError("open created managed VM runtime directory", err)
-		removeErr := deps.unlinkAt(context.WithoutCancel(ctx), uidFD, vmID, unix.AT_REMOVEDIR)
-		if removeErr != nil {
-			primary = appendInstanceOperationError(primary, "remove unpinned managed VM runtime directory", removeErr)
-		}
-		return nil, primary
-	}
-	retained = append(retained, vmFD)
-	identity, err := inspectManagedVMRuntimeIdentity(ctx, deps, vmFD, "created VM runtime directory")
-	if err != nil {
-		primary := err
-		closeErr := deps.close(context.WithoutCancel(ctx), vmFD)
-		retained = retained[:len(retained)-1]
-		removeErr := deps.unlinkAt(context.WithoutCancel(ctx), uidFD, vmID, unix.AT_REMOVEDIR)
-		primary = appendInstanceOperationError(primary, "close unadmitted managed VM runtime directory", closeErr)
-		primary = appendInstanceOperationError(primary, "remove unadmitted managed VM runtime directory", removeErr)
-		return nil, primary
-	}
-	lease := &managedVMRuntimeLease{state: &managedVMRuntimeLeaseState{
-		deps:           deps,
-		caller:         caller,
-		vmID:           vmID,
-		uidDirectoryFD: uidFD,
-		vmDirectoryFD:  vmFD,
-		identity:       identity,
-		retained:       retained,
-		leafCreated:    true,
-	}}
-	retained = nil
-	if err := prepareManagedVMRuntimeDirectory(ctx, lease.state); err != nil {
-		return lease, err
-	}
-	return lease, nil
+	return lease, err
 }
 
 func openExistingManagedVMRuntimeDirectory(
@@ -335,47 +294,6 @@ func openOrCreateManagedVMRuntimeParent(
 	return fd, nil
 }
 
-func prepareManagedVMRuntimeDirectory(ctx context.Context, state *managedVMRuntimeLeaseState) error {
-	if err := state.deps.fchown(ctx, state.vmDirectoryFD, int(state.caller.uid), int(state.caller.gid)); err != nil {
-		return instanceAtomicError("set managed VM runtime owner", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return instanceAtomicError("prepare managed VM runtime directory", err)
-	}
-	if err := state.deps.fchmod(ctx, state.vmDirectoryFD, managedVMRuntimeVMMode); err != nil {
-		return instanceAtomicError("set managed VM runtime mode", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return instanceAtomicError("prepare managed VM runtime directory", err)
-	}
-	identity, err := inspectManagedVMRuntimeDirectory(
-		ctx,
-		state.deps,
-		state.vmDirectoryFD,
-		"VM runtime",
-		state.caller.uid,
-		state.caller.gid,
-		managedVMRuntimeVMMode,
-		true,
-	)
-	if err != nil {
-		return err
-	}
-	if identity != state.identity {
-		return instanceAtomicError("managed VM runtime directory identity changed during preparation", nil)
-	}
-	if err := state.deps.fsync(ctx, state.vmDirectoryFD); err != nil {
-		return instanceAtomicError("sync managed VM runtime directory", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return instanceAtomicError("prepare managed VM runtime directory", err)
-	}
-	if err := state.deps.fsync(ctx, state.uidDirectoryFD); err != nil {
-		return instanceAtomicError("sync managed VM runtime UID directory", err)
-	}
-	return nil
-}
-
 func inspectManagedVMRuntimeDirectory(
 	ctx context.Context,
 	deps managedVMRuntimeDeps,
@@ -448,7 +366,8 @@ func validateManagedVMRuntimePolicy(policy managedVMRuntimePolicy) error {
 }
 
 func validateManagedVMRuntimeDeps(deps managedVMRuntimeDeps) error {
-	if deps.open == nil || deps.openAt2 == nil || deps.mkdirAt == nil || deps.fstat == nil || deps.fchown == nil ||
+	if deps.open == nil || deps.openAt2 == nil || deps.mkdirAt == nil || deps.renameAt == nil ||
+		deps.fstat == nil || deps.fchown == nil ||
 		deps.fchmod == nil || deps.fsync == nil || deps.unlinkAt == nil || deps.close == nil {
 		return instanceAtomicError("managed VM runtime dependencies are incomplete", nil)
 	}
@@ -492,6 +411,9 @@ func realManagedVMRuntimeDeps() managedVMRuntimeDeps {
 		},
 		mkdirAt: func(_ context.Context, parentFD int, name string, mode uint32) error {
 			return unix.Mkdirat(parentFD, name, mode)
+		},
+		renameAt: func(_ context.Context, fromFD int, from string, toFD int, to string) error {
+			return unix.Renameat2(fromFD, from, toFD, to, unix.RENAME_NOREPLACE)
 		},
 		fstat:  func(_ context.Context, fd int, stat *unix.Stat_t) error { return unix.Fstat(fd, stat) },
 		fchown: func(_ context.Context, fd, uid, gid int) error { return unix.Fchown(fd, uid, gid) },

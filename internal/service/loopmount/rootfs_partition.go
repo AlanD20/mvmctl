@@ -80,7 +80,7 @@ func selectRootfsMountSource(
 		}
 		return rootfsMountSource{kind: rootfsMountSourceRaw, identity: raw.identity}, nil
 	}
-	if raw.filesystem == expected {
+	if raw.filesystem != "" {
 		return rootfsMountSource{}, rootfsAtomicError("raw filesystem and partition layout are ambiguous", nil)
 	}
 
@@ -108,10 +108,12 @@ func selectRootfsMountSource(
 }
 
 func validateRootfsProbedFilesystem(filesystem Filesystem) error {
-	if filesystem == "" {
-		return nil
+	// A probe can identify a filesystem, such as vfat, that the receiver cannot mount as a root.
+	// Only the separately validated request can select the filesystem passed to mount.
+	if filesystem != "" && !validOSIdentifier(string(filesystem)) {
+		return rootfsAtomicError("probed filesystem type is malformed", nil)
 	}
-	return filesystem.Validate()
+	return nil
 }
 
 func validRootfsBlockIdentity(identity rootfsBlockIdentity) bool {

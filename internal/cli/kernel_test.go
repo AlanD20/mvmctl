@@ -1,7 +1,9 @@
 package cli_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -9,11 +11,38 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"mvmctl/internal/cli"
+	"mvmctl/internal/cli/common"
 	"mvmctl/internal/infra/event"
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/testutil"
 	"mvmctl/pkg/api/inputs"
 )
+
+func TestKernelPullPreservesPublishedIdentityOnDefaultFailure(t *testing.T) {
+	common.BeginOutput(true)
+	t.Cleanup(func() { common.BeginOutput(false) })
+
+	wantErr := errors.New("could not select default kernel")
+	mock := &testutil.MockKernelAPI{KernelPullFunc: func(
+		context.Context, inputs.KernelPullInput, event.OnProgressCallback,
+	) (*model.KernelItem, error) {
+		return &model.KernelItem{ID: "published-kernel"}, wantErr
+	}}
+	cmd := cli.NewKernelCmd(mock, nil)
+	cmd.SetArgs([]string{"pull", "official:6.19.9", "--default"})
+	err := cmd.Execute()
+	require.ErrorIs(t, err, wantErr)
+	var output bytes.Buffer
+	require.ErrorIs(t, common.FinishOutput(&output, err), wantErr)
+	var received struct {
+		Status string           `json:"status"`
+		Data   model.KernelItem `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(output.Bytes(), &received))
+	assert.Equal(t, "partial", received.Status)
+	assert.Equal(t, "published-kernel", received.Data.ID)
+	assert.False(t, received.Data.IsDefault)
+}
 
 // --- NewKernelCmd ---
 // Rationale: NewKernelCmd is the entry point for all kernel CLI operations.

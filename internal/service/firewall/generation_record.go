@@ -15,8 +15,9 @@ var generationBootIDPattern = regexp.MustCompile(
 type generationRecordLifecycle string
 
 const (
-	generationRecordCommitted generationRecordLifecycle = "committed"
-	generationRecordApplying  generationRecordLifecycle = "applying"
+	generationRecordCommitted     generationRecordLifecycle = "committed"
+	generationRecordApplying      generationRecordLifecycle = "applying"
+	generationRecordBootstrapping generationRecordLifecycle = "bootstrapping"
 )
 
 type generationNamespaceIdentity struct {
@@ -142,6 +143,10 @@ func validateGenerationRecord(record generationRecord) error {
 		return err
 	}
 	switch record.lifecycle {
+	case generationRecordBootstrapping:
+		if !record.committed.empty || record.before != nil || record.target != nil {
+			return generationAuthorityError("firewall bootstrap record must describe an empty generation", nil, nil)
+		}
 	case generationRecordCommitted:
 		if record.before != nil || record.target != nil {
 			return generationAuthorityError(

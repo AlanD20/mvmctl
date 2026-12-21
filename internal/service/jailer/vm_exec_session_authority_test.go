@@ -528,6 +528,83 @@ func TestVMExecSessionAuthorityAcquiresVMLocksLexicallyForEitherDirection(t *tes
 	}
 }
 
+func TestBusySessionPairAllowsUnrelatedInstanceAdmission(t *testing.T) {
+	t.Parallel()
+	const independentVMID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		name       string
+		pairSource string
+		pairTarget string
+	}{
+		{name: "single_lifecycle_cancellation"},
+		{name: "pair_busy_source", pairSource: vmExecSessionSourceID, pairTarget: independentVMID},
+		{name: "pair_busy_destination", pairSource: independentVMID, pairTarget: vmExecSessionSourceID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newVMExecSessionAuthorityFixture(t, vmExecSessionSourceID, vmExecSessionDestinationID)
+			independentRecord := cloneInstanceRecord(f.destinationRecord)
+			independentRecord.vmID = independentVMID
+			writeTestAuthorityRecord(t, f.root, independentRecord)
+			caller := testInstanceCaller()
+			held, err := f.authority.reserve(t.Context(), caller, vmExecSessionSourceID, vmExecSessionDestinationID)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, held.Release(context.WithoutCancel(t.Context()))) })
+			waitObserved := f.tree.vmWaitObserved(t, caller.uid, f.sourceKey)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			waitCtx, cancelWait := context.WithCancel(ctx)
+			defer cancelWait()
+			waitResult := make(chan error, 1)
+			go func() {
+				if tc.pairSource == "" {
+					locked, err := f.instances.lockOwnedInstance(waitCtx, caller, vmExecSessionSourceID)
+					waitResult <- errors.Join(err, locked.Release(context.WithoutCancel(waitCtx)))
+					return
+				}
+				pair, err := f.instances.LockActivePair(waitCtx, caller, tc.pairSource, tc.pairTarget)
+				if pair != nil {
+					err = errors.Join(
+						err,
+						pair.source.Release(ctx),
+						pair.destination.Release(ctx),
+						pair.roots.Release(ctx),
+					)
+				}
+				waitResult <- err
+			}()
+			select {
+			case <-waitObserved:
+			case <-ctx.Done():
+				t.Fatal("same-VM operation never reached the contended lock")
+			}
+
+			// The independent VM sorts first in the queued pair. It must remain available while that pair waits.
+			independent, err := f.instances.LockActive(ctx, caller, independentVMID)
+			require.NoError(t, err)
+			assert.Equal(t, independentVMID, independent.snapshot().vmID)
+			require.NoError(t, independent.Release(ctx))
+			if tc.pairSource == "" {
+				cancelWait()
+				require.ErrorIs(t, <-waitResult, context.Canceled)
+				return
+			}
+
+			retired := runtimeStatusCleanedRecord()
+			retired.vmID = vmExecSessionSourceID
+			retired.launchGeneration = f.sourceRecord.launchGeneration
+			retired.cleanupGeneration = retired.launchGeneration
+			retired.retirement = instanceRetirementComplete
+			retired.stoppedRelease = releaseIdentity{}
+			writeTestAuthorityRecord(t, f.root, retired)
+			require.NoError(t, held.Release(ctx))
+			domainErr := errs.AsDomainError(<-waitResult)
+			require.NotNil(t, domainErr)
+			assert.Equal(t, errs.CodeVMNotRunning, domainErr.Code)
+			assert.Equal(t, retired.vmID, domainErr.Entity)
+		})
+	}
+}
+
 func TestVMExecSessionAuthorityReturnsExactImmutableAdmission(t *testing.T) {
 	t.Parallel()
 

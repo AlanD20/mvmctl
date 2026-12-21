@@ -2,6 +2,7 @@ package jailer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +13,87 @@ import (
 
 	"mvmctl/internal/lib/model"
 )
+
+func TestLifecycleRecoveryDiscardsReusedPIDBeforeIndependentCgroupCheck(t *testing.T) {
+	tests := map[string]struct {
+		cgroup     bool
+		membership string
+		locatorErr error
+		wantErr    string
+	}{
+		"absent cgroup": {},
+		"empty cgroup":  {cgroup: true},
+		"occupied cgroup": {
+			cgroup:     true,
+			membership: "4242\n",
+			wantErr:    "stale managed VM cgroup contains unverified processes",
+		},
+		"ambiguous process": {locatorErr: unix.EACCES, wantErr: "observe reopened lifecycle Firecracker process"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			record, err := beginInstanceCleanup(testInstanceCaller(), testActiveInstanceRecord(false))
+			require.NoError(t, err)
+			fixture := newManagedVMCgroupTestFixture(t)
+			if tc.cgroup {
+				fixture.addVMLeaf(record.vmID)
+				fixture.setMembership(record.vmID, tc.membership)
+			}
+			const reopenedFD = 100
+			closeCount := 0
+			reused := record.launch.process
+			reused.startTimeTicks++
+			unexpectedEffect := func(context.Context, int) error {
+				t.Error("recovery acted on the unverified process")
+				return errors.New("unexpected process effect")
+			}
+			admission := lifecycleRecoveryAdmission{
+				processDeps: processRecoveryDeps{
+					pidfdOpen:       func(context.Context, int) (int, error) { return reopenedFD, nil },
+					pidfdAlive:      func(context.Context, int) (bool, error) { return true, nil },
+					descriptorFlags: func(context.Context, int) (int, error) { return unix.FD_CLOEXEC, nil },
+					deriveLocator: func(context.Context, int) (instanceProcessLocator, error) {
+						return reused, tc.locatorErr
+					},
+					terminatePIDFD: unexpectedEffect,
+					waitReapPIDFD:  unexpectedEffect,
+					close: func(_ context.Context, fd int) error {
+						assert.Equal(t, reopenedFD, fd)
+						closeCount++
+						return nil
+					},
+				},
+				identityDeps: processIdentityVerifierDeps{
+					readBootID: func(context.Context) (string, error) { return record.launch.hostBootID, nil },
+				},
+				cgroupDeps: fixture.deps(),
+			}
+
+			processes, cgroup, err := admission.admit(t.Context(), record, nil, nil)
+			defer func() {
+				require.NoError(t, processes.Release(t.Context()))
+				if cgroup != nil {
+					require.NoError(t, closeManagedVMCgroupFDs(
+						t.Context(), cgroup.state.deps, cgroup.state.retained,
+					))
+				}
+				assert.Equal(t, 1, closeCount, "the reopened descriptor must be closed exactly once")
+			}()
+			assert.Equal(t, 1, closeCount, "the reopened descriptor must be closed before admission returns")
+			assert.Equal(t, tc.cgroup, fixture.vmLeafPresent(record.vmID))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				if tc.locatorErr != nil {
+					assert.ErrorIs(t, err, tc.locatorErr)
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, processes)
+			assert.NoError(t, processes.terminateAndReap(t.Context()))
+		})
+	}
+}
 
 func TestVMRootfsExportRootCleanedLifecycleRetriesFailedRetirement(t *testing.T) {
 	// Rationale: the cleaned VM record commits before export retirement. A
@@ -52,7 +134,7 @@ func TestVMRootfsExportRootCleanedLifecycleRetriesFailedRetirement(t *testing.T)
 	// This is the post-commit failure window of Complete: the independent
 	// ImageID lease is still busy although VM lifecycle cleanup is durable.
 	require.Error(t, retireStoppedVMRootfsExport(t.Context(), state, record))
-	lease, err := authority.beginLifecycleCleanup(t.Context(), testInstanceCaller(), testVMID)
+	lease, err := authority.beginLifecycleCleanup(t.Context(), testInstanceCaller(), testVMID, nil)
 	require.Error(t, err, "already-cleaned cleanup must retry retirement and report its remaining failure")
 	assert.Nil(t, lease)
 	retained, err := journal.read(t.Context())
@@ -61,7 +143,7 @@ func TestVMRootfsExportRootCleanedLifecycleRetriesFailedRetirement(t *testing.T)
 	assert.Equal(t, "pause_inflight", retained.Stage)
 	assert.Error(t, requireVMRootfsExportIdle(t.Context(), state, record))
 	require.NoError(t, output.close(t.Context()))
-	lease, err = authority.beginLifecycleCleanup(t.Context(), testInstanceCaller(), testVMID)
+	lease, err = authority.beginLifecycleCleanup(t.Context(), testInstanceCaller(), testVMID, nil)
 	require.NoError(t, err)
 	assert.Nil(t, lease)
 	retained, err = journal.read(t.Context())
@@ -75,7 +157,7 @@ func TestVMRootfsExportRootCleanedLifecycleRetriesFailedRetirement(t *testing.T)
 	assert.Equal(t, progress.ImageID, string(marker))
 	// A subsequent stop is idempotent; it must not recreate data or rewrite
 	// the existing cleaned generation while reconciling the root tombstone.
-	lease, err = authority.beginLifecycleCleanup(t.Context(), testInstanceCaller(), testVMID)
+	lease, err = authority.beginLifecycleCleanup(t.Context(), testInstanceCaller(), testVMID, nil)
 	require.NoError(t, err)
 	assert.Nil(t, lease)
 	after, err := os.ReadFile(recordPath)

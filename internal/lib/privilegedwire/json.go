@@ -156,6 +156,9 @@ func decodeExactObject(
 
 func decodeJSONField[T any](raw json.RawMessage, description string) (T, error) {
 	var zero T
+	if isJSONNull(raw) {
+		return zero, errs.New(errs.CodeValidationFailed, "privileged "+description+" must not be null")
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	decoder.UseNumber()
@@ -183,17 +186,21 @@ func decodeCanonicalJSONField[T any](raw json.RawMessage, description string) (T
 	if err != nil {
 		return zero, errs.WrapMsg(errs.CodeValidationFailed, "encode canonical privileged "+description, err)
 	}
-	if err := requireCanonicalJSONMemberNames(raw, canonical, description); err != nil {
+	if err := requireCanonicalJSONShape(raw, canonical, description); err != nil {
 		return zero, err
 	}
 	return value, nil
 }
 
-func requireCanonicalJSONMemberNames(raw json.RawMessage, canonical json.RawMessage, description string) error {
+func requireCanonicalJSONShape(raw json.RawMessage, canonical json.RawMessage, description string) error {
 	raw = bytes.TrimSpace(raw)
 	canonical = bytes.TrimSpace(canonical)
 	if len(raw) == 0 || len(canonical) == 0 {
 		return errs.New(errs.CodeValidationFailed, "privileged "+description+" is empty")
+	}
+	// encoding/json leaves non-nullable values at their zero value when given null.
+	if isJSONNull(raw) && !isJSONNull(canonical) {
+		return errs.New(errs.CodeValidationFailed, "privileged "+description+" contains an unexpected null")
 	}
 	if raw[0] == '{' && canonical[0] == '{' {
 		return requireCanonicalJSONObjectNames(raw, canonical, description)
@@ -221,7 +228,7 @@ func requireCanonicalJSONObjectNames(raw json.RawMessage, canonical json.RawMess
 				fmt.Sprintf("unknown JSON field %q in privileged %s", field, description),
 			)
 		}
-		if err := requireCanonicalJSONMemberNames(rawValue, canonicalValue, description); err != nil {
+		if err := requireCanonicalJSONShape(rawValue, canonicalValue, description); err != nil {
 			return err
 		}
 	}
@@ -249,7 +256,7 @@ func requireCanonicalJSONArrayNames(raw json.RawMessage, canonical json.RawMessa
 		return errs.New(errs.CodeValidationFailed, "privileged "+description+" changed array shape during decoding")
 	}
 	for index := range rawItems {
-		if err := requireCanonicalJSONMemberNames(rawItems[index], canonicalItems[index], description); err != nil {
+		if err := requireCanonicalJSONShape(rawItems[index], canonicalItems[index], description); err != nil {
 			return err
 		}
 	}

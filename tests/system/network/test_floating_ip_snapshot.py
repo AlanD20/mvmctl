@@ -1,6 +1,8 @@
 """Full-memory restore keeps guest state but inherits no floating-IP authority."""
 
 import os
+import re
+import subprocess
 
 import pytest
 
@@ -14,42 +16,116 @@ pytestmark = [
 ]
 
 
+def _capture_request_id(capture):
+    stderr = capture["stderr"]
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode(errors="replace")
+    prefix = "Snapshot request ID: "
+    ids = [line.removeprefix(prefix) for line in (stderr or "").splitlines()
+           if line.startswith(prefix)]
+    assert len(ids) <= 1, ids
+    if not ids:
+        return None
+    identifier = ids[0]
+    assert re.fullmatch(r"[0-9a-f]{64}", identifier), identifier
+    assert identifier not in capture["prior_ids"], identifier
+    return identifier
+
+
+def _capture_receipt(capture, item):
+    source = capture["source"]
+    assert (item["name"], item["source_vm_id"], item["source_vm_name"], item["network_id"]) == (
+        capture["name"], source["id"], source["name"], source["network_id"],
+    ), item
+    identifier = item["id"]
+    assert re.fullmatch(r"[0-9a-f]{64}", identifier), item
+    assert identifier not in capture["prior_ids"], item
+    request_id = _capture_request_id(capture)
+    assert request_id is None or identifier == request_id, item
+    fields = ("id", "name", "source_vm_id", "source_vm_name", "network_id", "created_at",
+              "snapshot_dir", "memory_file", "state_file", "rootfs_file")
+    assert all(isinstance(item[key], str) and item[key] for key in fields), item
+    return {key: item[key] for key in fields}
+
+
+def _restore_binding(restore, item):
+    binding = _tcp_vm_binding(item)
+    assert binding["name"] == restore["name"], binding
+    assert binding["id"] not in restore["prior_ids"], binding
+    assert all(binding[key] == value for key, value in restore["endpoint"].items()), binding
+    return binding
+
+
+def _matching_rows(runner, domain, name, identifier):
+    # Include rows whose names could shadow an exact-ID removal selector.
+    return [item for item in _tcp_data(runner, domain, "ls", kind=list)
+            if item["name"] in (name, identifier) or item["id"] == identifier]
+
+
+def _remove_restore(runner, restore):
+    receipt = restore["receipt"]
+    identifier = receipt["id"] if receipt is not None else None
+    name = restore["name"]
+    matches = _matching_rows(runner, "vm", name, identifier)
+    assert len(matches) == 1, f"expected one public restore record for {name}: {matches}"
+    observed = _restore_binding(restore, matches[0])
+    assert receipt is None or observed == receipt, (receipt, observed)
+    identifier = observed["id"]
+    current = _matching_rows(runner, "vm", name, identifier)
+    assert len(current) == 1 and _restore_binding(restore, current[0]) == observed, current
+    restore["receipt"] = observed
+    _run_mvm(runner, "vm", "rm", identifier, "--force", timeout=120)
+    remaining = _matching_rows(runner, "vm", name, identifier)
+    assert not remaining, remaining
+
+
+def _remove_capture(runner, capture):
+    receipt = capture["receipt"]
+    identifier = receipt["id"] if receipt is not None else _capture_request_id(capture)
+    name = capture["name"]
+    matches = _matching_rows(runner, "snapshot", name, identifier)
+    observed = None
+    if matches:
+        assert len(matches) == 1, matches
+        observed = _capture_receipt(capture, matches[0])
+        assert receipt is None or observed == receipt, (receipt, observed)
+        identifier = observed["id"]
+    assert identifier is not None, f"capture has no public record or request ID: {name}"
+    current = _matching_rows(runner, "snapshot", name, identifier)
+    if observed is not None:
+        assert len(current) == 1 and _capture_receipt(capture, current[0]) == observed, current
+    else:
+        assert not current, current
+    # The request ID can remove a protected capture whose caller projection was lost.
+    _run_mvm(runner, "snapshot", "rm", identifier, "--force", timeout=120)
+    remaining = _matching_rows(runner, "snapshot", name, identifier)
+    assert not remaining, remaining
+
+
 @pytest.fixture
 def snapshot_journey(runner_vm):
     journey = FloatingIPJourney(runner_vm)
-    capture = {"name": f"fip-capture-{journey.suffix}", "id": None, "restored": None, "source_id": None}
+    attempts = {}
     try:
-        yield journey, capture
+        yield journey, attempts
     finally:
         errors = []
-        # Release the exact restored reference before removing the memory capture.
+        restore = attempts.get("restore")
+        capture = attempts.get("capture")
         try:
-            if capture["restored"] is not None:
-                restored = capture["restored"]
-                matches = [vm for vm in _tcp_data(runner_vm, "vm", "ls", kind=list)
-                           if vm["name"] == restored["name"]]
-                if matches:
-                    assert len(matches) == 1 and _tcp_vm_binding(matches[0]) == restored, matches
-                    _run_mvm(runner_vm, "vm", "rm", restored["id"], "--force", timeout=120)
-                assert all(vm["id"] != restored["id"] for vm in
-                           _tcp_data(runner_vm, "vm", "ls", kind=list))
+            if restore is not None:
+                _remove_restore(runner_vm, restore)
         except Exception as exc:
-            errors.append(f"restored VM cleanup: {exc}")
-        try:
-            if capture["id"] is None and capture["source_id"] is not None:
-                matches = [item for item in _tcp_data(runner_vm, "snapshot", "ls", kind=list)
-                           if item["name"] == capture["name"]]
-                assert len(matches) <= 1, matches
-                if matches:
-                    assert matches[0]["source_vm_id"] == capture["source_id"], matches
-                    assert matches[0]["id"] not in {item["id"] for item in journey.before["snapshot"]}
-                    capture["id"] = matches[0]["id"]
-            if capture["id"] is not None:
-                _run_mvm(runner_vm, "snapshot", "rm", capture["id"], "--force", timeout=120)
-            assert all(item["name"] != capture["name"] for item in
-                       _tcp_data(runner_vm, "snapshot", "ls", kind=list))
-        except Exception as exc:
-            errors.append(f"snapshot cleanup: {exc}")
+            errors.append(
+                f"restore cleanup unresolved for VM {restore['name']} "
+                f"from capture {restore['snapshot_id']}; capture retained: {exc}"
+            )
+        else:
+            try:
+                if capture is not None:
+                    _remove_capture(runner_vm, capture)
+            except Exception as exc:
+                errors.append(f"capture cleanup unresolved for {capture['name']}: {exc}")
         try:
             journey.cleanup()
         except Exception as exc:
@@ -62,7 +138,7 @@ def test_memory_restore_requires_fresh_current_incarnation_grants(snapshot_journ
     assert os.getuid() > 0 and os.geteuid() == os.getuid(), (
         "run as the enrolled non-root qualification operator"
     )
-    journey, capture = snapshot_journey
+    journey, attempts = snapshot_journey
     network = journey.network("snapshot")
     probe = journey.vm("probe", network)
     source = journey.vm("captured", network)
@@ -82,23 +158,24 @@ def test_memory_restore_requires_fresh_current_incarnation_grants(snapshot_journ
     marker = f"snapshot-memory-{journey.suffix}"
     _run_mvm(journey.runner, "exec", source["binding"]["id"], "--user", "root", "--",
              f"printf '%s' '{marker}' > /root/fip-snapshot-marker && sync")
-    capture["source_id"] = source["binding"]["id"]
-    result = _run_mvm(journey.runner, "snapshot", "create", source["binding"]["id"],
-                      "--name", capture["name"], "--json", check=False, timeout=240)
-    intents = [line.removeprefix("Snapshot request ID: ") for line in result.stderr.splitlines()
-               if line.startswith("Snapshot request ID: ")]
-    assert len(intents) <= 1, result.stderr
-    if intents:
-        capture["id"] = intents[0]
+    capture_name = f"fip-capture-{journey.suffix}"
+    snapshots = journey.before["snapshot"] + _tcp_data(journey.runner, "snapshot", "ls", kind=list)
+    assert all(item["name"] != capture_name for item in snapshots), capture_name
+    capture = attempts["capture"] = {
+        "name": capture_name, "source": source["binding"], "stderr": None, "receipt": None,
+        "prior_ids": {item["id"] for item in snapshots},
+    }
+    try:
+        result = _run_mvm(journey.runner, "snapshot", "create", source["binding"]["id"],
+                          "--name", capture_name, "--json", check=False, timeout=240)
+    except subprocess.TimeoutExpired as exc:
+        capture["stderr"] = exc.stderr
+        raise
+    capture["stderr"] = result.stderr
     assert result.returncode == 0, (result.stdout, result.stderr)
     captured = _json_success_data(result.stdout, dict)
-    assert captured["name"] == capture["name"]
-    assert captured["source_vm_id"] == source["binding"]["id"]
-    assert captured["id"] not in {item["id"] for item in journey.before["snapshot"]}
-    if capture["id"] is not None:
-        assert captured["id"] == capture["id"]
-    capture["id"] = captured["id"]
-    assert captured["memory_file"] and captured["state_file"] and captured["rootfs_file"]
+    capture["receipt"] = _capture_receipt(capture, captured)
+    snapshot_id = captured["id"]
     _assert_tcp_peer(journey.runner, source)
     journey.stale_alias(source, resource, previous=stale)
     journey.flow(probe, source, log, resource["ipv4"], allowed=True)
@@ -114,19 +191,20 @@ def test_memory_restore_requires_fresh_current_incarnation_grants(snapshot_journ
                             "--network", network["id"])
         assert retired["state"] == "revoked" and retired["revision"] > grant["revision"], retired
     name = f"fip-restored-{journey.suffix}"
-    journey.vms[name] = (network["id"], None)  # Retain intent before restore effects.
+    vms = journey.before["vm"] + _tcp_data(journey.runner, "vm", "ls", kind=list)
+    assert all(item["name"] != name for item in vms), name
+    # The CLI assigns the VM ID internally. Keep the exact attempted name and endpoint.
+    restore = attempts["restore"] = {
+        "name": name, "snapshot_id": snapshot_id, "receipt": None,
+        "endpoint": {key: source["binding"][key] for key in ("network_id", "ipv4", "mac")},
+        "prior_ids": {item["id"] for item in vms} | {source["binding"]["id"]},
+    }
     restored_items = _json_success_data(_run_mvm(
-        journey.runner, "snapshot", "restore", capture["id"], name, "--resume", "--json", timeout=180,
+        journey.runner, "snapshot", "restore", snapshot_id, name, "--resume", "--json", timeout=180,
     ).stdout, list)
     assert len(restored_items) == 1, restored_items
-    binding = _tcp_vm_binding(restored_items[0])
-    capture["restored"] = binding
-    journey.vms[name] = (network["id"], binding)
-    assert binding["name"] == name and binding["id"] != source["binding"]["id"]
-    for key in ("network_id", "ipv4", "mac"):
-        assert binding[key] == source["binding"][key], (binding, source)
-    matches = [item for item in _tcp_data(journey.runner, "vm", "ls", kind=list)
-               if item["id"] == binding["id"] or item["name"] == name]
+    binding = restore["receipt"] = _restore_binding(restore, restored_items[0])
+    matches = _matching_rows(journey.runner, "vm", name, binding["id"])
     assert len(matches) == 1 and _tcp_vm_binding(matches[0]) == binding, matches
     current = matches[0]
     restored = {"binding": binding, "pid": current["pid"],

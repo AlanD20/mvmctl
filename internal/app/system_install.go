@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"slices"
-	"strings"
 
 	"mvmctl/internal/core/host"
 	"mvmctl/internal/infra"
@@ -25,29 +23,9 @@ type systemInstallDeps struct {
 	installSystemBinary func(context.Context) (bool, error)
 }
 
-// IsHostInstallSystemBinaryInvocation reserves every argument sequence that
-// selects the administrator bootstrap command. Validation remains exact inside
-// RunHostInstallSystemBinary so malformed invocations cannot fall through to
-// normal application initialization.
-func IsHostInstallSystemBinaryInvocation(args []string) bool {
-	return reservesHostCommand(args, "install-system")
-}
-
-// reservesHostCommand only routes a reserved operation. Its parser decides whether the arguments are valid.
-func reservesHostCommand(args []string, action string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	leadingFlag := strings.HasPrefix(args[0], "-")
-	for index, arg := range args {
-		if arg == "help" {
-			return false
-		}
-		if arg == "host" {
-			return (index == 0 || leadingFlag) && slices.Contains(args[index+1:], action)
-		}
-	}
-	return false
+// IsExactHostInstallSystemBinaryInvocation identifies the bootstrap that runs before Cobra.
+func IsExactHostInstallSystemBinaryInvocation(args []string) bool {
+	return len(args) == 2 && args[0] == "host" && args[1] == "install-system"
 }
 
 // RunHostInstallSystemBinary performs and reports the minimal administrator
@@ -67,7 +45,7 @@ func hostInstallSystemBinary(
 	args []string,
 	deps systemInstallDeps,
 ) (bool, error) {
-	if len(args) != 2 || args[0] != "host" || args[1] != "install-system" {
+	if !IsExactHostInstallSystemBinaryInvocation(args) {
 		return false, errs.New(
 			errs.CodeValidationFailed,
 			"host install-system accepts no flags or arguments",

@@ -60,6 +60,7 @@ type stagedImageRecovery struct {
 	ResultRootfs     *stagedImageIdentity              `json:"result_rootfs,omitempty"`
 	PublicationLeaf  string                            `json:"publication_leaf,omitempty"`
 	Publication      *stagedImageIdentity              `json:"publication,omitempty"`
+	LocalImport      *localImportRecovery              `json:"local_import,omitempty"`
 }
 
 func stagedInfoIdentity(info os.FileInfo) (stagedImageIdentity, error) {
@@ -131,7 +132,9 @@ func (stage *stagedImage) lockStaging(ctx context.Context, create bool) error {
 	return nil
 }
 
-func (stage *stagedImage) prepareRecovery(ctx context.Context, osType string, deblob, shrink bool) error {
+func (stage *stagedImage) prepareRecovery(
+	ctx context.Context, osType string, deblob, shrink bool, local *localImportRecovery,
+) error {
 	plan := loopmountsvc.ImageOptimizePlan{Shrink: shrink}
 	if deblob {
 		plan.DeblobOS = &osType
@@ -166,7 +169,7 @@ func (stage *stagedImage) prepareRecovery(ctx context.Context, osType string, de
 		Version: 1, SourcePath: stage.sourcePath, SourceFilesystem: stage.request.Filesystem,
 		Source: source, SourceDirectory: sourceDirectory, StageDirectory: stageDirectory,
 		InitialRootfs: stage.rootfsIdentity, OSType: osType, FinalPlan: plan,
-		Request: request, Phase: stagedPhaseOperation,
+		Request: request, Phase: stagedPhaseOperation, LocalImport: local,
 	}
 	return stage.saveRecovery(ctx)
 }
@@ -180,12 +183,15 @@ func sameStagedPlan(left, right loopmountsvc.ImageOptimizePlan) bool {
 		(left.DeblobOS == nil || *left.DeblobOS == *right.DeblobOS)
 }
 
-func (stage *stagedImage) loadRecovery(ctx context.Context) (returnErr error) {
+func (stage *stagedImage) loadRecovery(ctx context.Context) error {
 	record, identity, err := readStagedRecovery(ctx, stage.root)
 	if err != nil {
 		return err
 	}
 	if err := stage.admitRecovery(*record); err != nil {
+		return err
+	}
+	if err := stage.sealRecovery(ctx, identity); err != nil {
 		return err
 	}
 	stage.recovery = record
@@ -195,6 +201,38 @@ func (stage *stagedImage) loadRecovery(ctx context.Context) (returnErr error) {
 	stage.directoryMade = true
 	stage.request.Filesystem = record.SourceFilesystem
 	stage.request.ExpectedImageBytes = uint64(record.Source.Size)
+	return nil
+}
+
+// Recovery may see a rename whose directory sync failed. Seal the exact manifest under the staging lock
+// before its phase can drive another receiver request, an image exchange, or terminal cleanup.
+func (stage *stagedImage) sealRecovery(ctx context.Context, expected stagedImageIdentity) (returnErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	file, err := stage.root.OpenFile(stagedRecoveryLeaf, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "open exact image recovery record for sync", err)
+	}
+	defer func() { returnErr = errors.Join(returnErr, file.Close()) }()
+	identity, err := stagedFileIdentity(file)
+	if err != nil || identity != expected {
+		return errs.WrapMsg(errs.CodeImageError, "image recovery record changed before sync", err)
+	}
+	if err := file.Sync(); err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "sync reopened image recovery record", err)
+	}
+	if err := syncStagedDirectory(ctx, stage.root); err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "sync reopened image recovery publication", err)
+	}
+	info, err := stage.root.Lstat(stagedRecoveryLeaf)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "reinspect synced image recovery record", err)
+	}
+	identity, err = stagedInfoIdentity(info)
+	if err != nil || identity != expected {
+		return errs.WrapMsg(errs.CodeImageError, "image recovery record changed during sync", err)
+	}
 	return nil
 }
 
@@ -388,6 +426,9 @@ func (stage *stagedImage) saveRecovery(ctx context.Context) (returnErr error) {
 
 func (stage *stagedImage) resumeOptimization(ctx context.Context) error {
 	record := stage.recovery
+	if err := record.checkLocalSource(); err != nil {
+		return err
+	}
 	if record.Phase == stagedPhasePublished {
 		_, err := stage.root.Lstat("rootfs.img")
 		if errors.Is(err, os.ErrNotExist) {
@@ -425,6 +466,9 @@ func (stage *stagedImage) resumeOptimization(ctx context.Context) error {
 			record.Result = nil
 			record.ResultRootfs = nil
 			if err := stage.saveRecovery(ctx); err != nil {
+				return err
+			}
+			if err := record.checkLocalSource(); err != nil {
 				return err
 			}
 			continue
@@ -467,6 +511,48 @@ func syncStagedDirectory(ctx context.Context, root *os.Root) error {
 		return errs.WrapMsg(errs.CodeImageError, "open staging directory for sync", err)
 	}
 	return errors.Join(directory.Sync(), directory.Close())
+}
+
+// requireUnrecordedStaging admits only this attempt's staging copy and lock for pre-start cleanup.
+func (stage *stagedImage) requireUnrecordedStaging(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !stage.directoryMade || !stage.rootfsMade || !stage.lockMade || stage.manifestMade {
+		return errs.New(errs.CodeImageError, "pre-start cleanup requires newly owned image staging")
+	}
+	info, err := stage.parent.Lstat(stage.request.ImageID)
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "inspect image staging before pre-start cleanup", err)
+	}
+	identity, err := stagedInfoIdentity(info)
+	if err != nil || !stage.directoryIdentity.sameNode(identity) {
+		return errs.WrapMsg(errs.CodeImageError, "image staging directory changed before pre-start cleanup", err)
+	}
+	directory, err := stage.root.Open(".")
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "open staging directory before pre-start cleanup", err)
+	}
+	names, readErr := directory.Readdirnames(3)
+	if errors.Is(readErr, io.EOF) {
+		readErr = nil
+	}
+	if err := errors.Join(readErr, directory.Close()); err != nil || len(names) != 2 {
+		return errs.WrapMsg(errs.CodeImageError, "image staging has unexpected contents before pre-start cleanup", err)
+	}
+	info, err = stage.root.Lstat("rootfs.img")
+	if err != nil {
+		return errs.WrapMsg(errs.CodeImageError, "inspect staging copy before pre-start cleanup", err)
+	}
+	identity, err = stagedInfoIdentity(info)
+	if err != nil || identity != stage.rootfsIdentity {
+		return errs.WrapMsg(errs.CodeImageError, "image staging copy changed before pre-start cleanup", err)
+	}
+	lock, err := stagedFileIdentity(stage.lock)
+	if err != nil || !lock.callerFile() || lock.Size != 0 {
+		return errs.WrapMsg(errs.CodeImageError, "image staging lock changed before pre-start cleanup", err)
+	}
+	return stage.requireKnownLeaf(stagedLockLeaf, lock)
 }
 
 func (stage *stagedImage) requireKnownLeaf(name string, identity stagedImageIdentity) error {

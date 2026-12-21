@@ -26,12 +26,14 @@ type vmVolumeResourceSpec struct {
 	expectedBytes uint64
 	access        vmVolumeAccess
 	cacheType     string
+	shareable     bool
 }
 
 type pinnedVMVolumeResource struct {
-	spec     vmVolumeResourceSpec
-	fd       int
-	identity managedVMConfigStat
+	spec         vmVolumeResourceSpec
+	guestDriveID string
+	fd           int
+	identity     managedVMConfigStat
 }
 
 // vmVolumeResourceLease pins resource identity only; it grants no mount or storage-allocation authority.
@@ -52,25 +54,6 @@ type vmVolumeResourceState struct {
 	releaseErr    error
 }
 
-func newVMVolumeResourceSpec(
-	id string,
-	format model.VolumeFormat,
-	expectedBytes uint64,
-	access vmVolumeAccess,
-	cacheType string,
-) (vmVolumeResourceSpec, error) {
-	if format != model.VolumeFormatRaw {
-		return vmVolumeResourceSpec{}, managedVMResourceValidationError("managed data volumes must use raw format")
-	}
-	spec := vmVolumeResourceSpec{
-		id: vmVolumeResourceID(id), expectedBytes: expectedBytes, access: access, cacheType: cacheType,
-	}
-	if err := validateVMVolumeResourceSpec(spec); err != nil {
-		return vmVolumeResourceSpec{}, err
-	}
-	return spec, nil
-}
-
 func validateVMVolumeResourceSpec(spec vmVolumeResourceSpec) error {
 	if !isCanonicalManagedResourceID(string(spec.id), 64) {
 		return managedVMResourceValidationError("managed volume ID must be 64 lowercase hexadecimal characters")
@@ -78,6 +61,9 @@ func validateVMVolumeResourceSpec(spec vmVolumeResourceSpec) error {
 	// This is file-offset representability, not an approved product capacity ceiling.
 	if spec.expectedBytes == 0 || spec.expectedBytes > math.MaxInt64 {
 		return managedVMResourceValidationError("managed raw volume requires a positive representable logical size")
+	}
+	if spec.shareable && spec.access != vmVolumeReadOnly {
+		return managedVMResourceValidationError("only a read-only volume may be shared")
 	}
 	switch spec.access {
 	case vmVolumeReadOnly, vmVolumeReadWrite:

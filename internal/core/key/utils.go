@@ -11,6 +11,8 @@ import (
 	"strings"
 	"unicode"
 
+	"golang.org/x/crypto/ssh"
+
 	"mvmctl/internal/lib/model"
 	"mvmctl/internal/lib/system"
 	"mvmctl/pkg/errs"
@@ -41,20 +43,24 @@ func checkDependencies() error {
 	return nil
 }
 
-// ReadPubKeyContents extracts public key content strings from a list of SSHKeyItem.
-func ReadPubKeyContents(keys []*model.SSHKeyItem) ([]string, error) {
-	var contents []string
+// ReadSelectedPublicKeys reads the exact selected keys for guest provisioning.
+func ReadSelectedPublicKeys(ctx context.Context, keys []*model.SSHKeyItem) ([]string, error) {
+	contents := make([]string, 0, len(keys))
 	for _, k := range keys {
-		if k.PublicKeyPath == "" {
-			continue
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		if _, err := os.Stat(k.PublicKeyPath); err == nil {
-			data, err := os.ReadFile(k.PublicKeyPath)
-			if err != nil {
-				return nil, errs.New(errs.CodeKeyError, fmt.Sprintf("Failed to read public key file: %v", err))
-			}
-			contents = append(contents, strings.TrimSpace(string(data)))
+		content, err := readPubKeyFile(k.PublicKeyPath)
+		if err != nil {
+			return nil, err
 		}
+		public, _, _, rest, err := ssh.ParseAuthorizedKey([]byte(content))
+		if err != nil || len(rest) != 0 || strings.ContainsAny(content, "\r\n") ||
+			ssh.FingerprintSHA256(public) != k.ID {
+			return nil, errs.New(errs.CodeKeyError, "selected public key differs from its catalog fingerprint",
+				errs.WithClass(errs.ClassConflict), errs.WithEntity(k.ID))
+		}
+		contents = append(contents, content)
 	}
 	return contents, nil
 }

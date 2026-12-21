@@ -56,14 +56,33 @@ func (lease *cleanupLease) recoverProductionTopology(ctx context.Context) error 
 	if err != nil || retained {
 		return err
 	}
-	owner, err := state.vmLock.retainTopologyAuthority(ctx)
+	hold, err := retainLifecyclePriorBootHold(ctx, state.vmLock)
 	if err != nil {
 		return err
 	}
-	hold, err := owner.transferProductionHold(ctx)
-	if err != nil {
-		return appendInstanceOperationError(err, "release rejected recovery topology hold",
-			owner.Release(context.WithoutCancel(ctx)))
+	if state.record.topologyCheckpoint != nil {
+		observed, err := network.ObserveVMTopology(ctx, hold, state.record.networkPlacement)
+		if err == nil && state.record.hasUntouchedTopology(observed) {
+			err = network.VerifyUnusedVMTopology(ctx, hold)
+			if err == nil && state.record.networkPlacement == model.VMNetworkPlacementNetworkless {
+				state.networklessCleaned = true
+			}
+			return appendInstanceOperationError(
+				err,
+				"release untouched topology hold",
+				hold.Release(context.WithoutCancel(ctx)),
+			)
+		}
+		if err == nil && observed.Generation != state.record.launchGeneration {
+			err = instanceStateError(state.record.vmID, "topology differs from launch and predecessor authority")
+		}
+		if err != nil {
+			return appendInstanceOperationError(
+				err,
+				"release rejected recovery topology hold",
+				hold.Release(context.WithoutCancel(ctx)),
+			)
+		}
 	}
 	switch state.record.launch.networkPlacement {
 	case model.VMNetworkPlacementManaged:

@@ -3,6 +3,7 @@ package config_test
 import (
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -236,9 +237,18 @@ func TestValidateCgroupDefaults_Boundaries(t *testing.T) {
 		value   any
 		wantErr string
 	}{
-		"headroom_zero":        {key: "cgroup_vmm_headroom_mib", value: 0},
-		"headroom_negative":    {key: "cgroup_vmm_headroom_mib", value: -1, wantErr: "non-negative"},
-		"swap_zero":            {key: "cgroup_swap_max_bytes", value: 0},
+		"headroom_zero":     {key: "cgroup_vmm_headroom_mib", value: 0},
+		"headroom_negative": {key: "cgroup_vmm_headroom_mib", value: -1, wantErr: "non-negative"},
+		"swap_zero":         {key: "cgroup_swap_max_bytes", value: 0},
+		"headroom_overflow": {
+			key: "cgroup_vmm_headroom_mib", value: int64(1 << 43), wantErr: "memory.high byte range",
+		},
+		"swap_unaligned":       {key: "cgroup_swap_max_bytes", value: os.Getpagesize() + 1, wantErr: "host page size"},
+		"swap_one_page":        {key: "cgroup_swap_max_bytes", value: os.Getpagesize()},
+		"ordinary_below":       {key: "vsock_port", value: 10789},
+		"guest_control":        {key: "vsock_port", value: 10790, wantErr: "reserved for Guest Control"},
+		"ordinary_above":       {key: "vsock_port", value: 10791},
+		"fractional_port":      {key: "vsock_port", value: 10791.5, wantErr: "whole integer"},
 		"swap_negative":        {key: "cgroup_swap_max_bytes", value: -1, wantErr: "non-negative"},
 		"cpu_weight_minimum":   {key: "cgroup_cpu_weight", value: 1},
 		"cpu_weight_maximum":   {key: "cgroup_cpu_weight", value: 10000},

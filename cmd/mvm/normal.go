@@ -13,27 +13,30 @@ import (
 )
 
 func runCLI() int {
-	common.BeginOutput(cli.RequestsStructuredOutput(os.Args[1:]))
+	rootCmd, structured := cli.PrepareInvocation(os.Args[1:])
+	common.BeginOutput(structured)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	op, cleanup, err := app.Initialize(ctx)
-	if err != nil {
-		if common.StructuredOutput() {
-			if outputErr := common.FinishOutput(os.Stdout, err); outputErr != nil {
-				return 1
+	if rootCmd == nil {
+		op, cleanup, err := app.Initialize(ctx)
+		if err != nil {
+			if common.StructuredOutput() {
+				if outputErr := common.FinishOutput(os.Stdout, err); outputErr != nil {
+					return 1
+				}
+			} else {
+				slog.Error("initialization failed", "error", err)
 			}
-		} else {
-			slog.Error("initialization failed", "error", err)
+			return 1
 		}
-		return 1
-	}
-	if cleanup != nil {
-		defer cleanup()
+		if cleanup != nil {
+			defer cleanup()
+		}
+		rootCmd = cli.NewRootCmd(op)
 	}
 
-	rootCmd := cli.NewRootCmd(op)
-	err = rootCmd.ExecuteContext(ctx)
+	err := rootCmd.ExecuteContext(ctx)
 	if common.StructuredOutput() {
 		if common.FinishOutput(os.Stdout, err) != nil {
 			return 1

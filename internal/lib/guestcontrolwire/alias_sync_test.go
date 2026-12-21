@@ -6,9 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"mvmctl/internal/lib/guestcontrolwire"
+
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
-	"mvmctl/internal/lib/guestcontrolwire"
 )
 
 func aliasSnapshot() guestcontrolwire.FloatingIPAliasSnapshot {

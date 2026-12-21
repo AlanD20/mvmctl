@@ -24,19 +24,30 @@ func BeginPolicyChange(
 	return beginPolicyChange(ctx, mutation, binding, generationAdmission{})
 }
 
-// BeginNetworkRemoval retains exact committed firewall authority without bootstrapping,
-// rebinding or replaying a generation during removal admission.
-func BeginNetworkRemoval(
+// BeginEndpointAbsenceCheck retains committed, current firewall authority without replaying kernel mutations.
+func BeginEndpointAbsenceCheck(
 	ctx context.Context, mutation *authorityfs.NetworkMutation, binding PolicyBinding,
 ) (*MutationLease, error) {
 	return beginPolicyChange(ctx, mutation, binding, generationAdmission{committedOnly: true})
 }
 
+// BeginNetworkRemoval retains exact committed or proved pristine firewall authority without
+// bootstrapping, rebinding or replaying a generation during removal admission.
+func BeginNetworkRemoval(
+	ctx context.Context, mutation *authorityfs.NetworkMutation, binding PolicyBinding, allowPristine bool,
+) (*MutationLease, error) {
+	return beginPolicyChange(ctx, mutation, binding, generationAdmission{
+		committedOnly: true, allowPristine: allowPristine,
+	})
+}
+
 // BeginHistoricalNetworkRemoval also admits a verified dormant firewall projection without publishing it.
 func BeginHistoricalNetworkRemoval(
-	ctx context.Context, mutation *authorityfs.NetworkMutation, binding PolicyBinding,
+	ctx context.Context, mutation *authorityfs.NetworkMutation, binding PolicyBinding, allowPristine bool,
 ) (*MutationLease, error) {
-	return beginPolicyChange(ctx, mutation, binding, generationAdmission{committedOnly: true, inspectPriorBoot: true})
+	return beginPolicyChange(ctx, mutation, binding, generationAdmission{
+		committedOnly: true, inspectPriorBoot: true, allowPristine: allowPristine,
+	})
 }
 
 func beginPolicyChange(
@@ -71,6 +82,11 @@ func (lease *MutationLease) ActivateNetworkRemoval(ctx context.Context) error {
 	if state.pendingRemoval != nil {
 		return state.replayPendingNetworkRemoval(ctx)
 	}
+	return state.retirePendingPriorBoot(ctx)
+}
+
+// CALLER MUST HOLD: state.mu and admit the exact retirement before publishing the reset.
+func (state *mutationLeaseState) retirePendingPriorBoot(ctx context.Context) error {
 	if !state.pendingPriorBoot {
 		return nil
 	}
@@ -428,6 +444,12 @@ func (lease *MutationLease) RemoveNetwork(ctx context.Context, network NetworkIn
 	}
 	if err := state.requireRemovableNetwork(network); err != nil {
 		return err
+	}
+	if state.persistent.state.pristine != nil {
+		if !state.removalAdmitted {
+			return generationAuthorityError("pristine firewall removal has not admitted effects", nil, nil)
+		}
+		return verifyExactCommittedGeneration(ctx, state.network.kernel, state.compiled)
 	}
 	return state.applyIntent(ctx, networkRemovalTarget(state.intent, network.NetworkID))
 }

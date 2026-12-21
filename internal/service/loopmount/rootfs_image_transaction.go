@@ -126,13 +126,9 @@ func (transaction *imageShrinkTransaction) load(ctx context.Context) (returnErr 
 		return rootfsAtomicError("open durable image shrink record", err)
 	}
 	defer func() { returnErr = appendRootfsCleanupError(returnErr, "close image shrink record", unix.Close(fd)) }()
-	var before unix.Stat_t
-	if err := unix.Fstat(fd, &before); err != nil {
-		return rootfsAtomicError("inspect durable image shrink record", err)
-	}
-	if before.Mode != unix.S_IFREG|0600 || before.Uid != 0 || before.Gid != 0 || before.Nlink != 1 ||
-		before.Size <= 0 || before.Size > maxImageTransactionBytes {
-		return rootfsAtomicError("durable image shrink record has unsafe metadata", nil)
+	before, err := inspectImageTransactionRecord(ctx, fd)
+	if err != nil {
+		return err
 	}
 	data := make([]byte, int(before.Size))
 	n, err := unix.Pread(fd, data, 0)
@@ -149,12 +145,6 @@ func (transaction *imageShrinkTransaction) load(ctx context.Context) (returnErr 
 	canonical, err := json.Marshal(record)
 	if err != nil || !bytes.Equal(data, canonical) {
 		return rootfsAtomicError("durable image shrink record is not canonical", err)
-	}
-	var after unix.Stat_t
-	if err := unix.Fstat(fd, &after); err != nil || before.Dev != after.Dev || before.Ino != after.Ino ||
-		before.Mode != after.Mode || before.Uid != after.Uid || before.Gid != after.Gid ||
-		before.Nlink != after.Nlink || before.Size != after.Size || before.Mtim != after.Mtim || before.Ctim != after.Ctim {
-		return rootfsAtomicError("durable image shrink record changed during admission", err)
 	}
 	request, err := json.Marshal(transaction.request)
 	if err != nil {
@@ -177,7 +167,46 @@ func (transaction *imageShrinkTransaction) load(ctx context.Context) (returnErr 
 	default:
 		return rootfsAtomicError("durable image shrink phase is unknown", nil)
 	}
+	if err := sealImageTransactionRecord(ctx, transaction.directoryFD, transaction.leaf, fd, before); err != nil {
+		return err
+	}
 	transaction.record = &record
+	return nil
+}
+
+func inspectImageTransactionRecord(ctx context.Context, fd int) (unix.Stat_t, error) {
+	var stat unix.Stat_t
+	if err := ctx.Err(); err != nil {
+		return stat, rootfsAtomicError("image transaction record context ended", err)
+	}
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return stat, rootfsAtomicError("inspect image transaction record", err)
+	}
+	if stat.Mode != unix.S_IFREG|0600 || stat.Uid != 0 || stat.Gid != 0 || stat.Nlink != 1 ||
+		stat.Size <= 0 || stat.Size > maxImageTransactionBytes {
+		return stat, rootfsAtomicError("image transaction record has unsafe metadata", nil)
+	}
+	return stat, nil
+}
+
+// A previous rename may be visible even when its directory sync failed.
+func sealImageTransactionRecord(ctx context.Context, directoryFD int, leaf string, fd int, before unix.Stat_t) error {
+	if err := ctx.Err(); err != nil {
+		return rootfsAtomicError("image transaction seal context ended", err)
+	}
+	if err := unix.Fsync(fd); err != nil {
+		return rootfsCleanupError("sync reopened image transaction record", err)
+	}
+	if err := unix.Fsync(directoryFD); err != nil {
+		return rootfsCleanupError("sync reopened image transaction publication", err)
+	}
+	var named unix.Stat_t
+	if err := unix.Fstatat(directoryFD, leaf, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+		before.Dev != named.Dev || before.Ino != named.Ino || before.Mode != named.Mode ||
+		before.Uid != named.Uid || before.Gid != named.Gid || before.Nlink != named.Nlink ||
+		before.Size != named.Size || before.Mtim != named.Mtim || before.Ctim != named.Ctim {
+		return rootfsAtomicError("image transaction record changed during admission", err)
+	}
 	return nil
 }
 

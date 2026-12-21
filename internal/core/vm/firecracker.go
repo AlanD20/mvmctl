@@ -34,6 +34,7 @@ type FirecrackerSpawner struct {
 	ProcessStartTime *int64
 	fcLogFP          *os.File
 	serialOutputFP   *os.File
+	launchDispatched bool
 }
 
 // NewFirecrackerSpawner creates a new FirecrackerSpawner.
@@ -315,6 +316,12 @@ func (b *bootArgsBuilder) set(key string, values []string) {
 	}
 }
 
+func (b *bootArgsBuilder) remove(key string) {
+	if i := b.entryIndex(key); i >= 0 {
+		b.entries = append(b.entries[:i], b.entries[i+1:]...)
+	}
+}
+
 // parseFromString populates the builder from a space-separated boot argument
 // string (e.g. "pci=off quiet root=/dev/vda").  Multiple occurrences of the
 // same key are accumulated into its value list.
@@ -374,7 +381,7 @@ func (s *FirecrackerSpawner) buildBootArgs() (string, error) {
 			return "", errs.New(errs.CodeFirecrackerConfigError,
 				"networkless VM configuration cannot include kernel ip boot arguments")
 		}
-		if bootArgs.entryIndex("ds") >= 0 {
+		if !s.networklessDatasourceAllowed(bootArgs) {
 			return "", errs.New(errs.CodeFirecrackerConfigError,
 				"networkless VM configuration cannot include caller-supplied cloud-init datasource")
 		}
@@ -438,7 +445,10 @@ func (s *FirecrackerSpawner) buildBootArgs() (string, error) {
 	bootArgs.set("systemd.mask", []string{"systemd-networkd-wait-online.service"})
 
 	cloudInitMode := s.config.CloudInitMode
-	if cloudInitMode != nil && *cloudInitMode != "" && *cloudInitMode != model.CloudInitModeOFF {
+	if s.config.ColdBoot && coldBootUsesFirstBootSeed(cloudInitMode, bootArgs) {
+		bootArgs.remove("ds")
+		bootArgs.set("cloud-init", []string{"disabled"})
+	} else if cloudInitMode != nil && *cloudInitMode != "" && *cloudInitMode != model.CloudInitModeOFF {
 		if *cloudInitMode == model.CloudInitModeNET {
 			// For nocloud-net, validate URL is configured
 			if s.config.CloudInitNoCloudURL == nil || *s.config.CloudInitNoCloudURL == "" {
@@ -455,6 +465,41 @@ func (s *FirecrackerSpawner) buildBootArgs() (string, error) {
 	}
 
 	return bootArgs.join(), nil
+}
+
+// A restored VM can carry the effective boot line from its capture.
+func (s *FirecrackerSpawner) networklessDatasourceAllowed(bootArgs *bootArgsBuilder) bool {
+	index := bootArgs.entryIndex("ds")
+	if index < 0 {
+		return true
+	}
+	values := bootArgs.entries[index].values
+	if !s.config.ColdBoot || len(values) != 1 {
+		return false
+	}
+	mode := s.config.CloudInitMode
+	if mode != nil && *mode == model.CloudInitModeISO {
+		return values[0] == infra.NoCloudISODatasource
+	}
+	return (mode == nil || *mode == "" || *mode == model.CloudInitModeINJECT) &&
+		values[0] == infra.NoCloudInjectDatasource
+}
+
+// NET shares a listener for initial provisioning. A cold boot cannot depend on
+// that process or fetch seed data from a new occupant of the fixed gateway port.
+func coldBootUsesFirstBootSeed(mode *model.CloudInitMode, bootArgs *bootArgsBuilder) bool {
+	if mode != nil && *mode == model.CloudInitModeNET {
+		return true
+	}
+	if mode != nil && *mode != "" {
+		return false
+	}
+	// Restores without an ISO project an empty mode and the captured boot line.
+	if index := bootArgs.entryIndex("ds"); index >= 0 {
+		values := bootArgs.entries[index].values
+		return len(values) == 1 && strings.HasPrefix(values[0], "nocloud;seedfrom=http://")
+	}
+	return false
 }
 
 // FirecrackerConfigManager reads and modifies Firecracker config JSON files on disk.

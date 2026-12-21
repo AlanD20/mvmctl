@@ -27,6 +27,9 @@ func EnsureLabelTrafficPolicy(
 	if err != nil {
 		return LabelTrafficPolicy{}, PolicyReceipt{}, err
 	}
+	if err := requirePolicyInventoryRepresentable(ctx, LabelTrafficPolicyListAction, policy); err != nil {
+		return LabelTrafficPolicy{}, PolicyReceipt{}, err
+	}
 	err = withLogicalPolicyMutation(ctx, func(mutation *logicalPolicyMutation) error {
 		for _, existing := range mutation.before.LabelTrafficPolicies {
 			if existing.ID != policy.ID {
@@ -62,19 +65,25 @@ func RemoveLabelTrafficPolicy(ctx context.Context, ownerUID uint32, policyID, cl
 		return invalidGeneration("invalid label traffic policy removal ownership")
 	}
 	return withLogicalPolicyMutation(ctx, func(mutation *logicalPolicyMutation) error {
-		for index, policy := range mutation.before.LabelTrafficPolicies {
-			if policy.ID != policyID || policy.OwnerUID != ownerUID {
-				continue
-			}
-			if (claim != "" && policy.ClaimID != claim) || (expected != "" && policy.Incarnation != expected) {
-				return policyOwnershipConflict()
-			}
-			target := cloneIntent(mutation.before)
-			target.LabelTrafficPolicies = slices.Delete(target.LabelTrafficPolicies, index, index+1)
-			return mutation.publish(ctx, target, 0)
-		}
-		return verifyExactCommittedGeneration(ctx, mutation.kernel, mutation.compiled)
+		return mutation.removeLabelTrafficPolicy(ctx, ownerUID, policyID, claim, expected)
 	})
+}
+
+func (mutation *logicalPolicyMutation) removeLabelTrafficPolicy(
+	ctx context.Context, ownerUID uint32, policyID, claim, expected string,
+) error {
+	for index, policy := range mutation.before.LabelTrafficPolicies {
+		if policy.ID != policyID || policy.OwnerUID != ownerUID {
+			continue
+		}
+		if (claim != "" && policy.ClaimID != claim) || (expected != "" && policy.Incarnation != expected) {
+			return policyOwnershipConflict()
+		}
+		target := cloneIntent(mutation.before)
+		target.LabelTrafficPolicies = slices.Delete(target.LabelTrafficPolicies, index, index+1)
+		return mutation.publish(ctx, target, 0)
+	}
+	return verifyExactCommittedGeneration(ctx, mutation.kernel, mutation.compiled)
 }
 
 func (intent *Intent) removeLabelTrafficForVM(ownerUID uint32, vmID string) {
@@ -83,19 +92,23 @@ func (intent *Intent) removeLabelTrafficForVM(ownerUID uint32, vmID string) {
 	})
 }
 
-// ListLabelTrafficPolicies returns committed desired policies for the authenticated operator.
-func ListLabelTrafficPolicies(ctx context.Context, ownerUID uint32) ([]LabelTrafficPolicy, error) {
+// ListLabelTrafficPolicies returns one page from the authenticated operator's committed view.
+func ListLabelTrafficPolicies(
+	ctx context.Context, ownerUID uint32, request PolicyInventoryRequest,
+) (PolicyInventoryPage[LabelTrafficPolicy], error) {
+	var zero PolicyInventoryPage[LabelTrafficPolicy]
 	if ownerUID == 0 {
-		return nil, invalidGeneration("label traffic policy listing requires an authenticated owner")
+		return zero, invalidGeneration("policy listing requires an authenticated owner")
 	}
-	policies := make([]LabelTrafficPolicy, 0)
-	err := withCommittedLabelIntent(ctx, func(intent Intent) error {
-		for _, policy := range intent.LabelTrafficPolicies {
-			if policy.OwnerUID == ownerUID {
-				policies = append(policies, policy)
-			}
-		}
+	if err := request.Validate(); err != nil {
+		return zero, err
+	}
+	var policies []LabelTrafficPolicy
+	if err := withCommittedLabelIntent(ctx, func(intent Intent) error {
+		policies = ownerPolicyInventory(intent.LabelTrafficPolicies, ownerUID)
 		return nil
-	})
-	return sortedCopy(policies, func(policy LabelTrafficPolicy) string { return policy.ID }), err
+	}); err != nil {
+		return zero, err
+	}
+	return newPolicyInventoryPage(ctx, LabelTrafficPolicyListAction, request, policies)
 }

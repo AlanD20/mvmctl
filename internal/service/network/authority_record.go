@@ -70,6 +70,22 @@ func validateNetworkAuthorityRecord(record networkAuthorityRecord) error {
 		record.schemaVersion != managedNetworkSchemaVersion {
 		return networkAuthorityCorruptError("unsupported network authority schema", nil)
 	}
+	if err := validateNetworkAuthorityBinding(record); err != nil {
+		return err
+	}
+	if record.managedBridge.ifIndex <= 0 {
+		return networkAuthorityCorruptError("network authority managed bridge identity is invalid", nil)
+	}
+	if record.schemaVersion == managedNetworkSchemaVersion {
+		return validateManagedNetworkConfiguration(record)
+	}
+	if record.configuration != nil {
+		return networkAuthorityCorruptError("identity-only network record contains configuration", nil)
+	}
+	return nil
+}
+
+func validateNetworkAuthorityBinding(record networkAuthorityRecord) error {
 	key := networkKey{ownerUID: OwnerUID(record.ownerUID), networkID: record.networkID}
 	if err := validateNetworkKey(key); err != nil {
 		return networkAuthorityCorruptError("network authority identity is invalid", err)
@@ -79,15 +95,8 @@ func validateNetworkAuthorityRecord(record networkAuthorityRecord) error {
 	}
 	expectedName := deriveNetworkLinkName("mvb", key, "managed-bridge")
 	if record.managedBridge.name != expectedName ||
-		record.managedBridge.ifIndex <= 0 ||
 		!validNamespaceIdentity(record.managedBridge.namespace) {
 		return networkAuthorityCorruptError("network authority managed bridge identity is invalid", nil)
-	}
-	if record.schemaVersion == managedNetworkSchemaVersion {
-		return validateManagedNetworkConfiguration(record)
-	}
-	if record.configuration != nil {
-		return networkAuthorityCorruptError("identity-only network record contains configuration", nil)
 	}
 	return nil
 }

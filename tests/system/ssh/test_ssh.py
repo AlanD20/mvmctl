@@ -360,8 +360,8 @@ def _assert_owned_key_ssh(runner_vm, owned, private_key, marker):
 class TestKeyRunningVMDependency:
     pytestmark = [pytest.mark.tier2, pytest.mark.needs_kvm, pytest.mark.needs_network, pytest.mark.slow]
 
-    def test_delete_ssh_key_used_by_running_vm(self, runner_vm, key_vm_owner):
-        """Removing a cached key leaves its already-provisioned running guest usable by SSH."""
+    def test_rejects_removing_ssh_key_used_by_running_vm(self, runner_vm, key_vm_owner):
+        """A referenced key stays usable and can be removed after its VM is removed."""
         owned = key_vm_owner
         owner = owned["keys"]
         name = f"{owned['name']}-key"
@@ -369,14 +369,23 @@ class TestKeyRunningVMDependency:
         exported = owner.export(name)
         _create_key_vm(runner_vm, owned, (name,))
         _assert_owned_key_ssh(runner_vm, owned, exported, "before-key-removal")
-        _run_mvm(runner_vm, "key", "rm", name)
-        assert all(item["name"] != name for item in _key_inventory(runner_vm).values())
+        denied = _run_mvm(runner_vm, "key", "rm", name, "--json", check=False)
+        assert denied.returncode != 0, (denied.stdout, denied.stderr)
+        envelope = json.loads(denied.stdout)
+        assert envelope["schema_version"] == 1 and envelope["status"] == "error", envelope
+        item, = envelope["data"]["items"]
+        assert item["error"]["code"] == "key.error" and item["error"]["class"] == 2, item
+        assert item["error"]["message"] == f"key is used by VM(s): {owned['name']}", item
+        assert owner.entry(name)["id"] == owner.names[name]
         inspected = _json_success_data(
             _run_mvm(runner_vm, "vm", "inspect", owned["name"], "--json").stdout, dict,
         )
         assert inspected["vm"]["id"] == owned["vm_id"]
         assert inspected["vm"]["status"] == "running"
-        _assert_owned_key_ssh(runner_vm, owned, exported, "after-key-removal")
+        _assert_owned_key_ssh(runner_vm, owned, exported, "after-rejected-key-removal")
+        _run_mvm(runner_vm, "vm", "rm", owned["vm_id"], "--force", timeout=120)
+        _run_mvm(runner_vm, "key", "rm", name)
+        assert owner.names[name] not in _key_inventory(runner_vm)
 
 
 class TestKeyDefaults:
@@ -396,8 +405,8 @@ class TestKeyDefaults:
         inspected = _json_success_data(
             _run_mvm(runner_vm, "vm", "inspect", owned["name"], "--json").stdout, dict,
         )
-        expected_names = {owner.baseline[key_id]["name"] for key_id in owner.defaults} | set(names)
-        assert set(inspected["vm"]["ssh_keys"]) == expected_names, inspected["vm"]
+        expected_fingerprints = owner.defaults | {owner.names[name] for name in names}
+        assert set(inspected["vm"]["ssh_keys"]) == expected_fingerprints, inspected["vm"]
         authorized = _run_mvm(
             runner_vm, "exec", owned["name"], "--timeout", "30", "--", "cat", "/root/.ssh/authorized_keys",
         ).stdout.splitlines()

@@ -17,7 +17,7 @@ func retireGuestControlWorkerForCleanup(ctx context.Context, cleanup *cleanupLea
 	cleanup.state.mu.Lock()
 	owner, vmID := cleanup.state.record.ownerUID, cleanup.state.record.vmID
 	cleanup.state.mu.Unlock()
-	found, err := guestControlWorkerRecordExists(ctx, owner, vmID)
+	found, err := guestControlWorkerStateExists(ctx, owner, vmID)
 	if err != nil || !found {
 		return err
 	}
@@ -30,7 +30,7 @@ func retireGuestControlWorkerForCleanup(ctx context.Context, cleanup *cleanupLea
 }
 
 func retireGuestControlWorkerForOwnedInstance(ctx context.Context, locked *lockedInstance) (returnErr error) {
-	found, err := guestControlWorkerRecordExists(ctx, locked.record.ownerUID, locked.record.vmID)
+	found, err := guestControlWorkerStateExists(ctx, locked.record.ownerUID, locked.record.vmID)
 	if err != nil || !found {
 		return err
 	}
@@ -78,22 +78,29 @@ func RetireGuestControlWorkerSelf(ctx context.Context, setup GuestControlWorkerS
 		return instanceValidationError("worker self-retirement process is absent")
 	}
 	defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
-	if record.Phase != "stopping" {
-		if record.Revision == ^uint64(0) {
-			return instanceValidationError("worker revision is exhausted")
-		}
-		record.Phase = "stopping"
-		record.Revision++
-		if err := s.store.persist(ctx, record); err != nil {
-			return err
-		}
+	if err := s.store.markStopping(ctx); err != nil {
+		return err
 	}
+	record = s.store.record
 	if record.Revision == ^uint64(0) {
 		return instanceValidationError("worker revision is exhausted")
 	}
 	record.Phase = "stopped"
 	record.Revision++
 	return s.store.persist(ctx, record)
+}
+
+func (store *guestControlWorkerStore) markStopping(ctx context.Context) error {
+	record := store.record
+	if record.Phase == "stopping" {
+		return nil
+	}
+	if record.Revision == ^uint64(0) {
+		return instanceValidationError("worker revision is exhausted")
+	}
+	record.Revision++
+	record.Phase = "stopping"
+	return store.persist(ctx, record)
 }
 
 func lockGuestControlWorkerForOwnedInstance(
@@ -139,8 +146,8 @@ func lockGuestControlWorkerForOwnedInstance(
 	return lease, nil
 }
 
-// Absence is only an optimization. Every existing record is reopened through retained VM authority.
-func guestControlWorkerRecordExists(ctx context.Context, owner uint32, vmID string) (_ bool, returnErr error) {
+// Absence is only an optimization. A scoped stage also needs reopening under retained worker authority.
+func guestControlWorkerStateExists(ctx context.Context, owner uint32, vmID string) (_ bool, returnErr error) {
 	if ctx == nil || owner == 0 || !vmIDPattern.MatchString(vmID) {
 		return false, instanceValidationError("worker record selector is invalid")
 	}
@@ -183,6 +190,15 @@ func guestControlWorkerRecordExists(ctx context.Context, owner uint32, vmID stri
 	}
 	record, err := deps.openAt(ctx, fd, vmID+".json", instanceReadFlags, 0)
 	if errors.Is(err, unix.ENOENT) {
+		names, err := deps.readDirNames(ctx, fd)
+		if err != nil {
+			return false, err
+		}
+		for _, name := range names {
+			if stagedVM, ok := guestControlStageVMID(name); ok && stagedVM == vmID {
+				return true, nil
+			}
+		}
 		return false, nil
 	}
 	if err != nil {

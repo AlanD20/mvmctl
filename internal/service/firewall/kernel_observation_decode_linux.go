@@ -20,6 +20,7 @@ const (
 	maxKernelObservationMessageBytes       = 64 << 10
 	maxKernelObservationMessages           = 20_000
 	maxKernelObservationRules              = 16_384
+	maxKernelObservationSetElements        = 16_384
 	maxKernelObservationExpressions        = 262_144
 	maxKernelObservationExpressionsPerRule = 32
 	maxKernelObservationAttributes         = 64

@@ -87,9 +87,12 @@ func Apply(
 	state := workflow.NewSharedState()
 
 	// Read existing workflow state for re-apply detection.
+	if _, err := workflow.ResumeWorkflowStateFinalization(ctx, stateDir, wfID, envStateSchemaVersion); err != nil {
+		return fmt.Errorf("resume workflow finalization: %w", err)
+	}
 	var prevResources []model.AppliedResource
-	prevState, rErr := workflow.ReadWorkflowState(stateDir)
-	if rErr != nil && !os.IsNotExist(rErr) {
+	prevState, rErr := workflow.LoadWorkflowStateForMutation(ctx, stateDir, wfID, envStateSchemaVersion)
+	if rErr != nil && rErr != os.ErrNotExist {
 		return fmt.Errorf("read previous workflow state: %w", rErr)
 	}
 	if rErr == nil && prevState != nil {
@@ -207,8 +210,11 @@ func Apply(
 		}
 	}
 	if len(targets) > 0 {
+		if err := validateExplicitRemovalDependencies(resources, steps, targets); err != nil {
+			return err
+		}
+		dependencies := removalDependencies(resources, targets)
 		var removalSteps []workflow.Step
-		names := map[string]bool{}
 		for _, res := range resources {
 			if !targets[res.Name] {
 				continue
@@ -217,7 +223,13 @@ func Apply(
 			if !ok {
 				return fmt.Errorf("unknown removal type %q", res.Type)
 			}
-			step, err := factory.FromState(res.Type, BareStepName(res.Name, res.Type), res.State, res.Dependencies, op)
+			step, err := factory.FromState(
+				res.Type,
+				BareStepName(res.Name, res.Type),
+				res.State,
+				dependencies[res.Name],
+				op,
+			)
 			if err != nil {
 				return err
 			}
@@ -225,20 +237,8 @@ func Apply(
 				step = &assetRemovalStep{Step: step, op: op}
 			}
 			removalSteps = append(removalSteps, step)
-			names[res.Name] = true
 		}
-		for _, res := range resources {
-			if targets[res.Name] {
-				continue
-			}
-			for _, dep := range res.Dependencies {
-				if targets[dep] && res.Type != "exec" && res.Type != "ssh" && res.Type != "copy" &&
-					res.Type != "ready" {
-					return fmt.Errorf("cannot remove %s while dependent %s remains", dep, res.Name)
-				}
-			}
-		}
-		cleanup, err := workflow.NewDestroyPipeline(removalSteps, names)
+		cleanup, err := workflow.NewPipeline(removalSteps)
 		if err != nil {
 			return err
 		}
@@ -311,10 +311,15 @@ func destroyLocked(
 ) error {
 	stateDir := infra.GetWorkflowsStateDirByID(wfID)
 
-	// Read the saved workflow state.
-	wfState, err := workflow.ReadWorkflowState(stateDir)
+	finalized, err := workflow.ResumeWorkflowStateFinalization(ctx, stateDir, wfID, envStateSchemaVersion)
+	if err != nil || finalized {
+		return err
+	}
+
+	// Read and seal the saved inventory before using its ownership records.
+	wfState, err := workflow.LoadWorkflowStateForMutation(ctx, stateDir, wfID, envStateSchemaVersion)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if err == os.ErrNotExist {
 			return errs.NotFound(
 				errs.CodeValidationFailed,
 				fmt.Sprintf("no saved workflow state found for %q", specOrID),
@@ -357,7 +362,7 @@ func destroyLocked(
 	}
 
 	if len(steps) == 0 {
-		return errs.New(errs.CodeValidationFailed, "no reconstructable steps in saved state")
+		return workflow.FinalizeEmptyWorkflowState(ctx, stateDir, wfID, envStateSchemaVersion)
 	}
 
 	// Build the destroy pipeline without dep validation.
@@ -435,11 +440,7 @@ func destroyLocked(
 	if len(resources) > 0 {
 		return nil
 	}
-	if err := workflow.RemoveWorkflowState(wfID); err != nil {
-		return fmt.Errorf("remove workflow state: %w", err)
-	}
-
-	return nil
+	return workflow.FinalizeEmptyWorkflowState(ctx, stateDir, wfID, envStateSchemaVersion)
 }
 
 // --- List ---

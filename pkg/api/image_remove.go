@@ -50,6 +50,19 @@ func (op *Operation) imageReferences(
 	return vmsByImage, snapshotRefs, nil
 }
 
+func (op *Operation) retireImageFiles(ctx context.Context, img *model.ImageItem) error {
+	if err := releasePresentVMImageExport(ctx, img.ID); err != nil {
+		return err
+	}
+	return op.Services.Image.RemoveImageFiles(ctx, img)
+}
+
+func (op *Operation) auditImageRemoval(id string) {
+	if op.AuditLog != nil {
+		_ = op.AuditLog.LogOperation("image.remove", map[string]any{"id": id}, "")
+	}
+}
+
 func (op *Operation) retireReplacedImportedImage(ctx context.Context, image *model.ImageItem) error {
 	vms, snapshotRefs, err := op.imageReferences(ctx, []*model.ImageItem{image}, nil)
 	if err != nil {

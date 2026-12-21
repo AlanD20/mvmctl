@@ -25,6 +25,19 @@ func (lease *managedVMRuntimeLease) Remove(ctx context.Context) error {
 		return nil
 	}
 	cleanupCtx := context.WithoutCancel(ctx)
+	if state.preparation != nil {
+		err := discardManagedVMRuntimePreparation(
+			cleanupCtx, state.deps, *state.preparation, state.uidDirectoryFD, state.vmID,
+		)
+		if err != nil {
+			return err
+		}
+		state.preparation = nil
+		if !state.leafCreated {
+			state.removed = true
+			return nil
+		}
+	}
 	if state.parentSyncPending {
 		if err := state.deps.fsync(cleanupCtx, state.uidDirectoryFD); err != nil {
 			return instanceAtomicError("sync removed managed VM runtime directory", err)

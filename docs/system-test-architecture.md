@@ -66,6 +66,11 @@ Host (your machine)
 | **Controller/candidate qualification** | T1/T2 use a separate installed outer controller and candidate installed only inside disposable runners. Tier 3 is host-direct; release mode therefore requires exact content/version identity between the candidate and root-owned `/usr/local/bin/mvm` before resource preparation. |
 | **`--rebuild` flag** | Builds only `MVM_CANDIDATE_BINARY`, then rebuilds the shared volume and candidate-versioned custom base image. It never replaces `MVM_BINARY`. |
 
+The outer controller must support exact-ID VM removal. Before creating a disposable VM, the orchestrator
+records a private intent under `.tmp/mvm-runner-intent-*/`. If creation or removal cannot be reconciled,
+it retains that directory and stops scheduling further domains and tiers. The intent and any observed
+identity are available for diagnosis.
+
 ---
 
 ## 2. Custom Base Image
@@ -428,13 +433,15 @@ MVM_ASSET_MIRROR=~/.cache/mvm-asset-mirror \
   MVM_BINARY=/usr/local/bin/mvm MVM_CANDIDATE_BINARY=./dist/mvm \
   python3 scripts/run-system-tests.py --host-direct --all
 
-# Release qualification on a dedicated clean qualification host/outer VM
+# Release qualification on a dedicated clean qualification host or outer VM.
+# Complete the named-runner reboot journey and use its closed task directory.
 MVM_BINARY=/usr/local/bin/mvm \
   MVM_CANDIDATE_BINARY=./dist/mvm \
   MVM_ASSET_MIRROR=~/.cache/mvm-asset-mirror \
   python3 scripts/run-system-tests.py \
   --release-qualification --host-direct --rebuild \
-  --candidate-version 0.3.0-rc.1 --all
+  --candidate-version 0.3.0-rc.1 --all \
+  --host-reboot-task /absolute/path/to/closed-host-reboot-task
 
 # Run specific domains
 python3 scripts/run-system-tests.py cli network
@@ -625,7 +632,7 @@ Fixture scoping determines trade-offs between test speed and isolation. The foll
 
 Any test that modifies Firecracker or kernel state (hotplug, snapshot, nested virt, PCI operations) **must** use a function-scoped fixture. Module-scoped VMs leak state across tests because:
 
-- Firecracker is Developer Preview — hotplug/unplug does not fully reset PCI BARs.
+- PCI state can carry across cases. For example, Firecracker 1.16.2 had a BAR relocation failure after hot unplug.
 - Nested VMs can leave orphaned managed namespaces, links, or firewall state after a failed teardown.
 - Volume attachment state persists in Firecracker even after CLI-level detach.
 
@@ -635,16 +642,8 @@ Any test that modifies Firecracker or kernel state (hotplug, snapshot, nested vi
 
 ## 13. Known-Limitation Patterns (xfail)
 
-Firecracker itself has limitations (especially in Developer Preview features). When a test exercises a code path that Firecracker does not support, **do not silently skip**. Use `pytest.mark.xfail` with an explicit reason:
-
-```python
-@pytest.mark.xfail(
-    reason="Firecracker v1.16 dev-preview hot-unplug does not fully reset PCI BARs; "
-           "re-attaching the same volume to the same running VM fails virtio-blk probe."
-)
-def test_hotplug_re_attach_after_hot_unplug(self, ...):
-    ...
-```
+Use `pytest.mark.xfail` with an explicit reason for known downstream limitations. The same-volume detach and
+reattach case requires a passing result on the supported Firecracker/Jailer 1.17.0 pair.
 
 ### xfail rules
 

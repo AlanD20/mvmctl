@@ -16,9 +16,10 @@ const (
 // VMVolumeAttachRequest selects one raw volume. CacheRoot is only the namespace
 // locator used to recover the exact cache identity committed at VM launch.
 type VMVolumeAttachRequest struct {
-	VMID      string         `json:"vm_id"`
-	CacheRoot string         `json:"cache_root"`
-	Volume    VMLaunchVolume `json:"volume"`
+	VMID             string         `json:"vm_id"`
+	CacheRoot        string         `json:"cache_root"`
+	Volume           VMLaunchVolume `json:"volume"`
+	LaunchGeneration uint64         `json:"launch_generation,omitempty"`
 }
 
 func (request VMVolumeAttachRequest) Validate() error {

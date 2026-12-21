@@ -23,6 +23,9 @@ type FloatingIPDelegationGrantRequest struct {
 	Method        string        `json:"method"`
 	LeaseDuration time.Duration `json:"lease_duration_ns"`
 
+	// ReuseMatching permits interactive retries to recover a current exact grant after reply loss.
+	ReuseMatching bool `json:"reuse_matching,omitempty"`
+
 	// Expected is a comparison with the independently admitted launch when set.
 	Expected *model.FloatingIPGrantIncarnation `json:"expected_incarnation,omitempty"`
 }
@@ -95,6 +98,12 @@ func (request FloatingIPDelegationRevokeRequest) Validate() error {
 
 // FloatingIPDelegationResult is a display projection, not a capability to invoke guest methods.
 type FloatingIPDelegationResult = model.FloatingIPDelegationItem
+
+// FloatingIPDelegationGrantOutcome acknowledges a durable grant and reports any follow-up worker failure.
+type FloatingIPDelegationGrantOutcome struct {
+	FloatingIPDelegationResult
+	WorkerReconciliationFailed bool `json:"worker_reconciliation_failed,omitempty"`
+}
 
 // FloatingIPDelegationPage fits bounded privileged frames without capping stored grant count.
 type FloatingIPDelegationPage struct {

@@ -87,7 +87,11 @@ func (s *Service) RemoveImageFiles(ctx context.Context, image *model.ImageItem) 
 	if lockStat.Mode&unix.S_IFMT != unix.S_IFREG {
 		return errs.New(errs.CodeImageError, "Warm-image lock must be a regular file")
 	}
-	if err := unix.Flock(lockFD, unix.LOCK_EX); err != nil {
+	if err := unix.Flock(lockFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return errs.New(errs.CodeImageError, "warm image is busy. Retry removal after use",
+				errs.WithClass(errs.ClassRetryable), errs.WithEntity(image.ID))
+		}
 		return errs.WrapMsg(errs.CodeImageError, "lock warm image for removal", err)
 	}
 

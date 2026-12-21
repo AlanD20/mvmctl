@@ -14,11 +14,15 @@ import (
 // struct behavior — identifiers are resolved
 // by name or ID in a single pass (lumping both).
 type KeyInput struct {
-	Identifiers []string `json:"identifiers,omitempty"`
+	ExactID     ExactResourceID `json:"-" yaml:"-"`
+	Identifiers []string        `json:"identifiers,omitempty"`
 }
 
 // Validate checks that the key input has valid identifiers.
 func (i *KeyInput) Validate() error {
+	if i.ExactID != "" {
+		return i.ExactID.validate(len(i.Identifiers) != 0)
+	}
 	if len(i.Identifiers) == 0 {
 		return fmt.Errorf("at least one key identifier is required")
 	}
@@ -36,6 +40,13 @@ func (i *KeyInput) Validate() error {
 func (i *KeyInput) Resolve(ctx context.Context, repo key.Repository) ([]*model.SSHKeyItem, error) {
 	if err := i.Validate(); err != nil {
 		return nil, err
+	}
+	if i.ExactID != "" {
+		item, err := readExact(ctx, i.ExactID, repo.Get, errs.CodeKeyNotFound)
+		if err != nil {
+			return nil, err
+		}
+		return []*model.SSHKeyItem{item}, nil
 	}
 	resolver := key.NewResolver(repo)
 	result, err := resolver.ResolveMany(ctx, i.Identifiers)

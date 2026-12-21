@@ -15,8 +15,8 @@ func NewVMAPIBrokerClient() *VMAPIBrokerClient {
 }
 
 // WaitReady confirms the isolated Firecracker API peer without exposing its socket.
-func (client *VMAPIBrokerClient) WaitReady(ctx context.Context, request VMAPIRequest) (VMAPIReadyResult, error) {
-	if err := request.Validate(); err != nil {
+func (client *VMAPIBrokerClient) WaitReady(ctx context.Context, request VMLaunchResult) (VMAPIReadyResult, error) {
+	if err := request.validateVM(request.VMID); err != nil {
 		return VMAPIReadyResult{}, err
 	}
 	return exchangeTrustedRelease(ctx, client.transport, VMAPIReadyAction, request, nil, 0,

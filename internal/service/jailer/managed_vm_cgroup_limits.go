@@ -8,20 +8,8 @@ import (
 )
 
 func validateManagedVMCgroupLimits(limits model.VMCgroupLimits) error {
-	if limits.PolicyVersion != model.VMCgroupPolicyVersion {
-		return instanceAtomicError("managed VM cgroup policy requires a clean pressure-only policy-v2 VM", nil)
-	}
-	if limits.CPUQuotaMicros <= 0 || limits.CPUPeriodMicros <= 0 {
-		return instanceAtomicError("managed VM CPU cgroup limit is invalid", nil)
-	}
-	if limits.CPUWeight < 1 || limits.CPUWeight > 10000 {
-		return instanceAtomicError("managed VM CPU cgroup weight is invalid", nil)
-	}
-	if limits.MemoryHighBytes <= 0 || !limits.MemoryMaxUnlimited || limits.MemoryMaxBytes != 0 {
-		return instanceAtomicError("managed VM memory cgroup limit is invalid", nil)
-	}
-	if limits.SwapMaxBytes < 0 || limits.PIDsMax <= 0 {
-		return instanceAtomicError("managed VM swap or PID cgroup limit is invalid", nil)
+	if err := limits.Validate(); err != nil {
+		return instanceAtomicError(err.Error(), err)
 	}
 	return nil
 }

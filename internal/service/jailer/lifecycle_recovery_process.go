@@ -8,8 +8,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Recovered exit observations carry no signal authority. A live reused PID
-// rejects the entire admission without signaling any member of the process set.
+// Recovered absence observations carry no signal authority. Lifecycle admission
+// independently checks whether the managed cgroup is absent or empty.
 func reopenLifecycleRecordedProcesses(
 	ctx context.Context,
 	deps processRecoveryDeps,
@@ -58,7 +58,18 @@ func (processes *reopenedRecordedProcesses) reopenLifecycleProcess(
 	if err != nil || flags&unix.FD_CLOEXEC == 0 {
 		return processVerificationError(state.vmID, "lifecycle pidfd is not close-on-exec", err)
 	}
-	return refreshLifecycleProcess(ctx, state, process)
+	absent, err := recordedProcessAbsentFromNewPIDFD(ctx, state.deps, fd, locator)
+	if err != nil {
+		return processVerificationError(state.vmID, "observe reopened lifecycle "+role+" process", err)
+	}
+	if absent {
+		process.pidfd = -1
+		process.reaped = true
+		if err := state.deps.close(context.WithoutCancel(ctx), fd); err != nil {
+			return processVerificationError(state.vmID, "close absent lifecycle "+role+" pidfd", err)
+		}
+	}
+	return nil
 }
 
 func refreshLifecycleProcess(
@@ -126,11 +137,11 @@ func (processes *reopenedRecordedProcesses) observeLifecycleProcesses(
 		if process.reaped {
 			continue
 		}
-		if record.active == nil {
-			return processObservation{}, false, processVerificationError(record.vmID,
-				"live launching process has no committed executable and namespace identity", nil)
-		}
 		if process.role == "Firecracker" {
+			if record.active == nil {
+				return processObservation{}, false, processVerificationError(record.vmID,
+					"live launching process has no committed executable and namespace identity", nil)
+			}
 			// Relay admission is independent, so a dead relay does not prevent
 			// the remaining exact Firecracker task from being stopped.
 			firecrackerRecord := cloneInstanceRecord(record)
@@ -151,7 +162,13 @@ func (processes *reopenedRecordedProcesses) observeLifecycleProcesses(
 
 func verifyLifecycleRelayIdentity(ctx context.Context, deps processIdentityVerifierDeps, record instanceRecord) error {
 	locator := record.launch.relay.locator
-	expected := record.active.relay
+	expected := record.launch.startupRelay
+	if record.active != nil {
+		expected = &record.active.relay
+	}
+	if expected == nil {
+		return processVerificationError(record.vmID, "live relay has no committed identity", nil)
+	}
 	observed, err := observeProcessIdentity(ctx, deps, record.vmID, "recovered relay", locator)
 	if err != nil {
 		return err
@@ -169,6 +186,15 @@ func verifyLifecycleRelayIdentity(ctx context.Context, deps processIdentityVerif
 	}
 	if digest != expected.executable.sha256 {
 		return processVerificationError(record.vmID, "recovered relay digest does not match committed identity", nil)
+	}
+	if record.active == nil {
+		current, err := observeProcessIdentity(ctx, deps, record.vmID, "recovered relay", locator)
+		if err != nil {
+			return err
+		}
+		if !observedProcessIdentitiesEqual(observed, current) {
+			return processVerificationError(record.vmID, "startup relay identity changed during recovery", nil)
+		}
 	}
 	return nil
 }

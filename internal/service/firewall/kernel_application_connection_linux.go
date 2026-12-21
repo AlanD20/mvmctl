@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
+	"slices"
 	"time"
 
 	"github.com/google/nftables"
@@ -65,7 +67,10 @@ func (connection *googleNFTablesApplicationConnection) deleteChain(chain *nftabl
 func (connection *googleNFTablesApplicationConnection) addLabelAddressSet(
 	set *nftables.Set, elements []nftables.SetElement,
 ) error {
-	return connection.connection.AddSet(set, elements)
+	if err := connection.connection.AddSet(set, nil); err != nil {
+		return err
+	}
+	return queueKernelSetElementChunks(set, elements, connection.connection.SetAddElements)
 }
 
 func (connection *googleNFTablesApplicationConnection) deleteLabelAddressSet(set *nftables.Set) {
@@ -84,14 +89,40 @@ func (connection *googleNFTablesApplicationConnection) deleteSecondaryElements(
 	set *nftables.Set,
 	elements []nftables.SetElement,
 ) error {
-	return connection.connection.SetDeleteElements(set, elements)
+	return queueKernelSetElementChunks(set, elements, connection.connection.SetDeleteElements)
 }
 
 func (connection *googleNFTablesApplicationConnection) addSecondaryElements(
 	set *nftables.Set,
 	elements []nftables.SetElement,
 ) error {
-	return connection.connection.SetAddElements(set, elements)
+	return queueKernelSetElementChunks(set, elements, connection.connection.SetAddElements)
+}
+
+// The pinned encoder wraps the key data, key, and element in three netlink attributes.
+const kernelSetKeyElementBytes = 3*netlinkAttributeHeaderBytes + secondaryLeaseKeyBytes
+
+func queueKernelSetElementChunks(
+	set *nftables.Set,
+	elements []nftables.SetElement,
+	queue func(*nftables.Set, []nftables.SetElement) error,
+) error {
+	// v0.3.0 makeElemList places every element in one 16-bit-length list attribute. Its
+	// message also carries the table, set name, and transaction ID. Queue all chunks on
+	// the same connection so Flush still applies them and the associated rules atomically.
+	envelope := kernelNetfilterMessageBytes + netlinkAttributeBytes(len(set.Table.Name)+1) +
+		netlinkAttributeBytes(len(set.Name)+1) + netlinkAttributeBytes(4)
+	listBytes := min(math.MaxUint16, maxKernelObservationMessageBytes-envelope) - netlinkAttributeHeaderBytes
+	elementBytes := kernelSetKeyElementBytes
+	if set.HasTimeout {
+		elementBytes += netlinkAttributeBytes(8)
+	}
+	for chunk := range slices.Chunk(elements, listBytes/elementBytes) {
+		if err := queue(set, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (connection *googleNFTablesApplicationConnection) flushChain(chain *nftables.Chain) {
@@ -175,6 +206,7 @@ func openKernelApplicationConnectionOnWorker(
 	hostFD := -1
 	currentFD := -1
 	hostIdentity := generationNamespaceIdentity{}
+	var connection kernelApplicationConnection
 	defer func() {
 		cleanupCtx := context.WithoutCancel(ctx)
 		if mustRestore {
@@ -190,8 +222,8 @@ func openKernelApplicationConnectionOnWorker(
 		if threadLocked && (!mustRestore || restoreSafe) {
 			returnErr = errors.Join(returnErr, deps.unlockThread(cleanupCtx))
 		}
-		if returnErr != nil && returnConnection != nil {
-			returnErr = errors.Join(returnErr, returnConnection.close())
+		if returnErr != nil && connection != nil {
+			returnErr = errors.Join(returnErr, connection.close())
 			returnConnection = nil
 		}
 	}()
@@ -234,17 +266,17 @@ func openKernelApplicationConnectionOnWorker(
 	if currentIdentity != targetIdentity {
 		return nil, errors.New("kernel application worker entered the wrong network namespace")
 	}
-	returnConnection, err = deps.newConnection(ctx)
+	connection, err = deps.newConnection(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("create lasting kernel application connection: %w", err)
 	}
-	if returnConnection == nil {
+	if connection == nil {
 		return nil, errors.New("lasting kernel application constructor returned no connection")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return returnConnection, nil
+	return connection, nil
 }
 
 func restoreKernelApplicationNamespace(

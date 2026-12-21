@@ -373,26 +373,62 @@ func (lease *protectedBackingLease) commitKernelGenerationWithPublication(
 }
 
 func (lease *protectedBackingLease) commitKernelRetirement(ctx context.Context) error {
+	return lease.commitKernelRetirementWithPublication(ctx, realProtectedKernelPublicationDeps())
+}
+
+func requireProtectedKernelStore(storeFD int, current protectedKernelIncarnation) error {
+	store, err := protectedIdentity(storeFD)
+	if err != nil || !sameProtectedNode(current.Store, store) {
+		return managedVMResourceAtomicError("protected kernel store differs from committed generation", err)
+	}
+	return nil
+}
+
+func (lease *protectedBackingLease) readKernelRetirementLineage(ctx context.Context) (protectedLogicalRecord, error) {
+	record, err := readProtectedKernelLogical(ctx, lease.logicalFD, lease.ownerUID, lease.record.ID)
+	if err != nil {
+		return record, err
+	}
+	current := record.Kernel.Current
+	if record.Kernel.Pending != nil || current == nil || current.Generation != lease.kernelGeneration ||
+		current.Generation != lease.record.Generation || current.Cache != lease.record.Cache ||
+		lease.record.Cache != protectedCacheIdentity(lease.cacheIdentity) || lease.record.Owner != lease.ownerUID ||
+		current.Backing != lease.record.Backing || current.Digest != lease.record.KernelDigest ||
+		len(lease.record.References) != 0 || len(lease.record.NextReferences) != 0 {
+		return record, managedVMResourceValidationError("kernel retirement differs from committed generation")
+	}
+	return record, nil
+}
+
+func (lease *protectedBackingLease) commitKernelRetirementWithPublication(
+	ctx context.Context, deps protectedKernelPublicationDeps,
+) error {
 	if lease.record.Kind != protectedBackingKernel || lease.kernelGeneration == 0 {
 		return nil
 	}
-	record, err := readProtectedKernelLogical(ctx, lease.logicalFD, lease.ownerUID, lease.record.ID)
+	if lease.record.Phase != "removed" {
+		return managedVMResourceValidationError("protected kernel retirement has no terminal backing record")
+	}
+	record, err := lease.readKernelRetirementLineage(ctx)
 	if err != nil {
 		return err
 	}
-	current := record.Kernel.Current
-	if record.Kernel.Pending != nil || current == nil || current.Generation != lease.record.Generation ||
-		current.Cache != lease.record.Cache || current.Backing != lease.record.Backing ||
-		current.Digest != lease.record.KernelDigest || lease.record.Phase != "removed" ||
-		len(lease.record.References) != 0 || len(lease.record.NextReferences) != 0 {
-		return managedVMResourceValidationError("kernel retirement differs from committed generation")
+	// The backing writer synced the record inode before rename. Seal that rename before
+	// publishing or acknowledging the dependent receipt and current pointer.
+	if err := deps.syncBackingMetadata(ctx, lease.metadataFD); err != nil {
+		return err
 	}
+	current := record.Kernel.Current
 	terminal := *current
 	terminal.Phase = "removed"
 	if err := retainProtectedKernelReceipt(ctx, lease.logicalFD, protectedKernelReceipt{
 		Version: protectedKernelLogicalVersion, Owner: lease.ownerUID, ID: lease.record.ID, Binding: terminal,
 	}); err != nil {
 		return err
+	}
+	if current.Phase == "removed" {
+		// Retaining the receipt also synced the directory containing the current pointer.
+		return nil
 	}
 	record.Kernel.Current = &terminal
 	return writeProtectedRecord(ctx, lease.logicalFD, "logical.json", record)

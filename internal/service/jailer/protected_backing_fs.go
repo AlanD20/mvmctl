@@ -166,6 +166,8 @@ func sameProtectedReadStat(before, after unix.Stat_t) bool {
 	return before == after
 }
 
+// The caller holds the exact publication lock for the selected record in a pinned,
+// root-private metadata directory. Only the canonical name publishes authority.
 func writeProtectedRecord[
 	T protectedBackingAnchor | protectedBackingRecord | protectedLogicalRecord | protectedKernelReceipt | guestControlCredentialRecord | guestControlBackingReceipt,
 ](
@@ -179,14 +181,7 @@ func writeProtectedRecord[
 		return managedVMResourceAtomicError("encode bounded protected backing record", err)
 	}
 	next := name + ".next"
-	// A prior interrupted atomic record write is removable only after strict admission as the
-	// same closed record type in this locked root-owned object directory.
-	var abandoned T
-	if err := readProtectedRecord(ctx, directory, next, &abandoned); err == nil {
-		if err := unix.Unlinkat(directory, next, 0); err != nil {
-			return managedVMResourceAtomicError("remove admitted incomplete backing record", err)
-		}
-	} else if !errors.Is(err, unix.ENOENT) {
+	if err := discardProtectedRecordStage(ctx, directory, next); err != nil {
 		return err
 	}
 	fd, err := openProtectedFile(ctx, directory, next, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL)
@@ -213,6 +208,42 @@ func writeProtectedRecord[
 	}
 	if err := unix.Fsync(directory); err != nil {
 		return managedVMResourceAtomicError("sync protected backing record directory", err)
+	}
+	return nil
+}
+
+// Only writeProtectedRecord's fixed staging leaf is eligible. Its bytes may be
+// incomplete, and are never decoded or used to select any other object.
+func discardProtectedRecordStage(ctx context.Context, directory int, name string) (returnErr error) {
+	fd, err := unix.Openat2(directory, name, &unix.OpenHow{
+		Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: protectedBackingResolve,
+	})
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return managedVMResourceAtomicError("pin unpublished backing record", err)
+	}
+	defer func() { returnErr = errors.Join(returnErr, unix.Close(fd)) }()
+	var pinned, named unix.Stat_t
+	if err := unix.Fstat(fd, &pinned); err != nil {
+		return managedVMResourceAtomicError("inspect unpublished backing record", err)
+	}
+	// An interrupted creation may retain permissions restricted by the process umask.
+	if pinned.Mode&unix.S_IFMT != unix.S_IFREG || pinned.Mode&07777&^0600 != 0 ||
+		pinned.Uid != 0 || pinned.Gid != 0 || pinned.Nlink != 1 || pinned.Ino == 0 ||
+		pinned.Size < 0 || pinned.Size > protectedBackingRecordLimit {
+		return managedVMResourceValidationError("unpublished backing record has unsafe metadata")
+	}
+	if err := unix.Fstatat(directory, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+		!sameProtectedReadStat(pinned, named) {
+		return managedVMResourceAtomicError("unpublished backing record changed before cleanup", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := unix.Unlinkat(directory, name, 0); err != nil {
+		return managedVMResourceAtomicError("remove unpublished backing record", err)
 	}
 	return nil
 }

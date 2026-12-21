@@ -592,35 +592,35 @@ func (pc Builder) BuildDeblobOps(osType string) []Operation {
 	return ops
 }
 
-// BuildAgentOps generates operations for embedding the vsock guest agent
-// into the root filesystem. Used by both loop-mount and guestfs provisioner
-// backends at VM creation time.
-//
-// Produces:
-// - FileOp: /usr/bin/mvm-agent (agent binary, mode 0755)
-// - FileOp: /etc/mvmctl/agent.token (auth token, mode 0600)
-// - FileOp: /etc/systemd/system/mvm-agent.service (systemd unit, mode 0644)
-// - FileOp: /etc/init.d/mvm-agent (OpenRC init script, mode 0755)
-// - ChrootOp: detect init system and enable agent
-func (Builder) BuildAgentOps(agentBinary []byte, port int, token string) []Operation {
-	return []Operation{
-		FileOp{
+// BuildAgentOps renders the guest agent files for GuestFS. Enablement is applied by the backend.
+func (Builder) BuildAgentOps(agentBinary []byte, port int, token string) []FileOp {
+	return []FileOp{
+		{
 			Path: "/usr/bin/mvm-agent",
 			Data: agentBinary,
 			Mode: 0755,
-			UID:  0,
-			GID:  0,
 		},
-		FileOp{
+		{
 			Path: infra.GuestAgentTokenPath,
 			Data: []byte(token),
 			Mode: 0600,
-			UID:  0,
-			GID:  0,
 		},
-		FileOp{
+		{
 			Path: "/etc/systemd/system/mvm-agent.service",
-			Data: fmt.Appendf(nil, `[Unit]
+			Data: AgentSystemdService(port),
+			Mode: 0644,
+		},
+		{
+			Path: "/etc/init.d/mvm-agent",
+			Data: AgentOpenRCService(port),
+			Mode: 0755,
+		},
+	}
+}
+
+// AgentSystemdService renders the managed agent's sysinit service for either provisioner.
+func AgentSystemdService(port int) []byte {
+	return fmt.Appendf(nil, `[Unit]
 Description=MVM Agent
 DefaultDependencies=no
 
@@ -632,49 +632,26 @@ RestartSec=2
 
 [Install]
 WantedBy=sysinit.target
-`, port, infra.GuestAgentTokenPath),
-			Mode: 0644,
-			UID:  0,
-			GID:  0,
-		},
-		FileOp{
-			Path: "/etc/init.d/mvm-agent",
-			Data: fmt.Appendf(nil, `#!/sbin/openrc-run
+`, port, infra.GuestAgentTokenPath)
+}
+
+// AgentOpenRCService renders the managed OpenRC service for either provisioner.
+func AgentOpenRCService(port int) []byte {
+	// Module ordering is soft so built-in virtio-vsock does not require a separate module loader.
+	return fmt.Appendf(nil, `#!/sbin/openrc-run
 
 description="MVM Agent"
-
 command=/usr/bin/mvm-agent
 command_args="-port %d -token-file %s"
-pidfile=/var/run/mvm-agent.pid
+pidfile=/run/mvm-agent.pid
 command_background=true
 
 depend() {
     need localmount
+    after modules
+    before networking chronyd cloud-init-local cloud-init cloud-config cloud-final mvm-ssh-setup
 }
-`, port, infra.GuestAgentTokenPath),
-			Mode: 0755,
-			UID:  0,
-			GID:  0,
-		},
-		ChrootOp{
-			Command: fmt.Sprintf(`
-	if [ ! -d %[1]s ]; then
-    echo "mvm: managed agent config directory is missing" >&2
-    exit 1
-fi
-chmod 0700 %[1]s || exit 1
-	if command -v systemctl >/dev/null 2>&1; then
-    mkdir -p /etc/systemd/system/sysinit.target.wants || exit 1
-    ln -sf /etc/systemd/system/mvm-agent.service /etc/systemd/system/sysinit.target.wants/mvm-agent.service || exit 1
-elif rc-update >/dev/null 2>&1; then
-    rc-update add mvm-agent default || exit 1
-else
-    echo "mvm: unsupported init system; managed agent was not enabled" >&2
-    exit 1
-fi
-`, infra.GuestAgentConfigDirectory),
-		},
-	}
+`, port, infra.GuestAgentTokenPath)
 }
 
 // BuildFixFstabOps generates operation to fix /etc/fstab for Firecracker.

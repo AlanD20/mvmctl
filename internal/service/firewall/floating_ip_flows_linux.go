@@ -5,8 +5,11 @@ import (
 	"errors"
 	"net/netip"
 
+	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
+
+const maxFloatingIPConntrackDeletes = 20_000
 
 // InvalidateFloatingIPFlows removes exact IPv4 conntrack entries only after the resource's packet
 // authority is absent. The retained global mutation lock prevents association or renewal until return.
@@ -84,33 +87,41 @@ func (state *mutationLeaseState) floatingIPFlowAddress(
 	return netip.Addr{}, generationAuthorityError("floating-IP flow resource is absent from admitted intent", nil, nil)
 }
 
-func invalidateConntrackFlows(ctx context.Context, transport *kernelObservationTransport, address netip.Addr) error {
-	flows, err := collectConntrackFlows(ctx, transport)
-	if err != nil {
-		return err
-	}
-	for _, flow := range flows {
+func invalidateConntrackFlows(ctx context.Context, transport *conntrackTransport, address netip.Addr) error {
+	var requests []netlink.Message
+	// Retain only exact, address-qualified requests. No mutation starts until the dump has
+	// completed, so an interrupted or ambiguous enumeration cannot authorize any deletion.
+	if err := transport.scanFlows(ctx, func(flow conntrackFlow) error {
 		if !flow.matches(address) {
-			continue
+			return nil
+		}
+		if len(requests) >= maxFloatingIPConntrackDeletes {
+			return generationAuthorityError("floating-IP conntrack deletion count exceeds limit", nil, nil)
 		}
 		request, err := flow.deleteRequest()
 		if err != nil {
 			return err
 		}
-		if _, err := conntrackExchange(ctx, transport, request); err != nil && !errors.Is(err, unix.ENOENT) {
+		requests = append(requests, request)
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, request := range requests {
+		if err := transport.conntrackExchange(ctx, request, nil); err != nil && !errors.Is(err, unix.ENOENT) {
 			return err
 		}
 	}
-	// A new matching entry (including one racing the initial dump) prevents handover. Do not loop
-	// indefinitely or broaden deletion; the caller can retry under the durable fenced transition.
-	remaining, err := collectConntrackFlows(ctx, transport)
-	if err != nil {
+	// A fresh, complete scan detects any matching entry that raced enumeration or deletion.
+	remaining := false
+	if err := transport.scanFlows(ctx, func(flow conntrackFlow) error {
+		remaining = remaining || flow.matches(address)
+		return nil
+	}); err != nil {
 		return err
 	}
-	for _, flow := range remaining {
-		if flow.matches(address) {
-			return generationAuthorityError("floating-IP conntrack entries remain after invalidation", nil, nil)
-		}
+	if remaining {
+		return generationAuthorityError("floating-IP conntrack entries remain after invalidation", nil, nil)
 	}
 	return nil
 }

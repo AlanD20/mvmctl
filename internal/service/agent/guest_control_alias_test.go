@@ -220,6 +220,20 @@ func TestGuestControlAliasInspectCannotCreateOrExtendAndDelayedSelfRefuses(t *te
 	late.Result.LeaseRemainingMillis = 1
 	require.Error(t, aliases.reconcile(t.Context(), session, aliasNow(t)-uint64(2*time.Millisecond), delayed, late))
 	require.Equal(t, 1, aliasRecordCount(aliases))
+
+	expired := controlTestResponse(inspect)
+	expired.Result.Generation = before.Generation
+	expired.Result.IPv4 = "10.60.0.100"
+	expired.Result.ExpiredSelf = true
+	require.NoError(t, aliases.reconcile(t.Context(), session, aliasNow(t), inspect, expired))
+	snapshot, err := kernel.snapshot(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, aliasPrimarySnapshot(), snapshot)
+	require.Zero(t, aliasRecordCount(aliases))
+
+	renew, renewed := aliasSelfRequest(guestcontrolwire.Renew, before.Generation, 1000)
+	require.NoError(t, aliases.reconcile(t.Context(), session, aliasNow(t), renew, renewed))
+	require.Equal(t, before.Generation, aliasRecord(aliases, before.Resource).Generation)
 }
 func TestGuestControlAliasOldSessionAndTimerCannotDeleteNewOwner(t *testing.T) {
 	kernel := &aliasTestKernel{state: aliasPrimarySnapshot()}
